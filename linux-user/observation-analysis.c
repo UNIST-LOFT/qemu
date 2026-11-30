@@ -417,7 +417,11 @@ void observation_analysis_instrument(TCGContext *s)
         if (op->opc == INDEX_op_call) {
             no = TCGOP_CALLO(op); ni = TCGOP_CALLI(op);
             const char *name = tcg_find_helper(s, op->args[no + ni]);
-            if (name && (!strncmp(name, "sem_", 4) || !strncmp(name, "lookup_tb", 9) || !strcmp(name, "raise_exception") || !strcmp(name, "syscall") || !strcmp(name, "exit_atomic"))) continue;
+            /* Provenance bookkeeping (instrument_call/ret) and semantic-event
+             * fanout have no guest-visible output; instrumenting them as
+             * unknown calls aborts the slice at the first call, including the
+             * patch site's own relocated call. */
+            if (name && (!strncmp(name, "sem_", 4) || !strncmp(name, "lookup_tb", 9) || !strncmp(name, "instrument_", 11) || !strcmp(name, "raise_exception") || !strcmp(name, "syscall") || !strcmp(name, "exit_atomic"))) continue;
             /* Only helpers with explicit outputs and no hidden guest state
              * are expressible as a def. Flag evaluation is pure. */
             if (!name || (strncmp(name, "cc_compute_", 11) && strncmp(name, "div", 3) && strncmp(name, "idiv", 4))) {
