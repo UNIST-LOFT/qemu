@@ -64,6 +64,13 @@ void observation_analysis_unsupported(const char *reason)
     require_disabled();
 }
 
+bool observation_analysis_accept_finding(target_ulong pc)
+{
+    (void)pc;
+    require_disabled();
+    return true;
+}
+
 void observation_analysis_finding(void)
 {
     require_disabled();

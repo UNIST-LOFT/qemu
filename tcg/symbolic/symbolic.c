@@ -9839,9 +9839,9 @@ typedef struct ModelFrame {
     ProvenancePending pending;
     ModelWrite write;
     ModelRead read;
-    unsigned args[3];
+    ObservationArgs args;
     LIB_MODEL kind;
-    bool opaque_seen;
+    bool opaque_seen, observation_declined;
     target_ulong stack_low, old_size;
     GArray *payload_exprs;
     SemCopySnapshot *payload_origins;
@@ -9872,9 +9872,9 @@ static bool model_observation_supported(LIB_MODEL kind)
         kind == STRNCMP || kind == MEMCMP || kind == MEMCHR;
 }
 
-static void model_bind_frame(const ModelFrame *frame)
+static void model_bind_frame(ModelFrame *frame)
 {
-    observation_analysis_bind_args(frame->args, frame->pending.kind,
+    observation_analysis_bind_args(observation_analysis_args(&frame->args), frame->pending.kind,
                                    frame->pending.arg_ptr);
 }
 
@@ -9991,16 +9991,17 @@ static void model_register_resolved_plt(const ModelFrame *frame)
     if (kind) g_hash_table_insert(plt_addrs, (gpointer)resolved, kind);
 }
 
-static void model_write_complete(CPUArchState *env, const ModelFrame *frame)
+static void model_write_complete(CPUArchState *env, ModelFrame *frame)
 {
     const ModelWrite *write = &frame->write;
     if (write->size == 0) return;
-    unsigned args[3] = {frame->args[0], frame->args[1], frame->args[2]};
+    unsigned args[3];
+    memcpy(args, observation_analysis_args(&frame->args), sizeof(args));
     if (frame->kind == STRCPY || frame->kind == STRNCPY) {
         /* The actual checked end (including NUL), not a packed symbolic
          * query's length, determines copied/padded intervals.  RAX is a
          * scratch dependency here; the ABI return is installed afterward. */
-        observation_analysis_result(frame->args, frame->read.mask,
+        observation_analysis_result(observation_analysis_args(&frame->args), frame->read.mask,
             frame->read.a, frame->read.an, frame->read.b, frame->read.bn);
         args[2] = 0;
         observation_analysis_bind_args(args, PROV_OP_NONE, 0);
@@ -10132,8 +10133,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             model != MEMCPY && model != MEMSET && model != STRCPY &&
             model != STRNCPY) return 0;
         if (!prov_range_readable(rsp, sizeof(target_ulong))) return 0;
-        unsigned model_args[3] = {0};
-        observation_analysis_save_args(env, model_args);
+        ObservationArgs model_args;
+        observation_analysis_save_args(env, &model_args);
         model_caller_addr = *(target_ulong *)g2h(rsp);
         mode = 0;
         model_write = (ModelWrite){0};
@@ -10431,7 +10432,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             clear_xmm_regs(env);
         } 
         // printf("Return address is %lx [%lx]\n", model_caller_addr, rsp);
-        if (mode == 0) {
+        bool observation_declined = mode == 0;
+        if (observation_declined) {
             /* A failed/budgeted scan is not a shorter successful summary.
              * Preserve the real execution and explicitly retain its unknown
              * return/effects when it does complete. */
@@ -10441,14 +10443,20 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             observation_analysis_unknown(model_scan_failed ?
                 "libc-scan-incomplete" : "libc-preflight-incomplete",
                 clobbered, G_N_ELEMENTS(clobbered), 0, 0, false, writes, false);
-            /* Declined preflight: preserve the outer call, if any, and let
-             * the real guest body own its fault. */
-            model_caller_addr = top ? top->return_pc : 0;
-            mode = top ? top->body_mode : 0;
-            pending_model_return_expr = top ? top->return_expr : NULL;
-            provenance_get_reg_shadow(env)->pending = top ? top->pending :
-                (ProvenancePending){0};
-            return 0;
+            if (!observation_analysis_enabled) {
+                /* Ordinary symbolic execution keeps its existing fallback. */
+                observation_analysis_release_args(&model_args);
+                model_caller_addr = top ? top->return_pc : 0;
+                mode = top ? top->body_mode : 0;
+                pending_model_return_expr = top ? top->return_expr : NULL;
+                provenance_get_reg_shadow(env)->pending = top ? top->pending :
+                    (ProvenancePending){0};
+                return 0;
+            }
+            /* Keep the frame, not a fabricated successful summary: DSO
+             * faults still need the actual entry operands. */
+            model_write = (ModelWrite){0};
+            model_read = (ModelRead){0};
         }
         if (!model_frames) {
             model_frames = g_array_new(FALSE, FALSE, sizeof(ModelFrame));
@@ -10458,15 +10466,18 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             .body_mode = mode, .return_expr = pending_model_return_expr,
             .pending = provenance_get_reg_shadow(env)->pending,
             .write = model_write, .read = model_read,
-            .args = {model_args[0], model_args[1], model_args[2]},
+            .args = model_args,
             .kind = model, .stack_low = rsp,
+            .observation_declined = observation_declined,
         };
         model_bind_frame(&frame);
         if (model_is_allocator(model)) {
             model_allocator_snapshot(env, &frame);
         }
         g_array_append_val(model_frames, frame);
-        if (model_is_byte_writer(model)) ++model_byte_owners;
+        observation_analysis_active_args(&g_array_index(model_frames, ModelFrame,
+                                                        model_frames->len - 1).args);
+        if (model_is_byte_writer(model) && !observation_declined) ++model_byte_owners;
         observation_analysis_model_effects(model_byte_owners == 0);
         observation_analysis_model(true, model_observation_supported(model));
         return 1; /* repeated/nested calls must reenter dispatch */
@@ -10477,7 +10488,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         model_caller_addr = frame.return_pc;
         pending_model_return_expr = frame.return_expr;
         provenance_get_reg_shadow(env)->pending = frame.pending;
-        if (model_is_byte_writer(frame.kind)) --model_byte_owners;
+        if (model_is_byte_writer(frame.kind) && !frame.observation_declined) --model_byte_owners;
         /* An outer complete byte summary consumes entry shadow.  Inner
          * summaries must not first mutate that source (notably memmove's
          * overlapping prefix); semantic/provenance consumers still run. */
@@ -10503,11 +10514,11 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
          * RCX, RDX, RSI, RDI, R8-R11) before installing the modeled
          * return; the pending-alloc return tag (below) re-tags RAX. */
         sem_clobber_caller_saved(env);
-        if (frame.kind == MEMCPY || frame.kind == MEMMOVE ||
-            frame.kind == MEMSET || frame.kind == STRCPY || frame.kind == STRNCPY) {
-            observation_analysis_result(frame.args, 1, 0, 0, 0, 0);
+        if (!frame.observation_declined && (frame.kind == MEMCPY || frame.kind == MEMMOVE ||
+            frame.kind == MEMSET || frame.kind == STRCPY || frame.kind == STRNCPY)) {
+            observation_analysis_result(observation_analysis_args(&frame.args), 1, 0, 0, 0, 0);
         } else if (frame.read.valid) {
-            observation_analysis_result(frame.args, frame.read.mask,
+            observation_analysis_result(observation_analysis_args(&frame.args), frame.read.mask,
                 frame.read.a, frame.read.an, frame.read.b, frame.read.bn);
         }
         PendingAlloc alloc = frame.pending.valid && frame.kind != FREE ?
@@ -10707,8 +10718,10 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         if (model_is_allocator(frame.kind)) {
             model_allocator_complete(env, &frame, base);
         }
+        observation_analysis_release_args(&frame.args);
         top = model_frames->len ?
             &g_array_index(model_frames, ModelFrame, model_frames->len - 1) : NULL;
+        observation_analysis_active_args(top ? &top->args : NULL);
         model_caller_addr = top ? top->return_pc : 0;
         pending_model_return_expr = top ? top->return_expr : NULL;
         provenance_get_reg_shadow(env)->pending = top ? top->pending :

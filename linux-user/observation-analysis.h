@@ -27,7 +27,16 @@ void observation_analysis_unknown(const char *reason, const unsigned *regs,
                                   unsigned nregs, target_ulong addr,
                                   target_ulong size, bool all_regs,
                                   bool all_mem, bool lifetime);
-void observation_analysis_save_args(CPUArchState *env, unsigned args[3]);
+typedef struct ObservationArgs {
+    unsigned ids[3], epoch;
+    uint64_t initialized[3];
+} ObservationArgs;
+void observation_analysis_save_args(CPUArchState *env, ObservationArgs *args);
+const unsigned *observation_analysis_args(ObservationArgs *args);
+void observation_analysis_release_args(ObservationArgs *args);
+void observation_analysis_active_args(ObservationArgs *args);
+/* Checked before provenance reserves its sticky publication slot. */
+bool observation_analysis_accept_finding(target_ulong pc);
 /* Binding kind for a known-zero padding overwrite (no value operands). */
 #define OBSERVATION_ANALYSIS_ZERO_FILL (-1)
 void observation_analysis_bind_args(const unsigned args[3], int kind,

@@ -1215,6 +1215,8 @@ static void prov_fault_fill(PendingProvenanceFault *pf, CPUArchState *env,
         }
         return;
     }
+    if (observation_analysis_enabled &&
+        !observation_analysis_accept_finding(reference_pc)) return;
     ProvPublishedFinding *slot = prov_fault_slot_for_publish(
         pf, quality, origin, pc, addr, size);
     if (slot == NULL) {

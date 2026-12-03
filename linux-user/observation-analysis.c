@@ -13,20 +13,25 @@
 /* Exported by the existing symbolic TCG helper registry. */
 const char *tcg_find_helper(TCGContext *s, uintptr_t value);
 
-#define OBS_OBJECTS 2048
+#define OBS_QUARANTINE 2048
 #define OBS_BYTES (8u * 1024u * 1024u)
 #define OBS_DESCRIPTORS 1000000u
 #define OBS_TEMP_END (16 + TCG_MAX_TEMPS)
 #define OBS_HIDDEN_BASE OBS_TEMP_END
 #define OBS_SAVED_BASE (OBS_HIDDEN_BASE + (sizeof(CPUX86State) + 7) / 8)
-#define OBS_DEPS (OBS_SAVED_BASE + 65536)
+#define OBS_DEPS 65536
 #define OBS_SOURCES 16
 #define OBS_INIT_PAGE 4096
 
 bool observation_analysis_enabled;
 static FILE *trace;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
-static unsigned event_count, max_events = 2000000, object_count;
+static unsigned event_count, max_events = 2000000, branch_count;
+static target_ulong target_fault_pc;
+static bool snapshot_only;
+static unsigned saved_epoch = 1;
+static bool saved_used[OBS_DEPS - OBS_SAVED_BASE];
+static ObservationArgs *active_args;
 static size_t shadow_bytes;
 static uint64_t hit_id;
 static off_t snapshot_end;
@@ -51,7 +56,31 @@ typedef struct ObsObject {
     bool live, lifetime_known;
     uint8_t *init;
 } ObsObject;
-static ObsObject *objects;
+static GHashTable *live_objects;
+static GSequence *object_index;
+static GQueue freed_objects = G_QUEUE_INIT;
+static ObsObject *object_cache;
+static ObsObject *realloc_source;
+
+static size_t bitmap_bytes(target_ulong size)
+{
+    return size / 8 + !!(size & 7);
+}
+
+static void release_bitmap(ObsObject *o)
+{
+    if (!o->init) return;
+    shadow_bytes -= bitmap_bytes(o->size);
+    g_free(o->init);
+    o->init = NULL;
+}
+
+static gint object_compare(gconstpointer a, gconstpointer b, gpointer unused)
+{
+    const ObsObject *x = a, *y = b;
+    (void)unused;
+    return (x->base > y->base) - (x->base < y->base);
+}
 
 typedef enum ObsOpKind { O_INSN, O_DEF, O_PARALLEL, O_LOAD, O_STORE, O_BRANCH, O_DIV, O_BAD } ObsOpKind;
 typedef enum ObsInitKind {
@@ -94,7 +123,7 @@ void observation_analysis_unsupported(const char *reason)
 
 static bool event(void)
 {
-    if (!hit || ended || have_finding || failure) return false;
+    if (!hit || ended || snapshot_only || failure) return false;
     if (++event_count > max_events) {
         observation_analysis_unsupported("window_overflow");
         return false;
@@ -129,7 +158,7 @@ static void unknown_at(target_ulong pc, const char *reason,
                        bool all_regs, bool all_mem, bool lifetime,
                        const char *opcode, const char *helper)
 {
-    if (!observation_analysis_enabled || have_finding || ended) return;
+    if (!observation_analysis_enabled || ended) return;
     if (nregs > OBS_SOURCES || size > OBS_BYTES || addr + size < addr) {
         observation_analysis_unsupported("unknown-effect-capacity");
         return;
@@ -148,8 +177,14 @@ static void unknown_at(target_ulong pc, const char *reason,
     }
     invalidate_initialized(addr, size, all_mem);
     if (lifetime) {
-        for (unsigned i = 0; i < object_count; i++) {
-            ObsObject *o = &objects[i];
+        for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
+             !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+            ObsObject *o = g_sequence_get(it);
+            if (!size || (addr < o->base + o->size && o->base < addr + size))
+                o->lifetime_known = false;
+        }
+        for (GList *it = freed_objects.head; it; it = it->next) {
+            ObsObject *o = it->data;
             if (!size || (addr < o->base + o->size && o->base < addr + size))
                 o->lifetime_known = false;
         }
@@ -194,27 +229,14 @@ static void need(const ObsOp *op)
 
 static ObsObject *object_at(target_ulong addr)
 {
-    static ObsObject *cache[2];
-    static unsigned next, miss_objects;
-    static target_ulong miss_lo, miss_hi;
-    if (miss_objects == object_count && addr >= miss_lo && addr < miss_hi) return NULL;
-    for (unsigned i = 0; i < G_N_ELEMENTS(cache); i++) {
-        ObsObject *o = cache[i];
-        if (o && o->live && addr >= o->base && addr - o->base < o->size) return o;
-    }
-    target_ulong lo = 0, hi = (target_ulong)-1;
-    for (unsigned i = object_count; i > 0; i--) {
-        ObsObject *o = &objects[i - 1];
-        if (!o->live) continue;
-        if (addr >= o->base && addr - o->base < o->size) {
-            cache[next++ & 1] = o;
-            return o;
-        }
-        if (o->base > addr) hi = MIN(hi, o->base);
-        else lo = MAX(lo, o->base + o->size);
-    }
-    miss_objects = object_count; miss_lo = lo; miss_hi = hi;
-    return NULL;
+    if (object_cache && addr >= object_cache->base &&
+        addr - object_cache->base < object_cache->size) return object_cache;
+    ObsObject key = {.base = addr};
+    GSequenceIter *it = g_sequence_search(object_index, &key, object_compare, NULL);
+    if (g_sequence_iter_is_begin(it)) return NULL;
+    ObsObject *o = g_sequence_get(g_sequence_iter_prev(it));
+    if (addr < o->base || addr - o->base >= o->size) return NULL;
+    return object_cache = o;
 }
 
 /* Only ELF data and observed successful writes establish initialization.
@@ -225,12 +247,12 @@ static uint8_t *init_page(target_ulong addr, bool create)
     gpointer key = (gpointer)(uintptr_t)(base / OBS_INIT_PAGE + 1);
     uint8_t *bits = g_hash_table_lookup(init_pages, key);
     if (!bits && create) {
-        if (shadow_bytes > OBS_BYTES - OBS_INIT_PAGE) {
+        if (shadow_bytes > OBS_BYTES - OBS_INIT_PAGE / 8) {
             observation_analysis_unsupported("initialization-shadow-capacity");
             return NULL;
         }
         bits = g_malloc0(OBS_INIT_PAGE / 8);
-        shadow_bytes += OBS_INIT_PAGE;
+        shadow_bytes += OBS_INIT_PAGE / 8;
         if (globals_initialized) {
             target_ulong lo = MAX(base, data_start), hi = MIN(base + OBS_INIT_PAGE, data_end);
             for (target_ulong a = lo; a < hi; a++) bits[(a - base) >> 3] |= 1u << (a & 7);
@@ -263,8 +285,15 @@ static void invalidate_initialized(target_ulong addr, target_ulong size, bool al
 {
     if (all) {
         globals_initialized = false;
-        for (unsigned i = 0; i < object_count; i++)
-            memset(objects[i].init, 0, (objects[i].size + 7) / 8);
+        for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
+             !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+            ObsObject *o = g_sequence_get(it);
+            memset(o->init, 0, bitmap_bytes(o->size));
+        }
+        for (GList *it = freed_objects.head; it; it = it->next) {
+            ObsObject *o = it->data;
+            if (o->init) memset(o->init, 0, bitmap_bytes(o->size));
+        }
         GHashTableIter iter;
         gpointer value;
         g_hash_table_iter_init(&iter, init_pages);
@@ -276,7 +305,7 @@ static void invalidate_initialized(target_ulong addr, target_ulong size, bool al
 
 void observation_analysis_store(target_ulong addr, target_ulong size)
 {
-    if (!observation_analysis_enabled || have_finding || ended || !size) return;
+    if (!observation_analysis_enabled || ended || !size) return;
     if (!model_effects && !executing_main) return;
     if (size > OBS_BYTES || addr + size < addr) {
         observation_analysis_unsupported("write-interval-capacity");
@@ -325,13 +354,14 @@ static void snapshot(CPUArchState *env)
         return;
     }
     projected += 4096;
-    for (unsigned i = 0; i < object_count; i++) {
-        if (!objects[i].live) continue;
-        if (objects[i].size > OBS_BYTES - projected) {
+    for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
+         !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+        const ObsObject *o = g_sequence_get(it);
+        if (o->size > OBS_BYTES - projected) {
             observation_analysis_unsupported("cumulative-snapshot-capacity");
             return;
         }
-        projected += objects[i].size;
+        projected += o->size;
     }
     if (projected > OBS_BYTES - MIN(snapshot_bytes, OBS_BYTES)) {
         observation_analysis_unsupported("cumulative-snapshot-capacity");
@@ -343,7 +373,10 @@ static void snapshot(CPUArchState *env)
         return;
     }
     hit = true;
-    event_count = 0;
+    event_count = branch_count = 0;
+    saved_epoch++;
+    saved_next = OBS_SAVED_BASE;
+    memset(saved_used, 0, sizeof(saved_used));
     pending_valid = false;
     have_finding = false;
     external_pending = false;
@@ -368,14 +401,19 @@ static void snapshot(CPUArchState *env)
     while (stack_size < 4096 && access_ok(VERIFY_READ, sp + stack_size, 1)) stack_size++;
     if (stack_size && !region("stack", sp, stack_size, NULL, &comma)) observation_analysis_unsupported("stack-snapshot-unreadable");
     total += stack_size;
-    for (unsigned i = 0; i < object_count; i++) {
-        ObsObject *o = &objects[i];
-        target_ulong n = o->live ? o->size : 0;
-        if (n > OBS_BYTES - MIN(total, OBS_BYTES) || !region("heap", o->base, n, o, &comma)) {
+    for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
+         !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+        ObsObject *o = g_sequence_get(it);
+        if (o->size > OBS_BYTES - MIN(total, OBS_BYTES) ||
+            !region("heap", o->base, o->size, o, &comma)) {
             observation_analysis_unsupported("heap-snapshot-unreadable-or-capacity");
             break;
         }
-        total += n;
+        total += o->size;
+    }
+    for (GList *it = freed_objects.head; it; it = it->next) {
+        ObsObject *o = it->data;
+        region("heap", o->base, 0, o, &comma);
     }
     fprintf(trace, "]}\n");
     if (total > OBS_BYTES - MIN(snapshot_bytes, OBS_BYTES)) {
@@ -535,7 +573,7 @@ static bool compare(unsigned cond, uint64_t a, uint64_t b, bool word32)
 
 static void record(uint64_t descriptor, uint64_t a, uint64_t b)
 {
-    if (have_finding || ended) return;
+    if (ended) return;
     const ObsOp *op = (const ObsOp *)(uintptr_t)descriptor;
     CPUArchState *env = thread_cpu->env_ptr;
     if (op->kind == O_INSN) {
@@ -598,7 +636,9 @@ static void record(uint64_t descriptor, uint64_t a, uint64_t b)
         defined[op->dst] = true;
         value_initialized[op->dst] = mask;
     }
-    if (!event()) return;
+    if (snapshot_only && op->kind == O_BRANCH) {
+        if (!hit || failure || branch_count++ >= 1024) return;
+    } else if (!event()) return;
     if (op->kind == O_BRANCH) {
         fprintf(trace, "{\"kind\":\"branch\",\"pc\":%" PRIu64 ",\"src\":", (uint64_t)normalized(op->pc));
         ids(op->src, op->count);
@@ -619,7 +659,7 @@ static void record(uint64_t descriptor, uint64_t a, uint64_t b)
 
 static void commit(uint64_t unused, uint64_t a, uint64_t b)
 {
-    if (have_finding || ended) return;
+    if (ended) return;
     (void)unused; (void)a; (void)b;
     if (!pending_valid || sem_allocator_body) return;
     const ObsOp *op = pending_access;
@@ -953,27 +993,97 @@ void observation_analysis_image(target_ulong bias, target_ulong code,
     if (patch_pc + bias < code || patch_pc + bias >= end) observation_analysis_unsupported("patch-outside-main-image");
 }
 
-void observation_analysis_save_args(CPUArchState *env, unsigned args[3])
+static const unsigned argument_regs[] = {7, 6, 2};
+
+static unsigned reserve_arg(void)
+{
+    for (unsigned n = 0; n < G_N_ELEMENTS(saved_used); n++) {
+        unsigned id = saved_next++;
+        if (saved_next == OBS_DEPS) saved_next = OBS_SAVED_BASE;
+        if (!saved_used[id - OBS_SAVED_BASE]) {
+            saved_used[id - OBS_SAVED_BASE] = true;
+            return id;
+        }
+    }
+    observation_analysis_unsupported("saved-argument-capacity");
+    return 0;
+}
+
+const unsigned *observation_analysis_args(ObservationArgs *args)
+{
+    if (!observation_analysis_enabled) return argument_regs;
+    if (!hit || snapshot_only) {
+        /* Summaries still need entry initialization, not caller-saved values
+         * clobbered by the callee. These scratch proofs reserve no frame IDs
+         * and emit no dependencies outside a full event window. */
+        static const unsigned proof_args[] = {OBS_SAVED_BASE, OBS_SAVED_BASE + 1, OBS_SAVED_BASE + 2};
+        for (unsigned i = 0; i < 3; i++) {
+            defined[proof_args[i]] = true;
+            value_initialized[proof_args[i]] = args->initialized[i];
+        }
+        return proof_args;
+    }
+    if (args->epoch == saved_epoch) return args->ids;
+    /* A frame may span a patch visit (e.g. a libc callback). Its entry
+     * arguments are not necessarily the registers at that visit. Keep their
+     * initialization, but explicitly leave their old dependencies unresolved. */
+    args->epoch = saved_epoch;
+    for (unsigned i = 0; i < 3; i++) {
+        args->ids[i] = reserve_arg();
+        unknown_at(current_pc, "model-argument-before-patch", &args->ids[i], 1,
+                   0, 0, false, false, false, NULL, NULL);
+        value_initialized[args->ids[i]] = args->initialized[i];
+    }
+    return args->ids;
+}
+
+void observation_analysis_save_args(CPUArchState *env, ObservationArgs *args)
 {
     (void)env;
-    if (!observation_analysis_enabled) { memset(args, 0, 3 * sizeof(*args)); return; }
-    if (saved_next > OBS_DEPS - 3) {
-        memset(args, 0, 3 * sizeof(*args));
-        observation_analysis_unsupported("saved-argument-capacity");
-        return;
-    }
-    static const unsigned abi[] = {7, 6, 2};
+    memset(args, 0, sizeof(*args));
+    if (!observation_analysis_enabled) return;
+    for (unsigned i = 0; i < 3; i++) args->initialized[i] = value_initialized[argument_regs[i]];
+    if (!hit || snapshot_only) return;
+    args->epoch = saved_epoch;
     for (unsigned i = 0; i < 3; i++) {
-        args[i] = saved_next++;
-        ObsOp d = {.pc = current_pc, .kind = O_DEF, .dst = args[i],
-                   .count = 1, .src = {abi[i]}, .init_kind = I_MOVE};
+        args->ids[i] = reserve_arg();
+        ObsOp d = {.pc = current_pc, .kind = O_DEF, .dst = args->ids[i],
+                   .count = 1, .src = {argument_regs[i]}, .init_kind = I_MOVE};
+        /* Reuse is safe within a window: every reservation defines the new
+         * version, so a reverse slice crosses each call's own operands. */
         record((uintptr_t)&d, 0, 0);
     }
+}
+
+void observation_analysis_release_args(ObservationArgs *args)
+{
+    if (!observation_analysis_enabled || args->epoch != saved_epoch) return;
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned id = args->ids[i];
+        if (id >= OBS_SAVED_BASE && id < OBS_DEPS) saved_used[id - OBS_SAVED_BASE] = false;
+    }
+    args->epoch = 0;
+}
+
+void observation_analysis_active_args(ObservationArgs *args)
+{
+    active_args = args;
+}
+
+bool observation_analysis_accept_finding(target_ulong pc)
+{
+    return !observation_analysis_enabled ||
+        (hit && (!target_fault_pc || normalized(pc) == target_fault_pc));
 }
 
 void observation_analysis_bind_args(const unsigned args[3], int kind, target_ulong old_base)
 {
     if (!observation_analysis_enabled) return;
+    if (realloc_source) {
+        /* A zero-size realloc can retire without publishing a replacement. */
+        release_bitmap(realloc_source);
+        realloc_source = NULL;
+    }
     memcpy(bound_args, args, sizeof(bound_args));
     allocator_kind = kind; allocator_old = old_base;
 }
@@ -982,7 +1092,7 @@ void observation_analysis_result(const unsigned args[3], unsigned mask,
                                  target_ulong a, target_ulong an,
                                  target_ulong b, target_ulong bn)
 {
-    if (!observation_analysis_enabled || have_finding || ended) return;
+    if (!observation_analysis_enabled || ended) return;
     if (an > OBS_BYTES || bn > OBS_BYTES - an || a + an < a || b + bn < b) {
         observation_analysis_unsupported("summary-interval-capacity"); return;
     }
@@ -1029,27 +1139,39 @@ void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulo
                                 uint64_t id, uint32_t gen, int producer)
 {
     if (!observation_analysis_enabled) return;
-    if (object_count == OBS_OBJECTS || size > OBS_BYTES || shadow_bytes + size > OBS_BYTES || base + size < base) {
+    size_t bytes = bitmap_bytes(size);
+    ObsObject *old = producer == PROV_PRODUCER_REALLOC_RETURN ? realloc_source : NULL;
+    size_t old_bytes = old && old->init ? bitmap_bytes(old->size) : 0;
+    if (bytes > OBS_BYTES || shadow_bytes - old_bytes > OBS_BYTES - bytes || base + size < base) {
         observation_analysis_unsupported("object-or-shadow-capacity"); return;
     }
-    ObsObject *o = &objects[object_count++];
+    ObsObject *o = g_new0(ObsObject, 1);
     *o = (ObsObject){.base = base, .size = size, .pc = pc, .id = id, .gen = gen,
                      .live = true, .lifetime_known = true};
-    o->init = g_malloc0((size + 7) / 8 + 1);
-    shadow_bytes += size;
-    if (producer == PROV_PRODUCER_CALLOC_RETURN) memset(o->init, 255, (size + 7) / 8);
-    target_ulong preserved = 0;
-    if (producer == PROV_PRODUCER_REALLOC_RETURN && allocator_old) {
-        for (unsigned i = object_count - 1; i > 0; i--) {
-            ObsObject *old = &objects[i - 1];
-            if (old->base != allocator_old) continue;
-            preserved = MIN(size, old->size);
-            if (old->lifetime_known) {
-                for (target_ulong j = 0; j < preserved; j++) if ((old->init[j >> 3] >> (j & 7)) & 1) o->init[j >> 3] |= 1u << (j & 7);
+    target_ulong preserved = old ? MIN(size, old->size) : 0;
+    if (old && old->init) {
+        o->init = g_realloc(old->init, MAX(bytes, 1));
+        old->init = NULL;
+        shadow_bytes -= old_bytes;
+        if (!old->lifetime_known) memset(o->init, 0, bytes);
+        else {
+            size_t whole = preserved / 8;
+            if (bytes > whole) {
+                unsigned tail = preserved & 7;
+                uint8_t bits = tail ? o->init[whole] & ((1u << tail) - 1) : 0;
+                memset(o->init + whole, 0, bytes - whole);
+                o->init[whole] = bits;
             }
-            break;
         }
+        realloc_source = NULL;
+    } else {
+        o->init = g_malloc0(MAX(bytes, 1));
     }
+    shadow_bytes += bytes;
+    if (producer == PROV_PRODUCER_CALLOC_RETURN) memset(o->init, 255, bytes);
+    g_hash_table_insert(live_objects, (gpointer)(uintptr_t)base, o);
+    g_sequence_insert_sorted(object_index, o, object_compare, NULL);
+    object_cache = NULL;
     ObsOp deps = {.pc = pc};
     if (allocator_kind == PROV_OP_REALLOC) {
         deps.src[deps.count++] = bound_args[0];
@@ -1072,10 +1194,23 @@ void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulo
 void observation_analysis_free(target_ulong base)
 {
     if (!observation_analysis_enabled) return;
-    ObsObject *o = NULL;
-    for (unsigned i = object_count; i > 0; i--) if (objects[i - 1].base == base && objects[i - 1].live) { o = &objects[i - 1]; break; }
+    ObsObject *o = g_hash_table_lookup(live_objects, (gpointer)(uintptr_t)base);
     if (!o) return;
+    g_hash_table_remove(live_objects, (gpointer)(uintptr_t)base);
+    GSequenceIter *it = g_sequence_lookup(object_index, o, object_compare, NULL);
+    if (it) g_sequence_remove(it);
+    object_cache = NULL;
     o->live = false;
+    /* Realloc publishes retirement before creation. Only that pending
+     * transfer needs the old bitmap; ordinary tombstones retain metadata. */
+    if (allocator_kind == PROV_OP_REALLOC && allocator_old == base) realloc_source = o;
+    else release_bitmap(o);
+    g_queue_push_tail(&freed_objects, o);
+    if (freed_objects.length > OBS_QUARANTINE) {
+        ObsObject *old = g_queue_pop_head(&freed_objects);
+        release_bitmap(old);
+        g_free(old);
+    }
     ObsOp deps = {.pc = current_pc, .count = 1, .src = {bound_args[0]}};
     need(&deps);
     if (event()) fprintf(trace, "{\"kind\":\"free\",\"pc\":%" PRIu64 ",\"addr\":%" PRIu64 ",\"object_id\":%" PRIu64 ",\"generation\":%u,\"src\":[%u]}\n", (uint64_t)normalized(current_pc), (uint64_t)base, o->id, o->gen, bound_args[0]);
@@ -1084,7 +1219,7 @@ void observation_analysis_free(target_ulong base)
 void observation_analysis_copy(CPUArchState *env, target_ulong src, target_ulong dst, target_ulong size)
 {
     (void)env;
-    if (!observation_analysis_enabled || !size || have_finding || ended || !model_effects) return;
+    if (!observation_analysis_enabled || !size || ended || !model_effects) return;
     if (size > OBS_BYTES || src + size < src || dst + size < dst) { observation_analysis_unsupported("copy-capacity"); return; }
     if (dst > src) for (target_ulong i = size; i > 0; i--) set_initialized(dst + i - 1, initialized(src + i - 1));
     else for (target_ulong i = 0; i < size; i++) set_initialized(dst + i, initialized(src + i));
@@ -1096,7 +1231,7 @@ void observation_analysis_copy(CPUArchState *env, target_ulong src, target_ulong
 
 void observation_analysis_overwrite(CPUArchState *env, target_ulong addr, target_ulong size, int cls)
 {
-    if (!observation_analysis_enabled || !size || have_finding || ended) return;
+    if (!observation_analysis_enabled || !size || ended) return;
     /* A complete allocator summary owns its internal arena mappings. They do
      * not overwrite caller stack/global bytes or unrelated live objects. */
     if (cls == SEM_OP_MAPPING && sem_allocator_body && !executing_main) return;
@@ -1138,7 +1273,7 @@ void observation_analysis_syscall_return(void)
 void observation_analysis_read(CPUArchState *env, target_ulong addr, target_ulong size)
 {
     (void)env;
-    if (!observation_analysis_enabled || !size || have_finding || ended) return;
+    if (!observation_analysis_enabled || !size || ended) return;
     if (size > OBS_BYTES || addr + size < addr) {
         observation_analysis_unsupported("external-write-capacity"); return;
     }
@@ -1149,21 +1284,45 @@ void observation_analysis_read(CPUArchState *env, target_ulong addr, target_ulon
 void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
 {
     if (!observation_analysis_enabled || ended) return;
-    if (!have_finding) {
-        unsigned unresolved = 0;
-        if (pending_valid) need(pending_access);
-        else if (sig != TARGET_SIGABRT)
-            unknown_at(env->eip, "unsupported-signal-seed", &unresolved, 1,
+    /* A deferred finding is provisional. Keep executing/tracking until a
+     * real signal, which owns the final boundary and native fault identity. */
+    have_finding = false;
+    target_ulong reference_pc = env->eip;
+    provenance_signal_reference_pc(env, env->eip, &reference_pc);
+    bool main = env->eip >= code_start && env->eip < code_end;
+    bool access = main && pending_valid;
+    unsigned unresolved = OBS_HIDDEN_BASE;
+    const unsigned *sources = NULL;
+    unsigned count = 0;
+    if (sig != TARGET_SIGABRT) {
+        if (access) {
+            sources = pending_access->src;
+            count = pending_access->count;
+        } else if (!main && active_args) {
+            sources = observation_analysis_args(active_args);
+            count = 3;
+        } else {
+            sources = &unresolved;
+            count = 1;
+            unknown_at(env->eip, "unsupported-signal-seed", sources, count,
                        0, 0, false, false, false, NULL, NULL);
-        if (event()) {
-            fprintf(trace, "{\"kind\":\"fault\",\"pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\",\"regs\":", (uint64_t)normalized(env->eip), sig);
-            if (pending_valid) ids(pending_access->src, pending_access->count);
-            else if (sig == TARGET_SIGABRT) fprintf(trace, "[]");
-            else ids(&unresolved, 1);
-            fprintf(trace, ",\"mem\":[");
-            if (pending_valid && pending_access->kind != O_DIV) fprintf(trace, "{\"addr\":%" PRIu64 ",\"size\":%u}", (uint64_t)(addr ? addr : pending_addr), pending_access->width);
-            fprintf(trace, "]}\n");
         }
+        ObsOp seed = {.pc = env->eip, .count = count};
+        if (count) memcpy(seed.src, sources, count * sizeof(*sources));
+        need(&seed);
+    }
+    if (hit) {
+        if (!snapshot_only && event_count >= max_events)
+            observation_analysis_unsupported("window_overflow");
+        fprintf(trace, "{\"kind\":\"fault\",\"pc\":%" PRIu64
+                ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\",\"regs\":",
+                (uint64_t)normalized(reference_pc), (uint64_t)env->eip, sig);
+        ids(sources, count);
+        fprintf(trace, ",\"mem\":[");
+        if (access && pending_access->kind != O_DIV && sig != TARGET_SIGABRT)
+            fprintf(trace, "{\"addr\":%" PRIu64 ",\"size\":%u}",
+                    (uint64_t)(addr ? addr : pending_addr), pending_access->width);
+        fprintf(trace, "]}\n");
     }
     observation_analysis_finish(env);
 }
@@ -1174,6 +1333,7 @@ void observation_analysis_finding(void)
     ProvPublishedFinding preferred;
     if (!provenance_snapshot_pending_finding(&preferred)) return;
     const ProvFindingRecord *f = &preferred.payload;
+    if (!observation_analysis_accept_finding(f->access_pc)) return;
     if (have_finding) {
         /* coverage-v7 admits promotion only for the same origin, actual PC,
          * address and width. Never infer a replacement or move its cursor. */
@@ -1187,7 +1347,7 @@ void observation_analysis_finding(void)
         admitted_finding = *f;
         return;
     }
-    if (!event()) return;
+    if (snapshot_only ? !hit || failure : !event()) return;
     finding_source_count = 0;
     if (f->access_width > OBS_BYTES) {
         observation_analysis_unsupported("unsupported-fault-interval-capacity");
@@ -1206,9 +1366,14 @@ void observation_analysis_finding(void)
                                          0, 0, false, false, false);
             finding_sources[finding_source_count++] = unresolved;
         }
+    } else if ((f->actual_pc < code_start || f->actual_pc >= code_end) && active_args) {
+        finding_source_count = 3;
+        memcpy(finding_sources, observation_analysis_args(active_args), sizeof(unsigned) * 3);
     } else {
-        const ObsOp *access = pending_valid && pending_access->pc == f->actual_pc &&
+        const ObsOp *access = f->actual_pc >= code_start && f->actual_pc < code_end &&
+            pending_valid && pending_access->pc == f->actual_pc &&
             pending_addr == f->access_addr ? pending_access :
+            f->actual_pc >= code_start && f->actual_pc < code_end &&
             last_access && last_access->pc == f->actual_pc &&
             last_addr == f->access_addr ? last_access : NULL;
         if (access) {
@@ -1290,6 +1455,19 @@ void observation_analysis_init(void)
     if (!location || errno || !*location || *end || !patch_pc || !path || !*path || !getenv("PLT_INFO_FILE")) {
         fprintf(stderr, "observation-analysis: patch, trace path and PLT_INFO_FILE required\n"); exit(1);
     }
+    const char *mode = getenv("BINRADAR_OBS_MODE");
+    if (mode && strcmp(mode, "full") && strcmp(mode, "snapshot")) {
+        fprintf(stderr, "observation-analysis: invalid capture mode\n"); exit(1);
+    }
+    snapshot_only = mode && !strcmp(mode, "snapshot");
+    const char *fault = getenv("BINRADAR_OBS_FAULT_PC");
+    if (fault) {
+        errno = 0;
+        target_fault_pc = strtoull(fault, &end, 0);
+        if (errno || !*fault || *end || !target_fault_pc) {
+            fprintf(stderr, "observation-analysis: invalid fault PC\n"); exit(1);
+        }
+    }
     const char *cap = getenv("BINRADAR_OBS_MAX_EVENTS");
     if (cap) {
         errno = 0; uint64_t n = strtoull(cap, &end, 10);
@@ -1299,7 +1477,8 @@ void observation_analysis_init(void)
     trace = fopen(path, "w+");
     if (!trace) { perror("observation-analysis trace"); exit(1); }
     fprintf(trace, "{\"kind\":\"header\",\"schema_version\":2}\n"); fflush(trace);
-    objects = g_new0(ObsObject, OBS_OBJECTS);
+    live_objects = g_hash_table_new(g_direct_hash, g_direct_equal);
+    object_index = g_sequence_new(NULL);
     descriptors = g_new0(ObsOp, OBS_DESCRIPTORS);
     init_pages = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     for (unsigned i = 0; i < 16; i++) {
