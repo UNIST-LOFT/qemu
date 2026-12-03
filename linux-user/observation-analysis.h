@@ -6,6 +6,8 @@
 struct TCGContext;
 extern bool observation_analysis_enabled;
 void observation_analysis_init(void);
+/* Successfully mapped main-ELF PT_LOAD bytes, including read-only literals. */
+void observation_analysis_image_range(target_ulong base, target_ulong size);
 void observation_analysis_image(target_ulong bias, target_ulong code,
                                 target_ulong code_end, target_ulong data,
                                 target_ulong data_end);
@@ -16,8 +18,9 @@ void observation_analysis_alloc(target_ulong base, target_ulong size,
 void observation_analysis_free(target_ulong base);
 void observation_analysis_clobber(void);
 void observation_analysis_model(bool active, bool supported);
-/* Disable only nested completed copy/fill summaries owned by an outer write
- * summary; unknown, lifetime, allocation and main-image effects stay active. */
+/* A complete byte summary owns nested copy/fill summaries and DSO body
+ * writes. Register-only/stdio models leave this enabled; main-image callbacks,
+ * lifetime and allocation effects remain active. */
 void observation_analysis_model_effects(bool enabled);
 /* Called only for an exactly resolved __libc_start_main invocation. The
  * collector authenticates forwarded argc/argv against loader metadata. */
@@ -44,6 +47,22 @@ void observation_analysis_bind_args(const unsigned args[3], int kind,
 void observation_analysis_result(const unsigned args[3], unsigned mask,
                                  target_ulong a, target_ulong an,
                                  target_ulong b, target_ulong bn);
+/* Preserve ordered entry dependencies when a model can overwrite its input. */
+void observation_analysis_save_result(ObservationArgs *saved,
+                                      const unsigned args[3], unsigned mask,
+                                      target_ulong a, target_ulong an,
+                                      target_ulong b, target_ulong bn);
+void observation_analysis_result_store(const unsigned args[3], unsigned mask,
+                                       target_ulong a, target_ulong an,
+                                       target_ulong b, target_ulong bn,
+                                       target_ulong dst, target_ulong size);
+/* Paired, nested stdio frames observe actual buffer loads before refill and
+ * successful destination stores; only actual kernel outputs are sys_read. */
+void observation_analysis_stdio_begin(target_ulong read_base,
+                                      target_ulong read_size,
+                                      target_ulong dst, target_ulong capacity);
+void observation_analysis_stdio_end(const unsigned args[3], unsigned mask,
+                                    bool result_reads);
 void observation_analysis_overwrite(CPUArchState *env, target_ulong addr,
                                     target_ulong size, int cls);
 void observation_analysis_copy(CPUArchState *env, target_ulong src,

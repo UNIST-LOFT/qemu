@@ -2526,6 +2526,12 @@ static void load_elf_image(const char *image_name, int image_fd,
     
     if (pinterp_name != NULL) {
         check_all_env_var();
+        for (i = 0; observation_analysis_enabled && i < ehdr->e_phnum; i++) {
+            if (phdr[i].p_type == PT_LOAD) {
+                observation_analysis_image_range(phdr[i].p_vaddr + load_bias,
+                                                  phdr[i].p_memsz);
+            }
+        }
         char *binradar_entrypoint_str = getenv("BINRADAR_ENTRYPOINT");
         if (binradar_entrypoint_str) {
             binradar_entrypoint = strtoul(binradar_entrypoint_str, NULL, 16);

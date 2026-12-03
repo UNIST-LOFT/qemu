@@ -393,18 +393,30 @@ typedef enum {
     STRTOLL,
     STRTOUL,
     STRTOULL,
+    STDIO_OUTPUT,
+    FGETC,
+    GETCHAR,
+    FREAD,
+    FGETS,
+    UNGETC,
 } LIB_MODEL;
 
 typedef struct {
     char* image;
     LIB_MODEL model;
     uintptr_t offset;
-    bool startup_got;
+    bool startup_got, stdin_slot, stdin_indirect;
 } PltInfo;
 
 typedef struct StartupSlot {
     target_ulong addr, target;
 } StartupSlot;
+
+typedef struct StdinSlot {
+    target_ulong addr;
+    bool indirect;
+} StdinSlot;
+static GArray *stdio_stdin_slots;
 
 static GSList* plt_info = NULL;
 static GHashTable* plt_addrs = NULL;
@@ -487,6 +499,10 @@ inline static void parse_plt_info(char* path)
         }
         if (strcmp(token, "__libc_start_main_got") == 0) {
             plt->startup_got = true;
+        } else if (strcmp(token, "__binradar_stdin") == 0 ||
+                   strcmp(token, "__binradar_stdin_got") == 0) {
+            plt->stdin_slot = true;
+            plt->stdin_indirect = strcmp(token, "__binradar_stdin_got") == 0;
         } else if (strcmp(token, "malloc") == 0) {
             plt->model = MALLOC;
         } else if (strcmp(token, "calloc") == 0) {
@@ -524,12 +540,33 @@ inline static void parse_plt_info(char* path)
                     || strcmp(token, "_IO_printf") == 0) {
             plt->model = PRINTF;
         } else if (strcmp(token, "fprintf") == 0
+                    || strcmp(token, "_IO_fprintf") == 0
                     || strcmp(token, "vfprintf") == 0
                     || strcmp(token, "__printf_chk") == 0
+                    || strcmp(token, "__fprintf_chk") == 0
+                    || strcmp(token, "__vfprintf_chk") == 0
                     ) {
             plt->model = FPRINTF;
-        } else if (strcmp(token, "fputc") == 0) {
+        } else if (strcmp(token, "fputc") == 0 || strcmp(token, "putc") == 0 ||
+                   strcmp(token, "_IO_putc") == 0) {
             plt->model = FPUTC;
+        } else if (strcmp(token, "puts") == 0 ||
+                   strcmp(token, "putchar") == 0 ||
+                   strcmp(token, "fwrite") == 0 ||
+                   strcmp(token, "fflush") == 0 ||
+                   strcmp(token, "perror") == 0) {
+            plt->model = STDIO_OUTPUT;
+        } else if (strcmp(token, "fgetc") == 0 || strcmp(token, "getc") == 0 ||
+                   strcmp(token, "_IO_getc") == 0) {
+            plt->model = FGETC;
+        } else if (strcmp(token, "getchar") == 0) {
+            plt->model = GETCHAR;
+        } else if (strcmp(token, "fread") == 0) {
+            plt->model = FREAD;
+        } else if (strcmp(token, "fgets") == 0) {
+            plt->model = FGETS;
+        } else if (strcmp(token, "ungetc") == 0) {
+            plt->model = UNGETC;
         } else if (strcmp(token, "atoi") == 0) {
             plt->model = ATOI;
         } else if (strcmp(token, "atol") == 0) {
@@ -546,7 +583,7 @@ inline static void parse_plt_info(char* path)
             plt->model = STRTOULL;
         }
         token = strtok(NULL, ",");
-        if (!token || (plt->model == 0 && !plt->startup_got)) {
+        if (!token || (plt->model == 0 && !plt->startup_got && !plt->stdin_slot)) {
             free(plt);
             continue;
         }
@@ -729,7 +766,21 @@ void load_image(char* name, uintptr_t addr)
             printf("PLT: image=%s model=%u addr=%lx\n",
                         plt->image, plt->model, (addr + plt->offset));
 #endif
-            if (plt->startup_got) {
+            if (plt->stdin_slot) {
+                if (observation_analysis_enabled && plt->offset <= (target_ulong)-1 - addr) {
+                    if (!stdio_stdin_slots) {
+                        stdio_stdin_slots = g_array_new(FALSE, FALSE, sizeof(StdinSlot));
+                    }
+                    StdinSlot slot = {addr + plt->offset, plt->stdin_indirect};
+                    /* Main-image COPY/GOT relocations take precedence over
+                     * the DSO's original symbol storage after interposition. */
+                    if (addr == symbolic_start_code) {
+                        g_array_prepend_val(stdio_stdin_slots, slot);
+                    } else {
+                        g_array_append_val(stdio_stdin_slots, slot);
+                    }
+                }
+            } else if (plt->startup_got) {
                 if (observation_analysis_enabled && addr == symbolic_start_code) {
                     if (plt->offset > (target_ulong)-1 - addr) {
                         observation_analysis_unsupported("startup-relocation-overflow");
@@ -9839,10 +9890,10 @@ typedef struct ModelFrame {
     ProvenancePending pending;
     ModelWrite write;
     ModelRead read;
-    ObservationArgs args;
+    ObservationArgs args, numeric_result;
     LIB_MODEL kind;
-    bool opaque_seen, observation_declined;
-    target_ulong stack_low, old_size;
+    bool opaque_seen, observation_declined, stdio_tracked, numeric_saved;
+    target_ulong stack_low, old_size, numeric_endptr, stdio_stream;
     GArray *payload_exprs;
     SemCopySnapshot *payload_origins;
 } ModelFrame;
@@ -9865,11 +9916,133 @@ static bool model_is_byte_writer(LIB_MODEL kind)
         kind == STRCPY || kind == STRNCPY;
 }
 
+static bool model_is_numeric(LIB_MODEL kind)
+{
+    return kind == ATOI || kind == ATOL || kind == ATOLL ||
+        kind == STRTOL || kind == STRTOLL || kind == STRTOUL || kind == STRTOULL;
+}
+
+static bool model_is_strto(LIB_MODEL kind)
+{
+    return kind == STRTOL || kind == STRTOLL || kind == STRTOUL || kind == STRTOULL;
+}
+
+static bool model_is_stdio_input(LIB_MODEL kind)
+{
+    return kind == FGETC || kind == GETCHAR || kind == FREAD || kind == FGETS ||
+        kind == UNGETC;
+}
+
+static bool model_is_stdio_output(LIB_MODEL kind)
+{
+    return kind == PRINTF || kind == FPRINTF || kind == FPUTC || kind == STDIO_OUTPUT;
+}
+
 static bool model_observation_supported(LIB_MODEL kind)
 {
     return model_is_allocator(kind) || model_is_byte_writer(kind) ||
-        kind == STRLEN || kind == STRNLEN || kind == STRCMP ||
-        kind == STRNCMP || kind == MEMCMP || kind == MEMCHR;
+        model_is_numeric(kind) || model_is_stdio_input(kind) ||
+        model_is_stdio_output(kind) || kind == STRLEN || kind == STRNLEN ||
+        kind == STRCMP || kind == STRNCMP || kind == MEMCMP || kind == MEMCHR;
+}
+
+/* Audited x86-64 glibc FILE prefix.  Never cast guest storage to the host's
+ * FILE type: inspect the ABI magic and validate each bounded guest interval.
+ * Other stream implementations simply retain scoped unresolved effects. */
+static bool model_stdio_buffer(target_ulong stream, target_ulong *base,
+                                target_ulong *size)
+{
+    struct {
+        uint32_t flags, padding;
+        target_ulong read_ptr, read_end, read_base;
+    } prefix;
+    if (!prov_range_readable(stream, sizeof(prefix))) return false;
+    memcpy(&prefix, g2h(stream), sizeof(prefix));
+    if ((prefix.flags & 0xffff0000u) != 0xfbad0000u ||
+        prefix.read_end < prefix.read_ptr ||
+        prefix.read_end - prefix.read_ptr > MODEL_SCAN_MAX_BYTES ||
+        !prov_range_readable(prefix.read_ptr, prefix.read_end - prefix.read_ptr)) {
+        return false;
+    }
+    *base = prefix.read_ptr;
+    *size = prefix.read_end - prefix.read_ptr;
+    return true;
+}
+
+static target_ulong model_stdio_stdin(void)
+{
+    if (!stdio_stdin_slots) return 0;
+    for (guint i = 0; i < stdio_stdin_slots->len; i++) {
+        const StdinSlot *slot = &g_array_index(stdio_stdin_slots, StdinSlot, i);
+        target_ulong ptr = slot->addr, stream, base, size;
+        if (!prov_range_readable(ptr, sizeof(ptr))) continue;
+        memcpy(&stream, g2h(ptr), sizeof(stream));
+        if (slot->indirect) {
+            if (!prov_range_readable(stream, sizeof(ptr))) continue;
+            memcpy(&stream, g2h(stream), sizeof(stream));
+        }
+        if (model_stdio_buffer(stream, &base, &size)) return stream;
+    }
+    return 0;
+}
+
+static void model_stdio_start(CPUArchState *env, ModelFrame *frame)
+{
+    if (!observation_analysis_enabled || !model_is_stdio_input(frame->kind)) return;
+    target_ulong stream, dst = 0, capacity = 0, base, size;
+    switch (frame->kind) {
+    case FREAD:
+        stream = env->regs[R_ECX];
+        dst = env->regs[R_EDI];
+        if (__builtin_mul_overflow(env->regs[R_ESI], env->regs[R_EDX], &capacity)) return;
+        break;
+    case FGETS:
+        stream = env->regs[R_EDX];
+        dst = env->regs[R_EDI];
+        capacity = (int)env->regs[R_ESI] > 0 ? (int)env->regs[R_ESI] : 0;
+        break;
+    case UNGETC:
+        stream = env->regs[R_ESI];
+        break;
+    case GETCHAR:
+        stream = model_stdio_stdin();
+        break;
+    default:
+        stream = env->regs[R_EDI];
+        break;
+    }
+    if (!model_stdio_buffer(stream, &base, &size) ||
+        capacity > MODEL_SCAN_MAX_BYTES ||
+        (capacity && !prov_range_writable(dst, capacity))) return;
+    frame->stdio_stream = stream;
+    frame->stdio_tracked = true;
+    observation_analysis_stdio_begin(base, size, dst, capacity);
+}
+
+static void model_stdio_complete(CPUArchState *env, ModelFrame *frame)
+{
+    if (!frame->stdio_tracked) return;
+    const unsigned *args = observation_analysis_args(&frame->args);
+    bool failed = ((frame->kind == FGETC || frame->kind == GETCHAR ||
+                    frame->kind == UNGETC) && (int)env->regs[R_EAX] == EOF) ||
+        ((frame->kind == FREAD || frame->kind == FGETS) && env->regs[R_EAX] == 0);
+    unsigned mask = frame->kind == GETCHAR ? 0 : frame->kind == FGETC ? 1 :
+        frame->kind == UNGETC ? 3 : 7;
+    observation_analysis_stdio_end(args, mask, frame->kind != UNGETC);
+    if (failed) {
+        /* No byte source explains EOF/error or stream status.  Keep only
+         * that return unresolved; successful partial destination writes and
+         * real syscall inputs have already been published independently. */
+        const unsigned result[] = {0};
+        observation_analysis_unknown("stdio-eof-or-error-return", result, 1,
+                                     0, 0, false, false, false);
+    } else if (frame->kind == UNGETC) {
+        target_ulong base, size;
+        if (model_stdio_buffer(frame->stdio_stream, &base, &size) && size) {
+            observation_analysis_result_store(args, 1, 0, 0, 0, 0, base, 1);
+            observation_analysis_result(args, 1, 0, 0, 0, 0);
+        }
+    }
 }
 
 static void model_bind_frame(ModelFrame *frame)
@@ -10122,9 +10295,10 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         return 0;
     }
     if (!returning && model > 0 && (!top || rsp < top->entry_sp)) {
-        /* Numeric/stdio models remain symbolic-only.  A second dispatch at
-         * the same stack depth is the PLT's resolved implementation, not a
-         * nested call. */
+        /* A second dispatch at the same stack depth is the PLT's resolved
+         * implementation, not a nested call. */
+        if (!observation_analysis_enabled &&
+            (model_is_stdio_input(model) || model == STDIO_OUTPUT)) return 0;
         if (!symbolic_mode && !observation_analysis_enabled &&
             model != MALLOC && model != FREE &&
             model != REALLOC && model != CALLOC && model != STRCMP &&
@@ -10143,9 +10317,14 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         pending_model_return_expr = NULL;
         provenance_clear_pending(env);
         // printf("Executing LIB MODEL %d at %lx\n", model, pc);
-        if (observation_analysis_enabled && !model_observation_supported(model)) {
-            /* Numeric conversion may update endptr/errno; stdio may mutate
-             * stream buffers or invoke callbacks.  Do not call them pure. */
+        if (observation_analysis_enabled && model_is_numeric(model)) {
+            mode = model_numeric_observation(env, model_is_strto(model));
+            clear_call_args_temps();
+            clear_xmm_regs(env);
+        } else if (model_is_stdio_input(model) || model == STDIO_OUTPUT ||
+                   (observation_analysis_enabled && model_is_stdio_output(model))) {
+            /* These calls remain real.  FILE, errno and %n mutations are
+             * successful bounded body writes, never a whole-memory barrier. */
             clear_call_args_temps();
             clear_xmm_regs(env);
             mode = 2;
@@ -10438,11 +10617,9 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
              * Preserve the real execution and explicitly retain its unknown
              * return/effects when it does complete. */
             const unsigned clobbered[] = {0, 1, 2, 6, 7, 8, 9, 10, 11};
-            bool writes = model == MEMCPY || model == MEMMOVE ||
-                model == MEMSET || model == STRCPY || model == STRNCPY;
             observation_analysis_unknown(model_scan_failed ?
                 "libc-scan-incomplete" : "libc-preflight-incomplete",
-                clobbered, G_N_ELEMENTS(clobbered), 0, 0, false, writes, false);
+                clobbered, G_N_ELEMENTS(clobbered), 0, 0, false, false, false);
             if (!observation_analysis_enabled) {
                 /* Ordinary symbolic execution keeps its existing fallback. */
                 observation_analysis_release_args(&model_args);
@@ -10469,7 +10646,16 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             .args = model_args,
             .kind = model, .stack_low = rsp,
             .observation_declined = observation_declined,
+            .numeric_endptr = observation_analysis_enabled && model_is_strto(model) &&
+                model_read.valid && model_read.mask != 4 ? env->regs[R_ESI] : 0,
         };
+        if (observation_analysis_enabled && model_is_numeric(model) && frame.read.valid) {
+            observation_analysis_save_result(&frame.numeric_result,
+                observation_analysis_args(&frame.args), frame.read.mask,
+                frame.read.a, frame.read.an, frame.read.b, frame.read.bn);
+            frame.numeric_saved = true;
+        }
+        model_stdio_start(env, &frame);
         model_bind_frame(&frame);
         if (model_is_allocator(model)) {
             model_allocator_snapshot(env, &frame);
@@ -10514,7 +10700,18 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
          * RCX, RDX, RSI, RDI, R8-R11) before installing the modeled
          * return; the pending-alloc return tag (below) re-tags RAX. */
         sem_clobber_caller_saved(env);
-        if (!frame.observation_declined && (frame.kind == MEMCPY || frame.kind == MEMMOVE ||
+        model_stdio_complete(env, &frame);
+        if (frame.numeric_saved) {
+            const unsigned *saved = observation_analysis_args(&frame.numeric_result);
+            if (frame.numeric_endptr &&
+                prov_range_writable(frame.numeric_endptr, sizeof(target_ulong))) {
+                unsigned endptr_args[3] = {saved[0],
+                    observation_analysis_args(&frame.args)[1], 0};
+                observation_analysis_result_store(endptr_args, 3, 0, 0, 0, 0,
+                    frame.numeric_endptr, sizeof(target_ulong));
+            }
+            observation_analysis_result(saved, 1, 0, 0, 0, 0);
+        } else if (!frame.observation_declined && (frame.kind == MEMCPY || frame.kind == MEMMOVE ||
             frame.kind == MEMSET || frame.kind == STRCPY || frame.kind == STRNCPY)) {
             observation_analysis_result(observation_analysis_args(&frame.args), 1, 0, 0, 0, 0);
         } else if (frame.read.valid) {
@@ -10718,6 +10915,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         if (model_is_allocator(frame.kind)) {
             model_allocator_complete(env, &frame, base);
         }
+        if (frame.numeric_saved) observation_analysis_release_args(&frame.numeric_result);
         observation_analysis_release_args(&frame.args);
         top = model_frames->len ?
             &g_array_index(model_frames, ModelFrame, model_frames->len - 1) : NULL;

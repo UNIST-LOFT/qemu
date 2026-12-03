@@ -264,6 +264,65 @@ static inline size_t model_numeric_span(const char* s, int base,
     return i;
 }
 
+/* Probe only bytes the integer grammar examines, including a rejected digit
+ * and the lookahead needed to recognize a hexadecimal prefix.  Observation
+ * mode never runs a second host conversion or writes the guest's endptr. */
+static bool model_numeric_byte(target_ulong s, size_t offset, size_t *width,
+                               unsigned char *value)
+{
+    if (offset >= MODEL_SCAN_MAX_BYTES || s > (target_ulong)-1 - offset) {
+        return model_scan_decline();
+    }
+    /* This grammar advances contiguously (lookahead visits at most two
+     * following bytes), so one permission probe per page is sufficient. */
+    if ((offset == 0 || ((s + offset) & (TARGET_PAGE_SIZE - 1)) == 0) &&
+        !prov_range_readable(s + offset, 1)) return model_scan_decline();
+    *value = *(const unsigned char *)g2h(s + offset);
+    *width = MAX(*width, offset + 1);
+    return true;
+}
+
+static int model_numeric_observation(CPUX86State *env, bool with_base)
+{
+    target_ulong s = env->regs[R_EDI];
+    int base = with_base ? (int)env->regs[R_EDX] : 10;
+    model_read = (ModelRead){.a = s, .mask = with_base ? 5 : 1};
+    /* Invalid bases do not consume the string or write endptr.  errno, if
+     * written by the real implementation, remains an observed body store. */
+    if (base != 0 && (base < 2 || base > 36)) {
+        model_read.mask = 4;
+        model_read.valid = true;
+        return 2;
+    }
+    size_t i = 0, width = 0;
+    unsigned char c, next;
+    if (!model_numeric_byte(s, i, &width, &c)) return 0;
+    while (model_is_space(c)) {
+        if (!model_numeric_byte(s, ++i, &width, &c)) return 0;
+    }
+    if (c == '+' || c == '-') {
+        if (!model_numeric_byte(s, ++i, &width, &c)) return 0;
+    }
+    if ((base == 0 || base == 16) && c == '0') {
+        if (!model_numeric_byte(s, i + 1, &width, &next)) return 0;
+        if (next == 'x' || next == 'X') {
+            if (!model_numeric_byte(s, i + 2, &width, &next)) return 0;
+            if (model_digit_for_base(next, 16) >= 0) {
+                base = 16;
+                i += 2;
+                c = next;
+            }
+        }
+    }
+    if (base == 0) base = c == '0' ? 8 : 10;
+    while (model_digit_for_base(c, base) >= 0) {
+        if (!model_numeric_byte(s, ++i, &width, &c)) return 0;
+    }
+    model_read.an = width;
+    model_read.valid = true;
+    return 2;
+}
+
 static inline int model_has_symbolic_bytes(Expr** exprs, size_t len)
 {
     if (exprs == NULL) {

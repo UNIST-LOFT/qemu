@@ -488,8 +488,10 @@ void sem_reg_overwrite(CPUArchState *env, int reg_idx, SemOpClass cls) {
 }
 
 void sem_mark_unsupported_execution(void) {
+    /* Unsupported semantic classification is not an actual guest-memory
+     * write. Successful helper stores publish their concrete spans. */
     observation_analysis_unknown("unsupported-semantic-producer", NULL, 0,
-                                 0, 0, true, true, true);
+                                 0, 0, true, false, false);
     if (osprey_collect_enabled) {
         osprey_mark_unsupported_execution();
     }
@@ -949,14 +951,10 @@ void sem_mem_helper_access_part(CPUArchState *env, target_ulong addr,
     bool valid_class = sem_op_class_is_valid(cls);
     bool valid_policy = sem_interval_policy_declared(producer, cls, policy,
                                                      size);
-    if (observation_analysis_enabled) {
-        if (!valid_class || !valid_policy) {
-            observation_analysis_unknown("unsupported-helper-store-semantics",
-                                         NULL, 0, 0, 0, true, true, true);
-        } else if (is_store) {
-            observation_analysis_store(addr, size);
-        }
-    }
+    /* This is the successful-helper boundary, unlike write_attempt. Even
+     * an unclassified producer has an actual bounded committed interval. */
+    if (observation_analysis_enabled && is_store)
+        observation_analysis_store(addr, size);
     /* Helper-backed operations publish after the helper succeeds.  If the
      * translator supplied provenance EA metadata, consume it for the first
      * ordered interval even when OSPREY is disabled.  Later parts have no
@@ -1020,7 +1018,7 @@ void sem_mem_maskmov(CPUArchState *env, target_ulong addr,
     if (observation_analysis_enabled) {
         if (!valid_class || !valid_policy || (width != 8 && width != 16)) {
             observation_analysis_unknown("unsupported-sparse-store-semantics",
-                                         NULL, 0, 0, 0, true, true, true);
+                                         NULL, 0, addr, width, false, false, false);
         } else {
             for (uint32_t i = 0; i < width; i++) {
                 if (selected_mask & (1u << i)) observation_analysis_store(addr + i, 1);

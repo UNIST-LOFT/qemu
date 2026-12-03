@@ -5262,6 +5262,7 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
                     return -TARGET_EFAULT;
                 thunk_convert(argptr, buf_temp, arg_type, THUNK_TARGET);
                 unlock_user(argptr, arg, target_size);
+                sem_mem_overwrite(thread_cpu->env_ptr, arg, target_size, SEM_OP_SYSCALL);
             }
             break;
         case IOC_W:
@@ -5286,6 +5287,7 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
                     return -TARGET_EFAULT;
                 thunk_convert(argptr, buf_temp, arg_type, THUNK_TARGET);
                 unlock_user(argptr, arg, target_size);
+                sem_mem_overwrite(thread_cpu->env_ptr, arg, target_size, SEM_OP_SYSCALL);
             }
             break;
         }
@@ -6151,6 +6153,11 @@ static inline abi_long copy_from_user_flock(struct flock64 *fl,
     return 0;
 }
 
+/* Query copyouts initialize fields, not ABI padding between them. */
+#define OBS_FLOCK_FIELD(fl, addr, field) \
+    sem_mem_overwrite(thread_cpu->env_ptr, (addr) + \
+        offsetof(__typeof__(*(fl)), field), sizeof((fl)->field), SEM_OP_SYSCALL)
+
 static inline abi_long copy_to_user_flock(abi_ulong target_flock_addr,
                                           const struct flock64 *fl)
 {
@@ -6168,6 +6175,11 @@ static inline abi_long copy_to_user_flock(abi_ulong target_flock_addr,
     __put_user(fl->l_len, &target_fl->l_len);
     __put_user(fl->l_pid, &target_fl->l_pid);
     unlock_user_struct(target_fl, target_flock_addr, 1);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_type);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_whence);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_start);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_len);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_pid);
     return 0;
 }
 
@@ -6216,6 +6228,11 @@ static inline abi_long copy_to_user_oabi_flock64(abi_ulong target_flock_addr,
     __put_user(fl->l_len, &target_fl->l_len);
     __put_user(fl->l_pid, &target_fl->l_pid);
     unlock_user_struct(target_fl, target_flock_addr, 1);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_type);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_whence);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_start);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_len);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_pid);
     return 0;
 }
 #endif
@@ -6261,8 +6278,15 @@ static inline abi_long copy_to_user_flock64(abi_ulong target_flock_addr,
     __put_user(fl->l_len, &target_fl->l_len);
     __put_user(fl->l_pid, &target_fl->l_pid);
     unlock_user_struct(target_fl, target_flock_addr, 1);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_type);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_whence);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_start);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_len);
+    OBS_FLOCK_FIELD(target_fl, target_flock_addr, l_pid);
     return 0;
 }
+
+#undef OBS_FLOCK_FIELD
 
 static abi_long do_fcntl(int fd, int cmd, abi_ulong arg)
 {
@@ -6339,6 +6363,7 @@ static abi_long do_fcntl(int fd, int cmd, abi_ulong arg)
             target_fox->type = tswap32(fox.type);
             target_fox->pid = tswap32(fox.pid);
             unlock_user_struct(target_fox, arg, 1);
+            sem_mem_overwrite(thread_cpu->env_ptr, arg, sizeof(*target_fox), SEM_OP_SYSCALL);
         }
         break;
 #endif

@@ -2859,7 +2859,6 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                       uintptr_t syscall_arg4, uintptr_t syscall_arg5,
                       uintptr_t syscall_arg6, uintptr_t ret_val) {
     bool bounded_effects = true;
-    bool may_write = true;
     bool observation_probe = snapshot_brobs_syscall(env, syscall_no,
         syscall_arg0, syscall_arg1, syscall_arg2, (abi_long)ret_val);
     if (g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0) {
@@ -3035,7 +3034,6 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         break;
     case TARGET_NR_write:
     case TARGET_NR_pwrite64: // write to file (read from buffer)
-        may_write = false;
         if ((long)ret_val > 0) {
             SnapshotMemAccess mem_access = {
                 .symbolic_addr = false,
@@ -3220,8 +3218,63 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
     case TARGET_NR_getsockopt:
 #endif
         break;
-    /* Audited guest-memory/lifetime no-write contracts.  Unlisted families
-     * are not inferred safe from argument shapes or a missing output event. */
+    case TARGET_NR_getcwd:
+        if ((abi_long)ret_val > 0)
+            sem_mem_overwrite(env, syscall_arg0, ret_val, SEM_OP_SYSCALL);
+        break;
+    case TARGET_NR_rt_sigaction:
+        if ((abi_long)ret_val == 0 && syscall_arg2)
+            sem_mem_overwrite(env, syscall_arg2, sizeof(struct target_sigaction), SEM_OP_SYSCALL);
+        break;
+    case TARGET_NR_rt_sigprocmask:
+        if ((abi_long)ret_val == 0 && syscall_arg2)
+            sem_mem_overwrite(env, syscall_arg2, sizeof(target_sigset_t), SEM_OP_SYSCALL);
+        break;
+#ifdef TARGET_NR_getrlimit
+    case TARGET_NR_getrlimit:
+        if ((abi_long)ret_val == 0)
+            sem_mem_overwrite(env, syscall_arg1, sizeof(struct target_rlimit), SEM_OP_SYSCALL);
+        break;
+#endif
+#ifdef TARGET_NR_prlimit64
+    case TARGET_NR_prlimit64:
+        if ((abi_long)ret_val == 0 && syscall_arg3)
+            sem_mem_overwrite(env, syscall_arg3, sizeof(struct target_rlimit64), SEM_OP_SYSCALL);
+        break;
+#endif
+#ifdef TARGET_NR_arch_prctl
+    case TARGET_NR_arch_prctl:
+        if ((abi_long)ret_val == 0 &&
+            (syscall_arg0 == TARGET_ARCH_GET_FS || syscall_arg0 == TARGET_ARCH_GET_GS))
+            sem_mem_overwrite(env, syscall_arg1, sizeof(abi_ulong), SEM_OP_SYSCALL);
+        break;
+#endif
+    case TARGET_NR_ioctl:
+        /* Generic ioctl conversions publish output at their successful
+         * copy-out site. Unsupported commands write no guest output. */
+        break;
+#ifdef TARGET_NR_fcntl
+    case TARGET_NR_fcntl:
+#endif
+#ifdef TARGET_NR_fcntl64
+    case TARGET_NR_fcntl64:
+#endif
+        /* Scalar queries and setters do not modify caller memory; lock/owner
+         * query copy-outs publish their own bounded outputs. */
+        break;
+    /* Audited guest-memory/lifetime no-write contracts. */
+#ifdef TARGET_NR_access
+    case TARGET_NR_access:
+#endif
+#ifdef TARGET_NR_faccessat
+    case TARGET_NR_faccessat:
+#endif
+    case TARGET_NR_umask:
+    case TARGET_NR_set_tid_address:
+    case TARGET_NR_set_robust_list:
+    case TARGET_NR_rt_sigreturn:
+    case TARGET_NR_exit:
+    case TARGET_NR_exit_group:
     case TARGET_NR_open:
     case TARGET_NR_openat:
     case TARGET_NR_close:
@@ -3269,56 +3322,49 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
 #ifdef TARGET_NR_setsockopt
     case TARGET_NR_setsockopt:
 #endif
-        may_write = false;
         break;
-    case TARGET_NR_brk: // heap adjustment
-        bounded_effects = false;
-        // brk(new_brk_addr)
-        // Handled in snapshot_restore
+    case TARGET_NR_brk:
         trace_mem("New brk %lx received.\n", syscall_arg0);
-        // On shrink (new brk below the previous end), stale shadow tags
-        // in the unmapped tail must not be reloaded after regrowth.
-        if ((long)ret_val < (long)last_brk_end) {
-            sem_mem_overwrite(env, ret_val, last_brk_end - ret_val, SEM_OP_MAPPING);
+        /* A failed brk returns the unchanged break, not negative errno. */
+        if (last_brk_end && ret_val != last_brk_end) {
+            target_ulong lo = MIN(ret_val, last_brk_end);
+            target_ulong hi = MAX(ret_val, last_brk_end);
+            sem_mem_overwrite(env, lo, hi - lo, SEM_OP_MAPPING);
         }
         last_brk_end = ret_val;
         break;
-    // System call that changes heap shape:
-    case TARGET_NR_mmap: // Memory map to file
-        bounded_effects = false;
-        // mmap(addr, size, prot, flags, fd, offset) -> mapped addr
-        snapshot_add_mapping(ret_val, syscall_arg1);
-        // A fresh mapping must never inherit stale shadow entries (an
-        // address previously used by another object).
-        if ((long)ret_val > 0) {
+    case TARGET_NR_mmap:
+        if ((abi_long)ret_val >= 0) {
+            snapshot_add_mapping(ret_val, syscall_arg1);
             sem_mem_overwrite(env, ret_val, syscall_arg1, SEM_OP_MAPPING);
         }
         break;
-    case TARGET_NR_mremap: // memory remap
-        bounded_effects = false;
-        // mremap(old_addr, old_size, new_size, flags, new_addr) -> new addr
-        // snapshot_remove_mapping(syscall_arg0, syscall_arg1);
-        snapshot_add_mapping(ret_val, syscall_arg2);
-        // Old range's shadow entries are stale (pages may be moved/freed).
-        if ((long)ret_val >= 0) {
-            sem_mem_overwrite(env, syscall_arg0, syscall_arg1, SEM_OP_MAPPING);
-            if ((uintptr_t)ret_val != (uintptr_t)syscall_arg0) {
+    case TARGET_NR_mremap:
+        if ((abi_long)ret_val >= 0) {
+            snapshot_add_mapping(ret_val, syscall_arg2);
+            if (ret_val != syscall_arg0) {
+                sem_mem_overwrite(env, syscall_arg0, syscall_arg1, SEM_OP_MAPPING);
                 sem_mem_overwrite(env, ret_val, syscall_arg2, SEM_OP_MAPPING);
+            } else if (syscall_arg1 != syscall_arg2) {
+                target_ulong lo = MIN(syscall_arg1, syscall_arg2);
+                target_ulong hi = MAX(syscall_arg1, syscall_arg2);
+                sem_mem_overwrite(env, syscall_arg0 + lo, hi - lo, SEM_OP_MAPPING);
             }
         }
         break;
-    case TARGET_NR_munmap: // unmap
-        bounded_effects = false;
-        // munmap(addr, length)
-        // snapshot_remove_mapping(syscall_arg0, syscall_arg1);
-        // Invalidate shadow for the unmapped range (stale tags must not
-        // survive an address-space reuse).
-        if ((long)ret_val == 0) {
+    case TARGET_NR_munmap:
+        if ((abi_long)ret_val == 0) {
             sem_mem_overwrite(env, syscall_arg0, syscall_arg1, SEM_OP_MAPPING);
         }
         break;
-    case TARGET_NR_mprotect: // permission
-        bounded_effects = false;
+    case TARGET_NR_mprotect:
+        /* Permission changes neither replace bytes nor end allocations.
+         * PROT_NONE only makes the named range unavailable. */
+        if (!sem_allocator_body && (abi_long)ret_val == 0 &&
+            !(syscall_arg2 & (PROT_READ | PROT_WRITE | PROT_EXEC))) {
+            observation_analysis_unknown("inaccessible-mapping", NULL, 0,
+                                         syscall_arg0, syscall_arg1, false, false, true);
+        }
         break;
     default:
         bounded_effects = false;
@@ -3329,16 +3375,12 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
      * an internal syscall must not invalidate unrelated caller memory. */
     if (observation_analysis_enabled && !sem_allocator_body) {
         if (!bounded_effects) {
-            /* ioctls, async I/O, IPC, mapping/CPU-context operations and any
-             * unaudited family can affect escaped memory and lifetime state.
-             * Never manufacture constants or guess a write set from pointers. */
-            observation_analysis_unknown("unbounded-syscall-effects", NULL, 0,
-                                         0, 0, true, true, true);
-        } else if (may_write && (abi_long)ret_val < 0) {
-            /* Target-ABI conversions can fail after a partial copy-out.
-             * A negative final result is not proof that nothing was written. */
-            observation_analysis_unknown("syscall-output-on-error", NULL, 0,
-                                         0, 0, false, true, false);
+            /* Missing summaries are diagnostic uncertainty, not evidence of
+             * arbitrary writes or allocator destruction. Observed copy-outs
+             * retain their exact intervals, including partial-error outputs. */
+            const unsigned regs[] = {0, 1, 11};
+            observation_analysis_unknown("unmodeled-syscall-effects", regs,
+                                         G_N_ELEMENTS(regs), 0, 0, false, false, false);
         }
     }
 }
