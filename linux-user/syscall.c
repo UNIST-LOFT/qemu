@@ -9786,7 +9786,11 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                                            set, SIGSET_T_SIZE));
 
                 if (!is_error(ret) && arg3) {
-                    host_to_target_timespec(arg3, timeout_ts);
+                    if (!host_to_target_timespec(arg3, timeout_ts)) {
+                        sem_mem_overwrite(env, arg3,
+                                          sizeof(struct target_timespec),
+                                          SEM_OP_SYSCALL);
+                    }
                 }
                 if (arg4) {
                     unlock_user(target_set, arg4, 0);
@@ -9822,6 +9826,16 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 }
             }
             unlock_user(target_pfd, arg1, sizeof(struct target_pollfd) * nfds);
+            if (!is_error(ret)) {
+                /* poll writes every revents field, including zero on timeout;
+                 * fd/events and structure padding remain guest inputs. */
+                for (i = 0; i < nfds; i++) {
+                    sem_mem_overwrite(env,
+                        arg1 + i * sizeof(struct target_pollfd) +
+                        offsetof(struct target_pollfd, revents),
+                        sizeof(target_pfd[i].revents), SEM_OP_SYSCALL);
+                }
+            }
         }
         return ret;
 #endif

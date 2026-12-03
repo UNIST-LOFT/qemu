@@ -2858,6 +2858,8 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                       uintptr_t syscall_arg2, uintptr_t syscall_arg3,
                       uintptr_t syscall_arg4, uintptr_t syscall_arg5,
                       uintptr_t syscall_arg6, uintptr_t ret_val) {
+    bool bounded_effects = true;
+    bool may_write = true;
     bool observation_probe = snapshot_brobs_syscall(env, syscall_no,
         syscall_arg0, syscall_arg1, syscall_arg2, (abi_long)ret_val);
     if (g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0) {
@@ -3033,6 +3035,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         break;
     case TARGET_NR_write:
     case TARGET_NR_pwrite64: // write to file (read from buffer)
+        may_write = false;
         if ((long)ret_val > 0) {
             SnapshotMemAccess mem_access = {
                 .symbolic_addr = false,
@@ -3198,7 +3201,78 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         // msg_namelen/msg_controllen/msg_flags header fields).  No-op here.
         break;
 #endif
+    /* These copy-out sites own their exact intervals, including vector
+     * prefixes captured before an overlapping iovec array can be replaced. */
+    case TARGET_NR_readv:
+#ifdef TARGET_NR_preadv
+    case TARGET_NR_preadv:
+#endif
+#ifdef TARGET_NR_poll
+    case TARGET_NR_poll:
+#endif
+#ifdef TARGET_NR_ppoll
+    case TARGET_NR_ppoll:
+#endif
+#ifdef TARGET_NR_recv
+    case TARGET_NR_recv:
+#endif
+#ifdef TARGET_NR_getsockopt
+    case TARGET_NR_getsockopt:
+#endif
+        break;
+    /* Audited guest-memory/lifetime no-write contracts.  Unlisted families
+     * are not inferred safe from argument shapes or a missing output event. */
+    case TARGET_NR_open:
+    case TARGET_NR_openat:
+    case TARGET_NR_close:
+    case TARGET_NR_lseek:
+    case TARGET_NR_dup:
+    case TARGET_NR_dup2:
+#ifdef TARGET_NR_dup3
+    case TARGET_NR_dup3:
+#endif
+    case TARGET_NR_writev:
+#ifdef TARGET_NR_pwritev
+    case TARGET_NR_pwritev:
+#endif
+    case TARGET_NR_getpid:
+    case TARGET_NR_getppid:
+    case TARGET_NR_gettid:
+    case TARGET_NR_getuid:
+    case TARGET_NR_geteuid:
+    case TARGET_NR_getgid:
+    case TARGET_NR_getegid:
+#ifdef TARGET_NR_socket
+    case TARGET_NR_socket:
+#endif
+#ifdef TARGET_NR_bind
+    case TARGET_NR_bind:
+#endif
+#ifdef TARGET_NR_connect
+    case TARGET_NR_connect:
+#endif
+#ifdef TARGET_NR_listen
+    case TARGET_NR_listen:
+#endif
+#ifdef TARGET_NR_shutdown
+    case TARGET_NR_shutdown:
+#endif
+#ifdef TARGET_NR_send
+    case TARGET_NR_send:
+#endif
+#ifdef TARGET_NR_sendto
+    case TARGET_NR_sendto:
+#endif
+#ifdef TARGET_NR_sendmsg
+    case TARGET_NR_sendmsg:
+#endif
+#ifdef TARGET_NR_setsockopt
+    case TARGET_NR_setsockopt:
+#endif
+        may_write = false;
+        break;
     case TARGET_NR_brk: // heap adjustment
+        bounded_effects = false;
         // brk(new_brk_addr)
         // Handled in snapshot_restore
         trace_mem("New brk %lx received.\n", syscall_arg0);
@@ -3211,6 +3285,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         break;
     // System call that changes heap shape:
     case TARGET_NR_mmap: // Memory map to file
+        bounded_effects = false;
         // mmap(addr, size, prot, flags, fd, offset) -> mapped addr
         snapshot_add_mapping(ret_val, syscall_arg1);
         // A fresh mapping must never inherit stale shadow entries (an
@@ -3220,6 +3295,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         }
         break;
     case TARGET_NR_mremap: // memory remap
+        bounded_effects = false;
         // mremap(old_addr, old_size, new_size, flags, new_addr) -> new addr
         // snapshot_remove_mapping(syscall_arg0, syscall_arg1);
         snapshot_add_mapping(ret_val, syscall_arg2);
@@ -3232,6 +3308,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         }
         break;
     case TARGET_NR_munmap: // unmap
+        bounded_effects = false;
         // munmap(addr, length)
         // snapshot_remove_mapping(syscall_arg0, syscall_arg1);
         // Invalidate shadow for the unmapped range (stale tags must not
@@ -3241,11 +3318,28 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
         }
         break;
     case TARGET_NR_mprotect: // permission
-        // mprotect(start, len, prot)
-        // BINRADAR TODO: implement
+        bounded_effects = false;
         break;
     default:
+        bounded_effects = false;
         break;
+    }
+    /* A modeled allocator owns its opaque body's effects, including arena
+     * mapping changes.  Its return summary publishes payload/lifetime effects;
+     * an internal syscall must not invalidate unrelated caller memory. */
+    if (observation_analysis_enabled && !sem_allocator_body) {
+        if (!bounded_effects) {
+            /* ioctls, async I/O, IPC, mapping/CPU-context operations and any
+             * unaudited family can affect escaped memory and lifetime state.
+             * Never manufacture constants or guess a write set from pointers. */
+            observation_analysis_unknown("unbounded-syscall-effects", NULL, 0,
+                                         0, 0, true, true, true);
+        } else if (may_write && (abi_long)ret_val < 0) {
+            /* Target-ABI conversions can fail after a partial copy-out.
+             * A negative final result is not proof that nothing was written. */
+            observation_analysis_unknown("syscall-output-on-error", NULL, 0,
+                                         0, 0, false, true, false);
+        }
     }
 }
 

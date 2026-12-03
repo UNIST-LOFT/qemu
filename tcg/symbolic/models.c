@@ -1,6 +1,24 @@
 #include "../../linux-user/provenance.h"
 
 #define MODEL_PARSE_MAX_INPUT 64
+#define MODEL_SCAN_MAX_BYTES (1024u * 1024u)
+#define MODEL_SCAN_BUDGET (observation_analysis_enabled ? MODEL_SCAN_MAX_BYTES : SIZE_MAX)
+
+/* Observation facts describe the complete checked logical read, independently
+ * of the packed/capped expression metadata used by symbolic queries. */
+typedef struct ModelRead {
+    target_ulong a, an, b, bn;
+    unsigned mask;
+    bool valid;
+} ModelRead;
+static ModelRead model_read;
+static bool model_scan_failed;
+
+static bool model_scan_decline(void)
+{
+    model_scan_failed = true;
+    return false;
+}
 
 
 /* ---- Guest range validation (Phase 3) ----
@@ -32,44 +50,31 @@ static inline bool prov_range_writable(target_ulong addr, target_ulong size)
     return prov_range_valid(addr, size, PAGE_READ | PAGE_WRITE);
 }
 
-/* Page-probing string scan: prefix length up to the first NUL, or limit for
- * a bounded string operation.  An unbounded scan does the same work as the
- * libc operation rather than imposing an arbitrary cap that would hide long
- * modeled accesses from provenance. */
+/* A cap is a declined summary, never a shortened observation fact.  The
+ * guest still executes the real operation, including its genuine faults. */
 static inline size_t prov_str_scan(const char *s, size_t limit, bool bounded,
                                    bool *probe_ok)
 {
     *probe_ok = true;
-    if (s == NULL) {
-        *probe_ok = false;
-        return 0;
-    }
-    if (bounded && limit == 0) {
-        return 0;
-    }
+    if (bounded && limit == 0) return 0;
     size_t len = 0;
     target_ulong addr = (target_ulong)s;
     for (;;) {
-        size_t chunk = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
-        if (bounded && chunk > limit - len) {
-            chunk = limit - len;
-        }
-        if (!access_ok(VERIFY_READ, addr, chunk)) {
-            *probe_ok = false;
+        size_t chunk = MIN(TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK),
+                            MODEL_SCAN_BUDGET - len);
+        if (bounded) chunk = MIN(chunk, limit - len);
+        if (chunk == 0 || !prov_range_readable(addr, chunk)) {
+            *probe_ok = model_scan_decline();
             return len;
         }
         const char *p = g2h(addr);
         for (size_t i = 0; i < chunk; i++) {
-            if (p[i] == '\0') {
-                return len + i;
-            }
+            if (p[i] == '\0') return len + i;
         }
         len += chunk;
-        if (bounded && len == limit) {
-            return len;
-        }
+        if (bounded && len == limit) return len;
         if (addr > (target_ulong)-1 - chunk) {
-            *probe_ok = false;
+            *probe_ok = model_scan_decline();
             return len;
         }
         addr += chunk;
@@ -86,14 +91,15 @@ static bool prov_compare_scan(target_ulong a, target_ulong b, size_t limit,
     *result = 0;
     while (!bounded || *width < limit) {
         size_t i = *width;
-        if (a > (target_ulong)-1 - i || b > (target_ulong)-1 - i)
-            return false;
+        if (i == MODEL_SCAN_BUDGET || a > (target_ulong)-1 - i ||
+            b > (target_ulong)-1 - i) return model_scan_decline();
         target_ulong aa = a + i, bb = b + i;
         size_t chunk = MIN(TARGET_PAGE_SIZE - (aa & ~TARGET_PAGE_MASK),
                             TARGET_PAGE_SIZE - (bb & ~TARGET_PAGE_MASK));
+        chunk = MIN(chunk, MODEL_SCAN_BUDGET - i);
         if (bounded) chunk = MIN(chunk, limit - i);
         if (!prov_range_readable(aa, chunk) ||
-            !prov_range_readable(bb, chunk)) return false;
+            !prov_range_readable(bb, chunk)) return model_scan_decline();
         const unsigned char *xbytes = g2h(aa), *ybytes = g2h(bb);
         for (size_t j = 0; j < chunk; ++j) {
             unsigned char x = xbytes[j], y = ybytes[j];
@@ -292,18 +298,16 @@ static inline int model_strcmp(CPUX86State* env, uintptr_t pc, uintptr_t n,
     int mode = 2;
     char* s1 = (char *)(uintptr_t)env->regs[R_EDI];
     char* s2 = (char *)(uintptr_t)env->regs[R_ESI];
+    model_read = (ModelRead){.a = (target_ulong)s1, .b = (target_ulong)s2,
+                             .mask = bounded ? 7 : 3, .valid = true};
 
-    if (bounded && n == 0) {
-        return mode;
-    }
-    if (s1 == NULL || s2 == NULL) {
-        return 0;
-    }
+    if (bounded && n == 0) return mode;
 
     size_t width;
     int res;
     if (!prov_compare_scan((target_ulong)s1, (target_ulong)s2, n, bounded,
                            true, &width, &res)) return 0;
+    model_read.an = model_read.bn = width;
     size_t s1_width = width, s2_width = width;
     size_t s1_len = width - (*(unsigned char *)g2h((target_ulong)s1 + width - 1) == 0);
     size_t s2_len = width - (*(unsigned char *)g2h((target_ulong)s2 + width - 1) == 0);
@@ -390,15 +394,14 @@ static inline int model_strlen_scanned(CPUX86State* env, uintptr_t pc,
 {
     int mode = 2;
     char* s1 = (char *)(uintptr_t)env->regs[reg];
+    model_read = (ModelRead){.a = (target_ulong)s1,
+        .mask = (reg == R_EDI ? 1 : 2) |
+                (bounded ? (reg == R_EDI ? 2 : 4) : 0), .valid = true};
 
-    if (bounded && n == 0) {
-        return mode;
-    }
-    if (s1 == NULL) {
-        return 0;
-    }
+    if (bounded && n == 0) return mode;
 
     size_t len = !bounded || s1_len < n ? s1_len + 1 : s1_len;
+    model_read.an = len;
     /* memcheck-only: the host string function reads guest memory without
      * interval checks; validate the read range here (access pc = caller). */
     if (binradar_memcheck_enabled) {
@@ -454,7 +457,8 @@ static inline int model_strlen_scanned(CPUX86State* env, uintptr_t pc,
 static inline int model_strlen(CPUX86State* env, uintptr_t pc, uintptr_t n,
                                bool bounded, int reg)
 {
-    if (bounded && n == 0) return 2;
+    if (bounded && n == 0)
+        return model_strlen_scanned(env, pc, n, bounded, reg, 0);
     bool ok;
     size_t len = prov_str_scan((const char *)(uintptr_t)env->regs[reg],
                                n, bounded, &ok);
@@ -467,22 +471,26 @@ static inline int model_memchr(CPUX86State* env, uintptr_t pc)
 
     uintptr_t p = (uintptr_t)env->regs[R_EDI];
     size_t len = (uintptr_t)env->regs[R_EDX];
-    if (len == 0) {
-        return mode;
-    }
-    if (p == 0) {
-        return 0;
-    }
+    model_read = (ModelRead){.a = p, .mask = 7, .valid = true};
+    if (len == 0) return mode;
 
     char c = (char)(uintptr_t)env->regs[R_ESI];
     void *res = NULL;
     size_t consumed = 0;
     while (consumed < len) {
-        if (p > (target_ulong)-1 - consumed) return 0;
+        if (consumed == MODEL_SCAN_BUDGET ||
+            p > (target_ulong)-1 - consumed) {
+            model_scan_decline();
+            return 0;
+        }
         target_ulong addr = p + consumed;
         size_t chunk = MIN(TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK),
                             len - consumed);
-        if (!prov_range_readable(addr, chunk)) return 0;
+        chunk = MIN(chunk, MODEL_SCAN_BUDGET - consumed);
+        if (!prov_range_readable(addr, chunk)) {
+            model_scan_decline();
+            return 0;
+        }
         const unsigned char *bytes = g2h(addr);
         res = memchr(bytes, (unsigned char)c, chunk);
         if (res) {
@@ -491,6 +499,7 @@ static inline int model_memchr(CPUX86State* env, uintptr_t pc)
         }
         consumed += chunk;
     }
+    model_read.an = consumed;
     len = consumed;
     if (binradar_memcheck_enabled) {
         provenance_model_check_access(env, (target_ulong)p, len, pc, R_EDI);
@@ -524,7 +533,7 @@ static inline int model_memchr(CPUX86State* env, uintptr_t pc)
 
     if (expr == NULL) return mode;
 
-    uint16_t offset = res == NULL ? 0 : (((uintptr_t)res) - p) + 1;
+    uint16_t offset = res == NULL ? 0 : consumed;
 
     uint64_t v = 0;
     v          = PACK_0(v, offset);
@@ -553,17 +562,15 @@ static inline int model_memcmp(CPUX86State* env, uintptr_t pc)
     char* s2 = (char *)(uintptr_t)env->regs[R_ESI];
 
     size_t n = (uintptr_t)env->regs[R_EDX];
-    if (n == 0) {
-        return mode;
-    }
-    if (s1 == NULL || s2 == NULL) {
-        return 0;
-    }
+    model_read = (ModelRead){.a = (target_ulong)s1, .b = (target_ulong)s2,
+                             .mask = 7, .valid = true};
+    if (n == 0) return mode;
 
     size_t consumed;
     int res;
     if (!prov_compare_scan((target_ulong)s1, (target_ulong)s2, n, true,
                            false, &consumed, &res)) return 0;
+    model_read.an = model_read.bn = consumed;
     n = consumed;
     /* memcheck-only: validate the read ranges here (access pc = caller). */
     if (binradar_memcheck_enabled) {

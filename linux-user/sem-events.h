@@ -263,8 +263,9 @@ void sem_reg_overwrite(CPUArchState *env, int reg_idx, SemOpClass cls);
 void sem_context_replace(CPUArchState *env);
 
 /* Mark a successfully decoded but intentionally unsupported guest-memory
- * producer.  The active OSPREY sample is rejected; provenance remains
- * independent and continues its own conservative invalidation. */
+ * producer.  Observation capture records conservative unknown effects; the
+ * active OSPREY sample is rejected.  Provenance remains independent and
+ * continues its own conservative invalidation. */
 void sem_mark_unsupported_execution(void);
 
 /* Modeled-call boundary: invalidate the ABI caller-saved registers in

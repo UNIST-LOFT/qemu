@@ -15,10 +15,26 @@ void observation_analysis_alloc(target_ulong base, target_ulong size,
                                 int producer);
 void observation_analysis_free(target_ulong base);
 void observation_analysis_clobber(void);
-void observation_analysis_return_pointer(void);
 void observation_analysis_model(bool active, bool supported);
-void observation_analysis_allocator(CPUArchState *env, int kind,
+/* Disable only nested completed copy/fill summaries owned by an outer write
+ * summary; unknown, lifetime, allocation and main-image effects stay active. */
+void observation_analysis_model_effects(bool enabled);
+/* Called only for an exactly resolved __libc_start_main invocation. The
+ * collector authenticates forwarded argc/argv against loader metadata. */
+void observation_analysis_main_entry(target_ulong main_pc, target_ulong argc,
+                                     target_ulong argv);
+void observation_analysis_unknown(const char *reason, const unsigned *regs,
+                                  unsigned nregs, target_ulong addr,
+                                  target_ulong size, bool all_regs,
+                                  bool all_mem, bool lifetime);
+void observation_analysis_save_args(CPUArchState *env, unsigned args[3]);
+/* Binding kind for a known-zero padding overwrite (no value operands). */
+#define OBSERVATION_ANALYSIS_ZERO_FILL (-1)
+void observation_analysis_bind_args(const unsigned args[3], int kind,
                                     target_ulong old_base);
+void observation_analysis_result(const unsigned args[3], unsigned mask,
+                                 target_ulong a, target_ulong an,
+                                 target_ulong b, target_ulong bn);
 void observation_analysis_overwrite(CPUArchState *env, target_ulong addr,
                                     target_ulong size, int cls);
 void observation_analysis_copy(CPUArchState *env, target_ulong src,

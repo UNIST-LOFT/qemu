@@ -442,7 +442,8 @@ void sem_mem_copy(CPUArchState *env, target_ulong src, target_ulong dst,
     }
     bool valid_class = sem_op_class_is_valid(cls);
     if (valid_class) observation_analysis_copy(env, src, dst, size);
-    else observation_analysis_unsupported("unknown-copy-semantics");
+    else observation_analysis_unknown("unknown-copy-semantics", NULL, 0,
+                                      0, 0, true, true, true);
     sem_memory_attempt_invalidate(dst, size);
     if (osprey_collect_enabled && env != NULL) {
         if (valid_class) {
@@ -487,7 +488,8 @@ void sem_reg_overwrite(CPUArchState *env, int reg_idx, SemOpClass cls) {
 }
 
 void sem_mark_unsupported_execution(void) {
-    observation_analysis_unsupported("unsupported-semantic-producer");
+    observation_analysis_unknown("unsupported-semantic-producer", NULL, 0,
+                                 0, 0, true, true, true);
     if (osprey_collect_enabled) {
         osprey_mark_unsupported_execution();
     }
@@ -922,11 +924,11 @@ void helper_sem_mem_unsupported(CPUArchState *env, target_ulong pc,
         osprey_helper_intervals_reset(env);
         osprey_sem_transfer_clear(env);
         osprey_sem_ea_clear(env, true);
-        /* An explicitly unsupported guest-memory producer makes the sample
-         * incomplete.  Clearing EA state alone would silently accept a fact
-         * set known to omit architectural accesses. */
-        sem_mark_unsupported_execution();
     }
+    /* Dispatch independently: observation capture normally disables OSPREY,
+     * but must still record this producer's unknown effects.  OSPREY retains
+     * its ordinary incomplete-sample policy in the shared fanout. */
+    sem_mark_unsupported_execution();
 }
 
 void sem_mem_helper_access(CPUArchState *env, target_ulong addr,
@@ -948,9 +950,11 @@ void sem_mem_helper_access_part(CPUArchState *env, target_ulong addr,
     bool valid_policy = sem_interval_policy_declared(producer, cls, policy,
                                                      size);
     if (observation_analysis_enabled) {
-        if (is_store) observation_analysis_store(addr, size);
         if (!valid_class || !valid_policy) {
-            observation_analysis_unsupported("unsupported-helper-store-semantics");
+            observation_analysis_unknown("unsupported-helper-store-semantics",
+                                         NULL, 0, 0, 0, true, true, true);
+        } else if (is_store) {
+            observation_analysis_store(addr, size);
         }
     }
     /* Helper-backed operations publish after the helper succeeds.  If the
@@ -1015,7 +1019,8 @@ void sem_mem_maskmov(CPUArchState *env, target_ulong addr,
     bool valid_policy = sem_interval_policy_declared(producer, cls, policy, 1);
     if (observation_analysis_enabled) {
         if (!valid_class || !valid_policy || (width != 8 && width != 16)) {
-            observation_analysis_unsupported("unsupported-sparse-store-semantics");
+            observation_analysis_unknown("unsupported-sparse-store-semantics",
+                                         NULL, 0, 0, 0, true, true, true);
         } else {
             for (uint32_t i = 0; i < width; i++) {
                 if (selected_mask & (1u << i)) observation_analysis_store(addr + i, 1);

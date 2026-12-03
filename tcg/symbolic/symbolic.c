@@ -399,10 +399,17 @@ typedef struct {
     char* image;
     LIB_MODEL model;
     uintptr_t offset;
+    bool startup_got;
 } PltInfo;
+
+typedef struct StartupSlot {
+    target_ulong addr, target;
+} StartupSlot;
 
 static GSList* plt_info = NULL;
 static GHashTable* plt_addrs = NULL;
+static GArray *startup_slots;
+static bool startup_entry_seen, startup_captured;
 
 /* PLT_INFO_FILE rows are keyed by the basename of the executable the model
  * table was generated from (binradar/find_models_addrs.py uses
@@ -478,7 +485,9 @@ inline static void parse_plt_info(char* path)
             free(plt);
             continue;
         }
-        if (strcmp(token, "malloc") == 0) {
+        if (strcmp(token, "__libc_start_main_got") == 0) {
+            plt->startup_got = true;
+        } else if (strcmp(token, "malloc") == 0) {
             plt->model = MALLOC;
         } else if (strcmp(token, "calloc") == 0) {
             plt->model = CALLOC;
@@ -537,7 +546,7 @@ inline static void parse_plt_info(char* path)
             plt->model = STRTOULL;
         }
         token = strtok(NULL, ",");
-        if (!token || plt->model == 0) {
+        if (!token || (plt->model == 0 && !plt->startup_got)) {
             free(plt);
             continue;
         }
@@ -720,7 +729,22 @@ void load_image(char* name, uintptr_t addr)
             printf("PLT: image=%s model=%u addr=%lx\n",
                         plt->image, plt->model, (addr + plt->offset));
 #endif
-            g_hash_table_insert(plt_addrs, (gpointer)(addr + plt->offset), (gpointer) plt->model);
+            if (plt->startup_got) {
+                if (observation_analysis_enabled && addr == symbolic_start_code) {
+                    if (plt->offset > (target_ulong)-1 - addr) {
+                        observation_analysis_unsupported("startup-relocation-overflow");
+                    } else {
+                        if (!startup_slots) {
+                            startup_slots = g_array_new(FALSE, FALSE, sizeof(StartupSlot));
+                        }
+                        StartupSlot slot = {.addr = addr + plt->offset};
+                        g_array_append_val(startup_slots, slot);
+                    }
+                }
+            } else {
+                g_hash_table_insert(plt_addrs, (gpointer)(addr + plt->offset),
+                                    (gpointer)plt->model);
+            }
         }
         el = g_slist_next(el);
     }
@@ -9814,6 +9838,8 @@ typedef struct ModelFrame {
     Expr *return_expr;
     ProvenancePending pending;
     ModelWrite write;
+    ModelRead read;
+    unsigned args[3];
     LIB_MODEL kind;
     bool opaque_seen;
     target_ulong stack_low, old_size;
@@ -9821,6 +9847,7 @@ typedef struct ModelFrame {
     SemCopySnapshot *payload_origins;
 } ModelFrame;
 static GArray *model_frames;
+static unsigned model_byte_owners;
 
 typedef struct ModelPayloadExpr {
     target_ulong offset;
@@ -9830,6 +9857,25 @@ typedef struct ModelPayloadExpr {
 static bool model_is_allocator(LIB_MODEL kind)
 {
     return kind == MALLOC || kind == CALLOC || kind == REALLOC || kind == FREE;
+}
+
+static bool model_is_byte_writer(LIB_MODEL kind)
+{
+    return kind == MEMCPY || kind == MEMMOVE || kind == MEMSET ||
+        kind == STRCPY || kind == STRNCPY;
+}
+
+static bool model_observation_supported(LIB_MODEL kind)
+{
+    return model_is_allocator(kind) || model_is_byte_writer(kind) ||
+        kind == STRLEN || kind == STRNLEN || kind == STRCMP ||
+        kind == STRNCMP || kind == MEMCMP || kind == MEMCHR;
+}
+
+static void model_bind_frame(const ModelFrame *frame)
+{
+    observation_analysis_bind_args(frame->args, frame->pending.kind,
+                                   frame->pending.arg_ptr);
 }
 
 static void model_allocator_snapshot(CPUArchState *env, ModelFrame *frame)
@@ -9945,19 +9991,32 @@ static void model_register_resolved_plt(const ModelFrame *frame)
     if (kind) g_hash_table_insert(plt_addrs, (gpointer)resolved, kind);
 }
 
-static void model_write_complete(CPUArchState *env, ModelWrite *write)
+static void model_write_complete(CPUArchState *env, const ModelFrame *frame)
 {
+    const ModelWrite *write = &frame->write;
     if (write->size == 0) return;
+    unsigned args[3] = {frame->args[0], frame->args[1], frame->args[2]};
+    if (frame->kind == STRCPY || frame->kind == STRNCPY) {
+        /* The actual checked end (including NUL), not a packed symbolic
+         * query's length, determines copied/padded intervals.  RAX is a
+         * scratch dependency here; the ABI return is installed afterward. */
+        observation_analysis_result(frame->args, frame->read.mask,
+            frame->read.a, frame->read.an, frame->read.b, frame->read.bn);
+        args[2] = 0;
+        observation_analysis_bind_args(args, PROV_OP_NONE, 0);
+    }
     if (write->kind == MEMSET) {
         sem_mem_overwrite(env, write->dst, write->size, SEM_OP_LIBC_MODEL);
     } else {
         sem_mem_copy(env, write->src, write->dst, write->copied,
                      SEM_OP_LIBC_MODEL);
         if (write->copied < write->size) {
+            observation_analysis_bind_args(args, OBSERVATION_ANALYSIS_ZERO_FILL, 0);
             sem_mem_overwrite(env, write->dst + write->copied,
                               write->size - write->copied, SEM_OP_LIBC_MODEL);
         }
     }
+    model_bind_frame(frame);
 }
 
 static bool model_memory_copy_preflight(target_ulong src, target_ulong dst,
@@ -10011,7 +10070,30 @@ static void model_memory_check(CPUArchState *env, target_ulong addr,
     }
 }
 
+static void model_observation_startup(uintptr_t pc, CPUArchState *env)
+{
+    if (!observation_analysis_enabled || startup_captured || !startup_slots) return;
+    if (pc == provenance_main_entry) startup_entry_seen = true;
+    if (!startup_entry_seen) return;
+    for (guint i = 0; i < startup_slots->len; ++i) {
+        StartupSlot *slot = &g_array_index(startup_slots, StartupSlot, i);
+        if (!prov_range_readable(slot->addr, sizeof(slot->target))) continue;
+        memcpy(&slot->target, g2h(slot->addr), sizeof(slot->target));
+        /* A lazy JUMP_SLOT initially points back into the main PLT.  Keep
+         * reading until the loader publishes an executable runtime target;
+         * neither that stub nor a guessed symbol address is the callee. */
+        if (slot->target >= symbolic_start_code &&
+            slot->target < symbolic_end_code) continue;
+        if (pc != slot->target || !(page_get_flags(pc) & PAGE_EXEC)) continue;
+        startup_captured = true;
+        observation_analysis_main_entry(env->regs[R_EDI], env->regs[R_ESI],
+                                         env->regs[R_EDX]);
+        break;
+    }
+}
+
 int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
+    model_observation_startup(pc, cpu);
     if ((symbolic_mode == 0 && !binradar_memcheck_enabled) || plt_addrs == NULL) {
         return 0;
     }
@@ -10042,20 +10124,31 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         /* Numeric/stdio models remain symbolic-only.  A second dispatch at
          * the same stack depth is the PLT's resolved implementation, not a
          * nested call. */
-        if (!symbolic_mode && model != MALLOC && model != FREE &&
+        if (!symbolic_mode && !observation_analysis_enabled &&
+            model != MALLOC && model != FREE &&
             model != REALLOC && model != CALLOC && model != STRCMP &&
             model != STRNCMP && model != STRLEN && model != STRNLEN &&
             model != MEMCHR && model != MEMCMP && model != MEMMOVE &&
             model != MEMCPY && model != MEMSET && model != STRCPY &&
             model != STRNCPY) return 0;
         if (!prov_range_readable(rsp, sizeof(target_ulong))) return 0;
+        unsigned model_args[3] = {0};
+        observation_analysis_save_args(env, model_args);
         model_caller_addr = *(target_ulong *)g2h(rsp);
         mode = 0;
         model_write = (ModelWrite){0};
+        model_read = (ModelRead){0};
+        model_scan_failed = false;
         pending_model_return_expr = NULL;
         provenance_clear_pending(env);
         // printf("Executing LIB MODEL %d at %lx\n", model, pc);
-        if (model == STRCMP) {
+        if (observation_analysis_enabled && !model_observation_supported(model)) {
+            /* Numeric conversion may update endptr/errno; stdio may mutate
+             * stream buffers or invoke callbacks.  Do not call them pure. */
+            clear_call_args_temps();
+            clear_xmm_regs(env);
+            mode = 2;
+        } else if (model == STRCMP) {
             // printf("[0x%lx] strcmp(%s, %s)\n", model_caller_addr, (char *)(uintptr_t)env->regs[R_EDI], (char *)(uintptr_t)env->regs[R_ESI]);
             mode = model_strcmp(env, model_caller_addr, 0, false);
             if (mode != 0) {
@@ -10339,6 +10432,15 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         } 
         // printf("Return address is %lx [%lx]\n", model_caller_addr, rsp);
         if (mode == 0) {
+            /* A failed/budgeted scan is not a shorter successful summary.
+             * Preserve the real execution and explicitly retain its unknown
+             * return/effects when it does complete. */
+            const unsigned clobbered[] = {0, 1, 2, 6, 7, 8, 9, 10, 11};
+            bool writes = model == MEMCPY || model == MEMMOVE ||
+                model == MEMSET || model == STRCPY || model == STRNCPY;
+            observation_analysis_unknown(model_scan_failed ?
+                "libc-scan-incomplete" : "libc-preflight-incomplete",
+                clobbered, G_N_ELEMENTS(clobbered), 0, 0, false, writes, false);
             /* Declined preflight: preserve the outer call, if any, and let
              * the real guest body own its fault. */
             model_caller_addr = top ? top->return_pc : 0;
@@ -10355,18 +10457,18 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             .return_pc = model_caller_addr, .entry_pc = pc, .entry_sp = rsp,
             .body_mode = mode, .return_expr = pending_model_return_expr,
             .pending = provenance_get_reg_shadow(env)->pending,
-            .write = model_write, .kind = model, .stack_low = rsp,
+            .write = model_write, .read = model_read,
+            .args = {model_args[0], model_args[1], model_args[2]},
+            .kind = model, .stack_low = rsp,
         };
-        if (model == MEMCPY || model == MEMMOVE || model == MEMSET) {
-            observation_analysis_allocator(env, PROV_OP_NONE, 0);
-        }
+        model_bind_frame(&frame);
         if (model_is_allocator(model)) {
-            observation_analysis_allocator(env, frame.pending.kind, frame.pending.arg_ptr);
             model_allocator_snapshot(env, &frame);
         }
         g_array_append_val(model_frames, frame);
-        observation_analysis_model(true, model_is_allocator(model) ||
-            model == MEMMOVE || model == MEMCPY || model == MEMSET);
+        if (model_is_byte_writer(model)) ++model_byte_owners;
+        observation_analysis_model_effects(model_byte_owners == 0);
+        observation_analysis_model(true, model_observation_supported(model));
         return 1; /* repeated/nested calls must reenter dispatch */
     }
     if (returning) {
@@ -10375,9 +10477,16 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         model_caller_addr = frame.return_pc;
         pending_model_return_expr = frame.return_expr;
         provenance_get_reg_shadow(env)->pending = frame.pending;
-        model_write_complete(env, &frame.write);
+        if (model_is_byte_writer(frame.kind)) --model_byte_owners;
+        /* An outer complete byte summary consumes entry shadow.  Inner
+         * summaries must not first mutate that source (notably memmove's
+         * overlapping prefix); semantic/provenance consumers still run. */
+        observation_analysis_model_effects(model_byte_owners == 0);
+        model_bind_frame(&frame);
+        model_write_complete(env, &frame);
         g_array_set_size(model_frames, model_frames->len - 1);
-        observation_analysis_model(model_frames->len != 0, true);
+        observation_analysis_model(model_frames->len != 0,
+                                   model_observation_supported(frame.kind));
         // printf("Switch mode back\n");
         if (symbolic_mode) {
             Expr* ret_expr = take_pending_model_return_expr();
@@ -10394,8 +10503,12 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
          * RCX, RDX, RSI, RDI, R8-R11) before installing the modeled
          * return; the pending-alloc return tag (below) re-tags RAX. */
         sem_clobber_caller_saved(env);
-        if (frame.kind == MEMCPY || frame.kind == MEMMOVE || frame.kind == MEMSET) {
-            observation_analysis_return_pointer();
+        if (frame.kind == MEMCPY || frame.kind == MEMMOVE ||
+            frame.kind == MEMSET || frame.kind == STRCPY || frame.kind == STRNCPY) {
+            observation_analysis_result(frame.args, 1, 0, 0, 0, 0);
+        } else if (frame.read.valid) {
+            observation_analysis_result(frame.args, frame.read.mask,
+                frame.read.a, frame.read.an, frame.read.b, frame.read.bn);
         }
         PendingAlloc alloc = frame.pending.valid && frame.kind != FREE ?
             snapshot_trace_get_pending_allocs(pc) : (PendingAlloc){0};
@@ -10601,6 +10714,12 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         provenance_get_reg_shadow(env)->pending = top ? top->pending :
             (ProvenancePending){0};
         mode = top ? top->body_mode : 0;
+        if (top) {
+            model_bind_frame(top);
+        } else {
+            const unsigned no_args[3] = {0};
+            observation_analysis_bind_args(no_args, PROV_OP_NONE, 0);
+        }
         return 1;
     }
     /* A callback into main text must not inherit the library model's
