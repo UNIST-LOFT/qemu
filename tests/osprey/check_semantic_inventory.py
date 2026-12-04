@@ -433,6 +433,15 @@ def event_arguments(event_text):
     return split_args(event_text[opening + 1:-1])
 
 
+def _authoritative_cpu_state(expression):
+    """Recognize complete audited CPU-state expressions, not name prefixes."""
+    return re.fullmatch(
+        r"\s*(?:\(\s*CPUArchState\s*\*\s*\)\s*)?"
+        r"(?:env|cpu_env|&\s*env|thread_cpu\s*->\s*env_ptr)\s*",
+        mask_c_source(expression),
+    ) is not None
+
+
 def event_class_token(event_name, event_text):
     """Resolve literal class arguments; typed producer wrappers are fixed."""
     fixed_classes = {
@@ -1431,14 +1440,11 @@ def main():
                         f"{filename}:{source_line(file_text, event_start)}: "
                         f"dynamic {event_name} lacks a literal SemOpClass")
                     continue
-                # Stage 2.4: overwrite/copy events are environment-aware
-                # boundaries; the first argument must be an authoritative
-                # CPUArchState expression (env / cpu_env), never a NULL
-                # literal or a bare address.
+                # Syscall helpers without an env parameter use the current
+                # thread's CPU. Match the whole expression: a name prefix
+                # does not make pointer arithmetic or another field authoritative.
                 args = event_arguments(event_text)
-                if not args or not re.match(
-                        r"^(?:env|cpu_env|&env|\(\s*CPUArchState\s*\*"
-                        r"\s*\)\s*(?:env|cpu_env))\b", args[0]):
+                if not args or not _authoritative_cpu_state(args[0]):
                     errors.append(
                         f"{filename}:{source_line(file_text, event_start)}: "
                         f"dynamic {event_name} lacks an authoritative "

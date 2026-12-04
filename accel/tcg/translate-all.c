@@ -1266,7 +1266,10 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         cpu_tb_jmp_cache_clear(cpu);
     }
 
+    /* Both tables contain TBs allocated in the region being recycled. */
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+    qht_reset_size(&tb_ctx.htable_concrete, CODE_GEN_HTABLE_SIZE);
+    tb_ctx.htable_id = 0;
     page_flush_tb();
 
     tcg_region_reset_all();
@@ -1324,6 +1327,7 @@ static void tb_invalidate_check(target_ulong address)
 {
     address &= TARGET_PAGE_MASK;
     qht_iter(&tb_ctx.htable, do_tb_invalidate_check, &address);
+    qht_iter(&tb_ctx.htable_concrete, do_tb_invalidate_check, &address);
 }
 
 static void do_tb_page_check(void *p, uint32_t hash, void *userp)
@@ -1343,6 +1347,7 @@ static void do_tb_page_check(void *p, uint32_t hash, void *userp)
 static void tb_page_check(void)
 {
     qht_iter(&tb_ctx.htable, do_tb_page_check, NULL);
+    qht_iter(&tb_ctx.htable_concrete, do_tb_page_check, NULL);
 }
 
 #endif /* CONFIG_USER_ONLY */
@@ -1467,9 +1472,12 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     phys_pc = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
     h = tb_hash_func(phys_pc, tb->pc, tb->flags, tb_cflags(tb) & CF_HASH_MASK,
                      tb->trace_vcpu_dstate);
-    if (!(tb->cflags & CF_NOCACHE) &&
-        !qht_remove(&tb_ctx.htable, tb, h)) {
-        return;
+    if (!(tb->cflags & CF_NOCACHE)) {
+        bool removed = qht_remove(&tb_ctx.htable, tb, h);
+        removed |= qht_remove(&tb_ctx.htable_concrete, tb, h);
+        if (!removed) {
+            return;
+        }
     }
 
     /* remove the TB from the page list */

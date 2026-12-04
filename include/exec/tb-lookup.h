@@ -17,6 +17,7 @@
 #include "exec/tb-hash.h"
 
 #include "../../tcg/symbolic/symbolic-instrumentation.h"
+#include "observation-analysis.h"
 
 void symbolic_mode_flush(CPUState *cpu);
 
@@ -35,8 +36,10 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
     int is_model = is_symbolic_model(*pc, env);
     if (is_model) {
         tb_ctx.last_has_switched = *pc;
-        symbolic_mode_flush(cpu);
-        // tb_flush(cpu);
+        /* Observation models need a dispatch boundary, not a second cache. */
+        if (!observation_analysis_enabled) {
+            symbolic_mode_flush(cpu);
+        }
     }
 #endif
 

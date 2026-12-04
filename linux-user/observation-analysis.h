@@ -47,6 +47,8 @@ void observation_analysis_bind_args(const unsigned args[3], int kind,
 void observation_analysis_result(const unsigned args[3], unsigned mask,
                                  target_ulong a, target_ulong an,
                                  target_ulong b, target_ulong bn);
+/* A real file-position/status result, not an invented kernel byte interval. */
+void observation_analysis_io_result(void);
 /* Preserve ordered entry dependencies when a model can overwrite its input. */
 void observation_analysis_save_result(ObservationArgs *saved,
                                       const unsigned args[3], unsigned mask,

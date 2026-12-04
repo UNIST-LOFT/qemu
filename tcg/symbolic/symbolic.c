@@ -399,6 +399,8 @@ typedef enum {
     FREAD,
     FGETS,
     UNGETC,
+    FTELL,
+    FSEEK,
 } LIB_MODEL;
 
 typedef struct {
@@ -567,6 +569,12 @@ inline static void parse_plt_info(char* path)
             plt->model = FGETS;
         } else if (strcmp(token, "ungetc") == 0) {
             plt->model = UNGETC;
+        } else if (strcmp(token, "ftell") == 0 || strcmp(token, "ftello") == 0 ||
+                   strcmp(token, "ftello64") == 0) {
+            plt->model = FTELL;
+        } else if (strcmp(token, "fseek") == 0 || strcmp(token, "fseeko") == 0 ||
+                   strcmp(token, "fseeko64") == 0) {
+            plt->model = FSEEK;
         } else if (strcmp(token, "atoi") == 0) {
             plt->model = ATOI;
         } else if (strcmp(token, "atol") == 0) {
@@ -9942,7 +9950,8 @@ static bool model_observation_supported(LIB_MODEL kind)
 {
     return model_is_allocator(kind) || model_is_byte_writer(kind) ||
         model_is_numeric(kind) || model_is_stdio_input(kind) ||
-        model_is_stdio_output(kind) || kind == STRLEN || kind == STRNLEN ||
+        model_is_stdio_output(kind) || kind == FTELL || kind == FSEEK ||
+        kind == STRLEN || kind == STRNLEN ||
         kind == STRCMP || kind == STRNCMP || kind == MEMCMP || kind == MEMCHR;
 }
 
@@ -10298,7 +10307,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         /* A second dispatch at the same stack depth is the PLT's resolved
          * implementation, not a nested call. */
         if (!observation_analysis_enabled &&
-            (model_is_stdio_input(model) || model == STDIO_OUTPUT)) return 0;
+            (model_is_stdio_input(model) || model == STDIO_OUTPUT ||
+             model == FTELL || model == FSEEK)) return 0;
         if (!symbolic_mode && !observation_analysis_enabled &&
             model != MALLOC && model != FREE &&
             model != REALLOC && model != CALLOC && model != STRCMP &&
@@ -10322,7 +10332,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             clear_call_args_temps();
             clear_xmm_regs(env);
         } else if (model_is_stdio_input(model) || model == STDIO_OUTPUT ||
-                   (observation_analysis_enabled && model_is_stdio_output(model))) {
+                   (observation_analysis_enabled &&
+                    (model_is_stdio_output(model) || model == FTELL || model == FSEEK))) {
             /* These calls remain real.  FILE, errno and %n mutations are
              * successful bounded body writes, never a whole-memory barrier. */
             clear_call_args_temps();
@@ -10701,6 +10712,20 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
          * return; the pending-alloc return tag (below) re-tags RAX. */
         sem_clobber_caller_saved(env);
         model_stdio_complete(env, &frame);
+        if (frame.kind == FTELL || frame.kind == FSEEK) {
+            /* A tell may read cached FILE state, and a seek may change it
+             * without new payload bytes. Never label these as kernel reads
+             * or pretend that the return is a pre-patch scalar constant. */
+            bool failed = frame.kind == FTELL ? (int64_t)env->regs[R_EAX] < 0 :
+                                              (int)env->regs[R_EAX] != 0;
+            if (failed) {
+                const unsigned result[] = {0};
+                observation_analysis_unknown("stdio-position-error-return", result, 1,
+                                             0, 0, false, false, false);
+            } else {
+                observation_analysis_io_result();
+            }
+        }
         if (frame.numeric_saved) {
             const unsigned *saved = observation_analysis_args(&frame.numeric_result);
             if (frame.numeric_endptr &&

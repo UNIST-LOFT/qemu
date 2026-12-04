@@ -38,6 +38,11 @@ void observation_analysis_clobber(void)
     require_disabled();
 }
 
+void observation_analysis_io_result(void)
+{
+    require_disabled();
+}
+
 void observation_analysis_overwrite(CPUArchState *env, target_ulong addr,
                                     target_ulong size, int cls)
 {
@@ -61,6 +66,16 @@ void observation_analysis_store(target_ulong addr, target_ulong size)
 void observation_analysis_unsupported(const char *reason)
 {
     (void)reason;
+    require_disabled();
+}
+
+void observation_analysis_unknown(const char *reason, const unsigned *regs,
+                                  unsigned nregs, target_ulong addr,
+                                  target_ulong size, bool all_regs,
+                                  bool all_mem, bool lifetime)
+{
+    (void)reason; (void)regs; (void)nregs; (void)addr; (void)size;
+    (void)all_regs; (void)all_mem; (void)lifetime;
     require_disabled();
 }
 
