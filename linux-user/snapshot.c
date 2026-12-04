@@ -88,15 +88,8 @@ static size_t binradar_exclude_regions_cap = 0;
 static e9_relocated_instruction *e9_instructions = NULL;
 static size_t e9_instructions_len = 0;
 
-typedef struct e9_relocated_call {
-    target_ulong jump_addr;
-    target_ulong call_site;
-    target_ulong ret_addr;
-} e9_relocated_call;
-
 static e9_relocated_call *e9_relocated_calls = NULL;
 static size_t e9_relocated_calls_len = 0;
-static size_t e9_relocated_calls_cap = 0;
 
 GHashTable *coverage_log_edges_cnt = NULL;
 static SnapshotState g_snapshot;
@@ -261,51 +254,21 @@ static void check_env_var(const char *name) {
 }
 
 void parse_e9_relocated_calls(uintptr_t load_bias) {
-    // Expected format: "0x<jump>:0x<site>:0x<ret>,0x<jump>:0x<site>:0x<ret>,..."
-    // One record per E9Patch CALLQ relocation: the address of the jump that
-    // re-implements the call, the original call site, and the return address.
-    char *value = getenv("E9_RELOCATED_CALL_JUMPS");
-    if (value == NULL || value[0] == '\0') {
-        return;
+    const char *value = getenv("E9_RELOCATED_CALL_JUMPS");
+    if (e9_parse_relocated_calls(value, load_bias,
+                                binradar_exclude_regions,
+                                binradar_exclude_regions_len,
+                                &e9_relocated_calls,
+                                &e9_relocated_calls_len) != 0) {
+        log_msg("[snapshot] [e9-relocated-call] [invalid-format]\n");
+        exit_with_status(1);
     }
-    char *copy = g_strdup(value);
-    char *saveptr = NULL;
-    for (char *record = strtok_r(copy, ",", &saveptr); record != NULL;
-         record = strtok_r(NULL, ",", &saveptr)) {
-        char *jump_str = record;
-        char *colon = strchr(record, ':');
-        if (colon == NULL) {
-            log_msg("[snapshot] [e9-relocated-call] [invalid-format] [record %s]\n", record);
-            continue;
-        }
-        *colon = '\0';
-        char *site_str = colon + 1;
-        colon = strchr(site_str, ':');
-        if (colon == NULL) {
-            log_msg("[snapshot] [e9-relocated-call] [invalid-format] [record %s]\n", record);
-            continue;
-        }
-        *colon = '\0';
-        char *ret_str = colon + 1;
-
-        if (e9_relocated_calls_len == e9_relocated_calls_cap) {
-            e9_relocated_calls_cap = e9_relocated_calls_cap ? e9_relocated_calls_cap * 2 : 8;
-            e9_relocated_calls = g_realloc(e9_relocated_calls,
-                                           e9_relocated_calls_cap * sizeof(*e9_relocated_calls));
-        }
-        e9_relocated_calls[e9_relocated_calls_len].jump_addr =
-            strtoull(jump_str, NULL, 16) + load_bias;
-        e9_relocated_calls[e9_relocated_calls_len].call_site =
-            strtoull(site_str, NULL, 16) + load_bias;
-        e9_relocated_calls[e9_relocated_calls_len].ret_addr =
-            strtoull(ret_str, NULL, 16) + load_bias;
+    for (size_t i = 0; i < e9_relocated_calls_len; i++) {
         log_msg("[snapshot] [e9-relocated-call] [jump %lx] [site %lx] [ret %lx]\n",
-                (unsigned long)e9_relocated_calls[e9_relocated_calls_len].jump_addr,
-                (unsigned long)e9_relocated_calls[e9_relocated_calls_len].call_site,
-                (unsigned long)e9_relocated_calls[e9_relocated_calls_len].ret_addr);
-        e9_relocated_calls_len++;
+                (unsigned long)e9_relocated_calls[i].jump_addr,
+                (unsigned long)e9_relocated_calls[i].call_site,
+                (unsigned long)e9_relocated_calls[i].ret_addr);
     }
-    g_free(copy);
 }
 
 bool is_e9_relocated_call(target_ulong pc, target_ulong *call_site,

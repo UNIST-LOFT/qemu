@@ -78,8 +78,98 @@ static void test_instruction_map(void) {
                                                        &map, &len) == 0 && map == NULL && len == 0);
 }
 
+static void test_signed_coordinates(void) {
+    const uintptr_t bias = 0x400000;
+    e9_exclude_region *regions = NULL;
+    size_t regions_len = 0, cap = 0;
+    check("negative-and-positive-ranges",
+          parse_ok("0xffffffffffffe000-0xfffffffffffff000,0x5000-0x6000", bias,
+                   &regions, &regions_len, &cap) == 0 && regions_len == 2 &&
+          regions[0].start == 0x3fe000 && regions[0].end == 0x3ff000 &&
+          regions[1].start == 0x405000 && regions[1].end == 0x406000);
+    check("negative-range-exact-membership",
+          e9_is_in_exclude_region(regions, regions_len, 0x3fe000) &&
+          !e9_is_in_exclude_region(regions, regions_len, 0x3ff000) &&
+          !e9_is_in_exclude_region(regions, regions_len, 0x400000));
+    e9_relocated_instruction *map = NULL;
+    size_t map_len = 0;
+    uintptr_t original = 0;
+    check("signed-map-order",
+          e9_parse_relocated_instructions("ffffffffffffe010:1000,5000:1004", bias,
+                                          regions, regions_len, &map, &map_len) == 0 &&
+          map_len == 2 && map[0].relocated == 0x3fe010 && map[1].relocated == 0x405000);
+    check("negative-map-lookup",
+          e9_lookup_original_instruction(map, map_len, 0x3fe010, &original) &&
+          original == 0x401000);
+    e9_relocated_instruction *saved_map = map;
+    check("encoded-unsigned-order-is-not-runtime-order",
+          e9_parse_relocated_instructions("5000:1004,ffffffffffffe010:1000", bias,
+                                          regions, regions_len, &map, &map_len) != 0 &&
+          map == saved_map && map_len == 2);
+    check("negative-map-gap-rejected",
+          e9_parse_relocated_instructions("fffffffffffff000:1000", bias,
+                                          regions, regions_len, &map, &map_len) != 0 &&
+          map == saved_map && map_len == 2);
+    check("negative-map-underflow",
+          e9_parse_relocated_instructions("ffffffffffffe010:1000", 0x1000,
+                                          regions, regions_len, &map, &map_len) != 0 &&
+          map == saved_map && map_len == 2);
+    free(map);
+
+    e9_relocated_call *calls = NULL;
+    size_t calls_len = 0;
+    check("signed-call-triples",
+          e9_parse_relocated_calls("0xffffffffffffe020:0x1000:0x1005,0x5000:0x1005:0x100a",
+                                   bias, regions, regions_len, &calls, &calls_len) == 0 &&
+          calls_len == 2 && calls[0].jump_addr == 0x3fe020 &&
+          calls[0].call_site == 0x401000 && calls[0].ret_addr == 0x401005 &&
+          calls[1].jump_addr == 0x405000);
+    const char *invalid_calls[] = {
+        "0xfffffffffffff000:0x1000:0x1005", /* unmapped gap */
+        "0xffffffffffffe020:0xffffffffffffffff:0x1005", /* original overflow */
+        "0xffffffffffffe020:0x1000:0xffffffffffffffff", /* return overflow */
+        "0xffffffffffffe020:0xffffffffffffe020:0x1005", /* not original ELF PC */
+        "0xffffffffffffe020:0x1000", "0xffffffffffffe020:0x1000:0x1005,",
+        "-1:0x1000:0x1005", "0x10000000000000000:0x1000:0x1005"
+    };
+    for (size_t i = 0; i < sizeof(invalid_calls) / sizeof(*invalid_calls); i++) {
+        e9_relocated_call *saved_calls = calls;
+        check(invalid_calls[i],
+              e9_parse_relocated_calls(invalid_calls[i], bias, regions, regions_len,
+                                       &calls, &calls_len) != 0 &&
+              calls == saved_calls && calls_len == 2 && calls[0].jump_addr == 0x3fe020);
+    }
+    check("negative-call-underflow",
+          e9_parse_relocated_calls("0xffffffffffffe020:0x1000:0x1005", 0x1000,
+                                   regions, regions_len, &calls, &calls_len) != 0 && calls_len == 2);
+    check("signed-calls-clear", e9_parse_relocated_calls("", bias, regions, regions_len,
+                                                        &calls, &calls_len) == 0 &&
+          calls == NULL && calls_len == 0);
+    free(regions);
+    regions = NULL;
+    check("negative-range-ending-zero",
+          parse_ok("0xfffffffffffff000-0x0", bias, &regions, &regions_len, &cap) == 0 &&
+          regions_len == 1 && regions[0].start == 0x3ff000 && regions[0].end == bias);
+    check("negative-range-crossing-zero",
+          parse_ok("0xfffffffffffff000-0x1000", bias, &regions, &regions_len, &cap) == 0 &&
+          regions_len == 1 && regions[0].start == 0x3ff000 && regions[0].end == 0x401000 &&
+          e9_is_in_exclude_region(regions, regions_len, bias) &&
+          !e9_is_in_exclude_region(regions, regions_len, 0x401000));
+    e9_exclude_region *saved_regions = regions;
+    check("negative-range-underflow-atomic",
+          e9_parse_exclude_ranges("0xffffffffffffe000-0xfffffffffffff000", 0x1000,
+                                  &regions, &regions_len, &cap) != 0 &&
+          regions == saved_regions && regions_len == 1 && regions[0].start == 0x3ff000);
+    check("positive-range-real-overflow",
+          e9_parse_exclude_ranges("0x1000-0x2000", UINTPTR_MAX - 0xfff,
+                                  &regions, &regions_len, &cap) != 0 &&
+          regions == saved_regions && regions_len == 1);
+    free(regions);
+}
+
 int main(void) {
     test_instruction_map();
+    test_signed_coordinates();
     e9_exclude_region *regions = NULL;
     size_t len = 0;
     size_t cap = 0;

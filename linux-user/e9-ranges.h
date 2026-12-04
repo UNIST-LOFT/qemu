@@ -20,8 +20,10 @@ typedef struct e9_exclude_region {
  * failure all outputs and existing storage are untouched. The input is
  * never modified.
  *
- * Grammar per token: 0x<hex>-0x<hex> with no trailing data, start < end,
- * and checked load_bias addition (overflow is malformed). */
+ * Grammar per token: 0x<uint64 hex>-0x<uint64 hex> with no trailing data.
+ * Endpoints encode signed image-relative offsets in two's complement;
+ * start < end is checked after decoding/biasing, not on encoded uint64.
+ * Checked bias addition/subtraction rejects actual overflow/underflow. */
 int e9_parse_exclude_ranges(const char *value, uintptr_t load_bias,
                             e9_exclude_region **regions, size_t *len,
                             size_t *cap);
@@ -35,8 +37,9 @@ typedef struct e9_relocated_instruction {
     uintptr_t original;
 } e9_relocated_instruction;
 
-/* Strict sorted raw:original hex pairs, with checked bias on both PCs.
- * Raw PCs must lie in the selected exclusions, originals outside them.
+/* Strict raw:original hex pairs sorted by signed raw offset (equivalently,
+ * biased PC). Raw PCs use checked signed bias, original ELF PCs checked
+ * unsigned addition. Raw PCs must lie in exclusions, originals outside them.
  * Duplicate/unsorted entries and empty tokens fail atomically. Empty input
  * clears the map. Successful storage is immutable until reinitialization. */
 int e9_parse_relocated_instructions(const char *value, uintptr_t load_bias,
@@ -47,5 +50,20 @@ int e9_parse_relocated_instructions(const char *value, uintptr_t load_bias,
 bool e9_lookup_original_instruction(const e9_relocated_instruction *instructions,
                                     size_t len, uintptr_t pc,
                                     uintptr_t *original);
+
+typedef struct e9_relocated_call {
+    uintptr_t jump_addr;
+    uintptr_t call_site;
+    uintptr_t ret_addr;
+} e9_relocated_call;
+
+/* Exact jump:site:return triples. Jump PCs use signed E9 relative offsets;
+ * original sites/returns retain checked unsigned ELF-address addition.
+ * Jumps must be in the selected exclusions, sites/returns outside them.
+ * Failure is atomic and empty input clears the caller-owned collection. */
+int e9_parse_relocated_calls(const char *value, uintptr_t load_bias,
+                             const e9_exclude_region *regions,
+                             size_t regions_len,
+                             e9_relocated_call **calls, size_t *len);
 
 #endif /* BINRADAR_E9_RANGES_H */

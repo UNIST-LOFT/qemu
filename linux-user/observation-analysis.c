@@ -28,7 +28,7 @@ static FILE *trace;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
 static unsigned event_count, max_events = 2000000, branch_count;
 static target_ulong target_fault_pc;
-static bool snapshot_only;
+static bool snapshot_only, oracle_only;
 static unsigned saved_epoch = 1;
 static bool saved_used[OBS_DEPS - OBS_SAVED_BASE];
 static ObservationArgs *active_args;
@@ -137,7 +137,7 @@ void observation_analysis_unsupported(const char *reason)
 
 static bool event(void)
 {
-    if (!hit || ended || snapshot_only || failure) return false;
+    if (!hit || ended || snapshot_only || oracle_only || failure) return false;
     if (++event_count > max_events) {
         observation_analysis_unsupported("window_overflow");
         return false;
@@ -172,7 +172,7 @@ static void unknown_at(target_ulong pc, const char *reason,
                        bool all_regs, bool all_mem, bool lifetime,
                        const char *opcode, const char *helper)
 {
-    if (!observation_analysis_enabled || ended) return;
+    if (!observation_analysis_enabled || oracle_only || ended) return;
     /* Unbounded prefix uncertainty is not evidence of a write or retirement.
      * Actual bounded mapping changes remain authoritative before the patch. */
     if (!hit) all_mem = false;
@@ -373,7 +373,7 @@ static void invalidate_initialized(target_ulong addr, target_ulong size, bool al
 
 void observation_analysis_store(target_ulong addr, target_ulong size)
 {
-    if (!observation_analysis_enabled || ended || !size) return;
+    if (!observation_analysis_enabled || oracle_only || ended || !size) return;
     if (!model_effects && !executing_main) return;
     if (size > OBS_BYTES || addr + size < addr) {
         observation_analysis_unsupported("write-interval-capacity");
@@ -422,6 +422,13 @@ static bool region(const char *kind, target_ulong base, target_ulong size,
 
 static void snapshot(CPUArchState *env)
 {
+    if (oracle_only) {
+        if (!hit) {
+            hit = true;
+            fprintf(trace, "{\"kind\":\"patch\",\"hit_id\":0,\"pc\":%" PRIu64 "}\n", (uint64_t)patch_pc);
+        }
+        return;
+    }
     if (failure || have_finding) return;
     size_t projected = data_end - data_start;
     if (projected > OBS_BYTES - 4096) {
@@ -788,6 +795,10 @@ static void record(uint64_t descriptor, uint64_t a, uint64_t b)
     if (ended) return;
     const ObsOp *op = (const ObsOp *)(uintptr_t)descriptor;
     CPUArchState *env = thread_cpu->env_ptr;
+    if (oracle_only) {
+        if (op->kind == O_INSN && op->pc == patch_pc + image_bias) snapshot(env);
+        return;
+    }
     if (op->kind == O_INSN) {
         initial_stack_tables();
         executing_main = op->pc >= code_start && op->pc < code_end;
@@ -1286,6 +1297,14 @@ void observation_analysis_instrument(TCGContext *s)
     bool first = true;
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, next) {
         if (op->opc == INDEX_op_insn_start) pc = op->args[0];
+        if (oracle_only) {
+            if (op->opc == INDEX_op_insn_start && pc == patch_pc + image_bias) {
+                static ObsOp oracle_patch;
+                oracle_patch = (ObsOp){.pc = pc, .kind = O_INSN};
+                call(s, op, true, record, &oracle_patch, -1, -1, false);
+            }
+            continue;
+        }
         bool main = pc >= code_start && pc < code_end;
         bool mem = op->opc == INDEX_op_qemu_ld_i64 || op->opc == INDEX_op_qemu_ld_i32 || op->opc == INDEX_op_qemu_st_i64 || op->opc == INDEX_op_qemu_st_i32;
         if (!main && !mem && op->opc != INDEX_op_insn_start) continue;
@@ -1467,7 +1486,7 @@ static unsigned reserve_arg(void)
 
 const unsigned *observation_analysis_args(ObservationArgs *args)
 {
-    if (!observation_analysis_enabled) return argument_regs;
+    if (!observation_analysis_enabled || oracle_only) return argument_regs;
     if (!hit || snapshot_only) {
         /* Summaries still need entry initialization, not caller-saved values
          * clobbered by the callee. These scratch proofs reserve no frame IDs
@@ -1497,7 +1516,7 @@ void observation_analysis_save_args(CPUArchState *env, ObservationArgs *args)
 {
     (void)env;
     memset(args, 0, sizeof(*args));
-    if (!observation_analysis_enabled) return;
+    if (!observation_analysis_enabled || oracle_only) return;
     for (unsigned i = 0; i < 3; i++) args->initialized[i] = value_initialized[argument_regs[i]];
     if (!hit || snapshot_only) return;
     args->epoch = saved_epoch;
@@ -1534,7 +1553,7 @@ bool observation_analysis_accept_finding(target_ulong pc)
 
 void observation_analysis_bind_args(const unsigned args[3], int kind, target_ulong old_base)
 {
-    if (!observation_analysis_enabled) return;
+    if (!observation_analysis_enabled || oracle_only) return;
     if (realloc_source) {
         /* A zero-size realloc can retire without publishing a replacement. */
         release_bitmap(realloc_source);
@@ -1548,7 +1567,7 @@ static void result_to(unsigned dst, const unsigned args[3], unsigned mask,
                       target_ulong a, target_ulong an,
                       target_ulong b, target_ulong bn)
 {
-    if (!observation_analysis_enabled || ended) return;
+    if (!observation_analysis_enabled || oracle_only || ended) return;
     if (an > OBS_BYTES || bn > OBS_BYTES - an || a + an < a || b + bn < b) {
         observation_analysis_unsupported("summary-interval-capacity"); return;
     }
@@ -1582,7 +1601,7 @@ void observation_analysis_save_result(ObservationArgs *saved,
                                       target_ulong b, target_ulong bn)
 {
     memset(saved, 0, sizeof(*saved));
-    if (!observation_analysis_enabled || ended) return;
+    if (!observation_analysis_enabled || oracle_only || ended) return;
     saved->epoch = saved_epoch;
     for (unsigned i = 0; i < 3; i++) saved->ids[i] = reserve_arg();
     result_to(saved->ids[0], args, mask, a, an, b, bn);
@@ -1599,7 +1618,7 @@ void observation_analysis_result_store(const unsigned args[3], unsigned mask,
                                        target_ulong b, target_ulong bn,
                                        target_ulong dst, target_ulong size)
 {
-    if (!observation_analysis_enabled || ended || !size) return;
+    if (!observation_analysis_enabled || oracle_only || ended || !size) return;
     if (size > OBS_BYTES || dst + size < dst) {
         observation_analysis_unsupported("result-store-capacity"); return;
     }
@@ -1618,7 +1637,7 @@ void observation_analysis_stdio_begin(target_ulong read_base,
                                       target_ulong read_size,
                                       target_ulong dst, target_ulong capacity)
 {
-    if (!observation_analysis_enabled || ended) return;
+    if (!observation_analysis_enabled || oracle_only || ended) return;
     if (!stdio_frames) stdio_frames = g_array_new(false, false, sizeof(ObsStdio));
     ObsStdio f = {.read_base = read_base, .read_size = read_size,
                   .dst = dst, .capacity = capacity};
@@ -1711,7 +1730,7 @@ void observation_analysis_model_effects(bool enabled)
 void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulong pc,
                                 uint64_t id, uint32_t gen, int producer)
 {
-    if (!observation_analysis_enabled) return;
+    if (!observation_analysis_enabled || oracle_only) return;
     size_t bytes = bitmap_bytes(size);
     ObsObject *old = producer == PROV_PRODUCER_REALLOC_RETURN ? realloc_source : NULL;
     size_t old_bytes = old && old->init ? bitmap_bytes(old->size) : 0;
@@ -1766,7 +1785,7 @@ void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulo
 
 void observation_analysis_free(target_ulong base)
 {
-    if (!observation_analysis_enabled) return;
+    if (!observation_analysis_enabled || oracle_only) return;
     ObsObject *o = g_hash_table_lookup(live_objects, (gpointer)(uintptr_t)base);
     if (!o) return;
     g_hash_table_remove(live_objects, (gpointer)(uintptr_t)base);
@@ -1792,7 +1811,7 @@ void observation_analysis_free(target_ulong base)
 void observation_analysis_copy(CPUArchState *env, target_ulong src, target_ulong dst, target_ulong size)
 {
     (void)env;
-    if (!observation_analysis_enabled || !size || ended || !model_effects) return;
+    if (!observation_analysis_enabled || oracle_only || !size || ended || !model_effects) return;
     if (size > OBS_BYTES || src + size < src || dst + size < dst) { observation_analysis_unsupported("copy-capacity"); return; }
     if (dst > src) for (target_ulong i = size; i > 0; i--) set_initialized(dst + i - 1, initialized(src + i - 1));
     else for (target_ulong i = 0; i < size; i++) set_initialized(dst + i, initialized(src + i));
@@ -1804,7 +1823,7 @@ void observation_analysis_copy(CPUArchState *env, target_ulong src, target_ulong
 
 void observation_analysis_overwrite(CPUArchState *env, target_ulong addr, target_ulong size, int cls)
 {
-    if (!observation_analysis_enabled || !size || ended) return;
+    if (!observation_analysis_enabled || oracle_only || !size || ended) return;
     /* A complete allocator summary owns its internal arena mappings. They do
      * not overwrite caller stack/global bytes or unrelated live objects. */
     if (cls == SEM_OP_MAPPING && sem_allocator_body && !executing_main) return;
@@ -1846,7 +1865,7 @@ void observation_analysis_syscall_return(void)
 void observation_analysis_read(CPUArchState *env, target_ulong addr, target_ulong size)
 {
     (void)env;
-    if (!observation_analysis_enabled || !size || ended) return;
+    if (!observation_analysis_enabled || oracle_only || !size || ended) return;
     if (size > OBS_BYTES || addr + size < addr) {
         observation_analysis_unsupported("external-write-capacity"); return;
     }
@@ -1873,7 +1892,7 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
     unsigned unresolved = OBS_HIDDEN_BASE;
     const unsigned *sources = NULL;
     unsigned count = 0;
-    if (sig != TARGET_SIGABRT) {
+    if (!oracle_only && sig != TARGET_SIGABRT) {
         if (access) {
             sources = pending_access->src;
             count = pending_access->count;
@@ -1891,7 +1910,7 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
         need(&seed);
     }
     if (hit) {
-        if (!snapshot_only && event_count >= max_events)
+        if (!snapshot_only && !oracle_only && event_count >= max_events)
             observation_analysis_unsupported("window_overflow");
         fprintf(trace, "{\"kind\":\"fault\",\"pc\":%" PRIu64
                 ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\",\"regs\":",
@@ -1926,8 +1945,15 @@ void observation_analysis_finding(void)
         admitted_finding = *f;
         return;
     }
-    if (snapshot_only ? !hit || failure : !event()) return;
+    if (snapshot_only || oracle_only ? !hit || failure : !event()) return;
     finding_source_count = 0;
+    if (oracle_only) {
+        finding_end = ftello(trace);
+        if (finding_end < 0) observation_analysis_unsupported("trace-position-failed");
+        admitted_finding = *f;
+        have_finding = true;
+        return;
+    }
     if (f->access_width > OBS_BYTES) {
         observation_analysis_unsupported("unsupported-fault-interval-capacity");
     }
@@ -2035,10 +2061,11 @@ void observation_analysis_init(void)
         fprintf(stderr, "observation-analysis: patch, trace path and PLT_INFO_FILE required\n"); exit(1);
     }
     const char *mode = getenv("BINRADAR_OBS_MODE");
-    if (mode && strcmp(mode, "full") && strcmp(mode, "snapshot")) {
+    if (mode && strcmp(mode, "full") && strcmp(mode, "snapshot") && strcmp(mode, "oracle")) {
         fprintf(stderr, "observation-analysis: invalid capture mode\n"); exit(1);
     }
     snapshot_only = mode && !strcmp(mode, "snapshot");
+    oracle_only = mode && !strcmp(mode, "oracle");
     const char *fault = getenv("BINRADAR_OBS_FAULT_PC");
     if (fault) {
         errno = 0;
@@ -2058,7 +2085,7 @@ void observation_analysis_init(void)
     fprintf(trace, "{\"kind\":\"header\",\"schema_version\":2}\n"); fflush(trace);
     live_objects = g_hash_table_new(g_direct_hash, g_direct_equal);
     object_index = g_sequence_new(NULL);
-    descriptors = g_new0(ObsOp, OBS_DESCRIPTORS);
+    if (!oracle_only) descriptors = g_new0(ObsOp, OBS_DESCRIPTORS);
     init_pages = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     for (unsigned i = 0; i < 16; i++) {
         defined[i] = true;
