@@ -171,9 +171,182 @@ static target_ulong normalized(target_ulong pc)
     return pc >= code_start && pc < code_end ? pc - image_bias : pc;
 }
 
+/* Diagnostic-only, first-occurrence records deliberately live outside all
+ * snapshot/event rewind state. No guest payloads or dynamically sized output. */
+#define OBS_DIAGNOSTIC_LINE 2048u
+#define OBS_DIAGNOSTIC_TOTAL 8192u
+typedef enum ObsDiagnosticKind {
+    D_START, D_PATCH, D_CANDIDATE, D_ADMITTED, D_REFUSAL, D_FINISH, D_PUBLISHED
+} ObsDiagnosticKind;
+static const char *const diagnostic_kinds[] = {
+    "start", "patch", "finding_candidate", "finding_admitted", "refusal",
+    "finish", "published"
+};
+static FILE *diagnostic_output;
+static gint64 diagnostic_start;
+static unsigned diagnostic_seen;
+static size_t diagnostic_bytes;
+typedef struct ObsDiagnosticRow {
+    char bytes[OBS_DIAGNOSTIC_LINE];
+    size_t used;
+    bool valid;
+} ObsDiagnosticRow;
+typedef struct ObsRefusalOperands {
+    uint64_t global_bytes, stack_bytes, heap_bytes, projected_bytes;
+    uint64_t requested_bytes, realloc_credit_bytes;
+    uint64_t encoded_bytes, encoded_limit_bytes;
+    uint64_t object_id, generation, object_base, object_size, object_site;
+    bool bitmap_oversize, shadow_exhausted, address_wrap;
+} ObsRefusalOperands;
+
+static void diagnostic_error(void)
+{
+    fprintf(stderr, "observation-analysis: diagnostics-write-failed\n");
+    if (diagnostic_output) fclose(diagnostic_output);
+    diagnostic_output = NULL;
+}
+
+static void diagnostic_append(ObsDiagnosticRow *row, const char *format, ...)
+    GCC_FMT_ATTR(2, 3);
+static void diagnostic_append(ObsDiagnosticRow *row, const char *format, ...)
+{
+    if (!row->valid) return;
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(row->bytes + row->used, sizeof(row->bytes) - row->used,
+                      format, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(row->bytes) - row->used) {
+        row->valid = false;
+        return;
+    }
+    row->used += n;
+}
+
+static bool diagnostic_begin(ObsDiagnosticRow *row, ObsDiagnosticKind kind)
+{
+    if (!diagnostic_output || (diagnostic_seen & (1u << kind))) return false;
+    diagnostic_seen |= 1u << kind;
+    row->used = 0;
+    row->valid = true;
+    diagnostic_append(row, "{\"schema_version\":1,\"kind\":\"%s\",\"elapsed_us\":%"
+                      PRId64, diagnostic_kinds[kind],
+                      kind == D_START ? (int64_t)0 :
+                      (int64_t)MAX((gint64)0, g_get_monotonic_time() - diagnostic_start));
+    return true;
+}
+
+static void diagnostic_string(ObsDiagnosticRow *row, const char *name,
+                              const char *value)
+{
+    diagnostic_append(row, ",\"%s\":\"", name);
+    for (unsigned i = 0; value && value[i] && i < 128; i++) {
+        unsigned char c = value[i];
+        if (c == '"' || c == '\\') diagnostic_append(row, "\\%c", c);
+        else if (c < 32 || c >= 127) diagnostic_append(row, "\\u%04x", c);
+        else diagnostic_append(row, "%c", c);
+    }
+    diagnostic_append(row, "\"");
+}
+
+static void diagnostic_end(ObsDiagnosticRow *row)
+{
+    diagnostic_append(row, "}\n");
+    if (!row->valid || row->used > OBS_DIAGNOSTIC_TOTAL - diagnostic_bytes) {
+        diagnostic_error();
+        return;
+    }
+    if (fwrite(row->bytes, 1, row->used, diagnostic_output) != row->used ||
+        fflush(diagnostic_output) || ferror(diagnostic_output)) {
+        diagnostic_error();
+        return;
+    }
+    diagnostic_bytes += row->used;
+}
+
+static void diagnostic_pc(ObsDiagnosticKind kind, target_ulong pc)
+{
+    ObsDiagnosticRow row;
+    if (!diagnostic_begin(&row, kind)) return;
+    diagnostic_append(&row, ",\"pc\":%" PRIu64, (uint64_t)normalized(pc));
+    if (kind == D_ADMITTED)
+        diagnostic_append(&row, ",\"event_count\":%u,\"finding_end_bytes\":%zu",
+                          event_count, finding_end);
+    diagnostic_end(&row);
+}
+
+static void diagnostic_refusal(const char *reason, const char *resource,
+                               const char *detail, target_ulong pc,
+                               const ObsRefusalOperands *operands)
+{
+    ObsDiagnosticRow row;
+    if (!diagnostic_begin(&row, D_REFUSAL)) return;
+    diagnostic_string(&row, "reason", reason);
+    diagnostic_string(&row, "resource", resource);
+    diagnostic_string(&row, "detail", detail);
+    diagnostic_append(&row, ",\"pc\":%" PRIu64 ",\"event_count\":%u,\"event_limit\":%u"
+                      ",\"finding_admitted\":%s,\"finding_end_bytes\":%zu"
+                      ",\"descriptor_count\":%u,\"visits\":%" PRIu64
+                      ",\"retained_snapshots\":%u,\"snapshot_bytes\":%zu"
+                      ",\"snapshot_compressed_bytes\":%zu,\"event_bytes\":%zu"
+                      ",\"trace_limit_bytes\":%zu,\"shadow_bytes\":%zu"
+                      ",\"shadow_limit_bytes\":%u,\"live_objects\":%u,\"init_pages\":%u",
+                      (uint64_t)normalized(pc), event_count, max_events,
+                      have_finding ? "true" : "false", finding_end,
+                      descriptor_count, total_visits, snapshot_count, snapshot_bytes,
+                      snapshot_compressed_bytes, events ? events->len : 0,
+                      max_trace_bytes, shadow_bytes, OBS_BYTES,
+                      live_objects ? g_hash_table_size(live_objects) : 0,
+                      init_pages ? g_hash_table_size(init_pages) : 0);
+    if (operands) {
+        const ObsRefusalOperands *o = operands;
+        diagnostic_append(&row, ",\"requested_bytes\":%" PRIu64, o->requested_bytes);
+        if (!strcmp(resource, "trace"))
+            diagnostic_append(&row, ",\"encoded_bytes\":%" PRIu64
+                              ",\"encoded_limit_bytes\":%" PRIu64,
+                              o->encoded_bytes, o->encoded_limit_bytes);
+        else
+            diagnostic_append(&row, ",\"object_base\":%" PRIu64, o->object_base);
+        if (!strcmp(resource, "snapshot"))
+            diagnostic_append(&row, ",\"global_bytes\":%" PRIu64
+                              ",\"stack_bytes\":%" PRIu64 ",\"heap_bytes\":%" PRIu64
+                              ",\"projected_bytes\":%" PRIu64 ",\"snapshot_limit_bytes\":%u",
+                              o->global_bytes, o->stack_bytes, o->heap_bytes,
+                              o->projected_bytes, OBS_BYTES);
+        if (!strcmp(resource, "shadow") && strcmp(detail, "init-page-shadow"))
+            diagnostic_append(&row, ",\"bitmap_oversize\":%s,\"shadow_exhausted\":%s"
+                              ",\"address_wrap\":%s,\"realloc_credit_bytes\":%" PRIu64,
+                              o->bitmap_oversize ? "true" : "false",
+                              o->shadow_exhausted ? "true" : "false",
+                              o->address_wrap ? "true" : "false", o->realloc_credit_bytes);
+        if (strcmp(resource, "trace") && strcmp(detail, "init-page-shadow"))
+            diagnostic_append(&row, ",\"object_id\":%" PRIu64 ",\"generation\":%" PRIu64
+                              ",\"object_size\":%" PRIu64 ",\"object_site\":%" PRIu64,
+                              o->object_id, o->generation, o->object_size, o->object_site);
+    }
+    diagnostic_end(&row);
+}
+
+static void diagnostic_terminal(ObsDiagnosticKind kind)
+{
+    ObsDiagnosticRow row;
+    if (!diagnostic_begin(&row, kind)) return;
+    diagnostic_string(&row, "status", failure ? failure : "ok");
+    if (kind == D_FINISH)
+        diagnostic_append(&row, ",\"finding_admitted\":%s,\"event_count\":%u"
+                          ",\"event_bytes\":%zu,\"visits\":%" PRIu64,
+                          have_finding ? "true" : "false", event_count,
+                          events->len, total_visits);
+    diagnostic_end(&row);
+}
+
 void observation_analysis_unsupported(const char *reason)
 {
-    if (observation_analysis_enabled && !have_finding && !failure) failure = reason;
+    if (observation_analysis_enabled) {
+        diagnostic_refusal(reason, !strcmp(reason, "trace-byte-capacity") ? "trace" : "other",
+                           reason, current_pc, NULL);
+        if (!have_finding && !failure) failure = reason;
+    }
 }
 
 /* Each retained window is already gzip-compressed. A closed member is an
@@ -201,6 +374,13 @@ static bool compressed_pump(ObsCompressed *c, int flush)
         size_t written = sizeof(output) - c->stream.avail_out;
         if ((result != Z_OK && result != Z_STREAM_END) ||
             c->bytes->len > c->limit || written > c->limit - c->bytes->len) {
+            const ObsRefusalOperands operands = {
+                .requested_bytes = written, .encoded_bytes = c->bytes->len,
+                .encoded_limit_bytes = c->limit
+            };
+            diagnostic_refusal("trace-byte-capacity", "trace",
+                               c == &event_buffer ? "event-buffer" : "encoded-byte-capacity",
+                               current_pc, &operands);
             c->overflow = true;
             return false;
         }
@@ -267,7 +447,10 @@ static ssize_t event_write(void *opaque, const char *bytes, size_t size)
     (void)opaque;
     event_buffer.limit = event_limit() + (writing_fault ? OBS_TERMINAL_BYTES / 2 : 0);
     compressed_write(&event_buffer, bytes, size);
-    if (event_buffer.overflow) failure = "trace-byte-capacity";
+    if (event_buffer.overflow) {
+        diagnostic_refusal("trace-byte-capacity", "trace", "event-buffer", current_pc, NULL);
+        failure = "trace-byte-capacity";
+    }
     return size;
 }
 
@@ -275,6 +458,9 @@ static bool event(void)
 {
     if (!hit || ended || snapshot_only || oracle_only || failure) return false;
     if (++event_count > max_events || event_buffer.overflow) {
+        diagnostic_refusal("window_overflow", "event",
+                           event_count > max_events ? "event-limit" : "event-buffer",
+                           current_pc, NULL);
         observation_analysis_unsupported("window_overflow");
         return false;
     }
@@ -403,6 +589,11 @@ static uint8_t *init_page(target_ulong addr, bool create)
     uint8_t *bits = g_hash_table_lookup(init_pages, key);
     if (!bits && create) {
         if (shadow_bytes > OBS_BYTES - OBS_INIT_PAGE / 8) {
+            const ObsRefusalOperands operands = {
+                .requested_bytes = OBS_INIT_PAGE / 8, .object_base = base
+            };
+            diagnostic_refusal("initialization-shadow-capacity", "shadow",
+                               "init-page-shadow", current_pc, &operands);
             observation_analysis_unsupported("initialization-shadow-capacity");
             return NULL;
         }
@@ -616,6 +807,7 @@ static void write_snapshot(FILE *out, const ObsSnapshot *s)
 
 static void snapshot(CPUArchState *env)
 {
+    diagnostic_pc(D_PATCH, patch_pc + image_bias);
     if (oracle_only) {
         if (!hit) {
             hit = true;
@@ -629,7 +821,14 @@ static void snapshot(CPUArchState *env)
     size_t projected = data_end - data_start;
     target_ulong sp = env->regs[R_ESP], stack_size = 0;
     while (stack_size < 4096 && access_ok(VERIFY_READ, sp + stack_size, 1)) stack_size++;
+    ObsRefusalOperands projection = {
+        .global_bytes = projected, .stack_bytes = stack_size
+    };
     if (projected > OBS_BYTES - stack_size) {
+        projection.projected_bytes = projected > OBS_BYTES ? 0 : projected;
+        projection.requested_bytes = projected > OBS_BYTES ? projected : stack_size;
+        diagnostic_refusal("snapshot-capacity", "snapshot", "global-stack",
+                           patch_pc + image_bias, &projection);
         observation_analysis_unsupported("snapshot-capacity"); return;
     }
     projected += stack_size;
@@ -637,9 +836,19 @@ static void snapshot(CPUArchState *env)
          !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
         const ObsObject *o = g_sequence_get(it);
         if (o->size > OBS_BYTES - projected) {
+            projection.projected_bytes = projected;
+            projection.requested_bytes = o->size;
+            projection.object_id = o->id;
+            projection.generation = o->gen;
+            projection.object_base = o->base;
+            projection.object_size = o->size;
+            projection.object_site = normalized(o->pc);
+            diagnostic_refusal("snapshot-capacity", "snapshot", "live-heap",
+                               patch_pc + image_bias, &projection);
             observation_analysis_unsupported("snapshot-capacity"); return;
         }
         projected += o->size;
+        projection.heap_bytes += o->size;
     }
     /* First eight plus last eight, reduced under the cumulative raw budget.
      * Evict before capture so transient live raw payload never exceeds it. */
@@ -673,16 +882,37 @@ static void snapshot(CPUArchState *env)
         }
     }
     s->regions = g_array_new(false, false, sizeof(ObsRegion));
-    if (data_end != data_start && !region(s, "global", data_start, data_end - data_start, NULL))
+    projection.heap_bytes = 0;
+    if (data_end != data_start && !region(s, "global", data_start, data_end - data_start, NULL)) {
+        projection.projected_bytes = s->bytes;
+        projection.requested_bytes = data_end - data_start;
+        diagnostic_refusal("global-snapshot-unreadable-or-capacity", "snapshot",
+                           "global-stack", patch_pc + image_bias, &projection);
         observation_analysis_unsupported("global-snapshot-unreadable-or-capacity");
-    if (stack_size && !region(s, "stack", sp, stack_size, NULL))
+    }
+    if (stack_size && !region(s, "stack", sp, stack_size, NULL)) {
+        projection.projected_bytes = s->bytes;
+        projection.requested_bytes = stack_size;
+        diagnostic_refusal("stack-snapshot-unreadable", "snapshot", "global-stack",
+                           patch_pc + image_bias, &projection);
         observation_analysis_unsupported("stack-snapshot-unreadable");
+    }
     for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
          !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
         ObsObject *o = g_sequence_get(it);
         if (!region(s, "heap", o->base, o->size, o)) {
+            projection.projected_bytes = s->bytes;
+            projection.requested_bytes = o->size;
+            projection.object_id = o->id;
+            projection.generation = o->gen;
+            projection.object_base = o->base;
+            projection.object_size = o->size;
+            projection.object_site = normalized(o->pc);
+            diagnostic_refusal("heap-snapshot-unreadable-or-capacity", "snapshot",
+                               "live-heap", patch_pc + image_bias, &projection);
             observation_analysis_unsupported("heap-snapshot-unreadable-or-capacity"); break;
         }
+        projection.heap_bytes += o->size;
     }
     for (GList *it = freed_objects.head; it; it = it->next) {
         ObsObject *o = it->data;
@@ -1540,6 +1770,7 @@ static void patch_entry(uint64_t unused, uint64_t a, uint64_t b)
 {
     (void)unused; (void)a; (void)b;
     if (ended) return;
+    diagnostic_pc(D_PATCH, patch_pc + image_bias);
     if (!snapshot_only && !oracle_only && !full_active) {
         CPUState *cpu = thread_cpu;
         /* Helper calls spill architectural globals. Restore lazy x86 flags
@@ -2043,6 +2274,19 @@ void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulo
     ObsObject *old = producer == PROV_PRODUCER_REALLOC_RETURN ? realloc_source : NULL;
     size_t old_bytes = old && old->init ? bitmap_bytes(old->size) : 0;
     if (bytes > OBS_BYTES || shadow_bytes - old_bytes > OBS_BYTES - bytes || base + size < base) {
+        const ObsRefusalOperands operands = {
+            .requested_bytes = bytes, .realloc_credit_bytes = old_bytes,
+            .object_base = base, .object_size = size, .object_site = normalized(pc),
+            .object_id = id, .generation = gen,
+            .bitmap_oversize = bytes > OBS_BYTES,
+            .shadow_exhausted = bytes > OBS_BYTES ||
+                shadow_bytes - old_bytes > OBS_BYTES - bytes,
+            .address_wrap = base + size < base
+        };
+        diagnostic_refusal("object-or-shadow-capacity", "shadow",
+                           operands.bitmap_oversize ? "bitmap-oversize" :
+                           operands.shadow_exhausted ? "shadow-aggregate" : "address-wrap",
+                           pc, &operands);
         observation_analysis_unsupported("object-or-shadow-capacity"); return;
     }
     ObsObject *o = g_new0(ObsObject, 1);
@@ -2250,8 +2494,11 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
         need(&seed);
     }
     if (hit) {
-        if (!snapshot_only && !oracle_only && event_count >= max_events)
+        if (!snapshot_only && !oracle_only && event_count >= max_events) {
+            diagnostic_refusal("window_overflow", "event", "event-limit",
+                               env->eip, NULL);
             observation_analysis_unsupported("window_overflow");
+        }
         writing_fault = true;
         fprintf(trace, "{\"kind\":\"fault\",\"pc\":%" PRIu64
                 ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\",\"regs\":",
@@ -2274,6 +2521,7 @@ void observation_analysis_finding(void)
     if (!provenance_snapshot_pending_finding(&preferred)) return;
     const ProvFindingRecord *f = &preferred.payload;
     if (!observation_analysis_accept_finding(f->access_pc)) return;
+    diagnostic_pc(D_CANDIDATE, f->access_pc);
     if (have_finding) {
         /* coverage-v7 admits promotion only for the same origin, actual PC,
          * address and width. Never infer a replacement or move its cursor. */
@@ -2281,6 +2529,8 @@ void observation_analysis_finding(void)
             f->actual_pc != admitted_finding.actual_pc ||
             f->access_addr != admitted_finding.access_addr ||
             f->access_width != admitted_finding.access_width) {
+            diagnostic_refusal("inconsistent-provenance-publication", "other",
+                               "inconsistent-provenance-publication", f->access_pc, NULL);
             failure = "inconsistent-provenance-publication";
             return;
         }
@@ -2291,6 +2541,8 @@ void observation_analysis_finding(void)
     finding_source_count = 0;
     if (oracle_only) {
         if (!compressed_seal(&event_buffer)) {
+            diagnostic_refusal("trace-byte-capacity", "trace", "encoded-byte-capacity",
+                               current_pc, NULL);
             failure = "trace-byte-capacity";
             return;
         }
@@ -2298,6 +2550,7 @@ void observation_analysis_finding(void)
         finding_failure = failure;
         admitted_finding = *f;
         have_finding = true;
+        diagnostic_pc(D_ADMITTED, f->access_pc);
         return;
     }
     if (f->access_width > OBS_BYTES) {
@@ -2344,6 +2597,8 @@ void observation_analysis_finding(void)
     memcpy(seed.src, finding_sources, finding_source_count * sizeof(seed.src[0]));
     need(&seed);
     if (!compressed_seal(&event_buffer)) {
+        diagnostic_refusal("trace-byte-capacity", "trace", "encoded-byte-capacity",
+                           current_pc, NULL);
         failure = "trace-byte-capacity";
         return;
     }
@@ -2351,6 +2606,7 @@ void observation_analysis_finding(void)
     finding_failure = failure;
     admitted_finding = *f;
     have_finding = true;
+    diagnostic_pc(D_ADMITTED, f->access_pc);
 }
 
 static void publish_finding(void)
@@ -2381,13 +2637,19 @@ void observation_analysis_finish(CPUArchState *env)
 {
     (void)env;
     if (!observation_analysis_enabled || ended) return;
-    if (!hit && !failure) failure = "patch-not-reached";
+    diagnostic_terminal(D_FINISH);
+    if (!hit && !failure) {
+        diagnostic_refusal("patch-not-reached", "other", "patch-not-reached", current_pc, NULL);
+        failure = "patch-not-reached";
+    }
     publish_finding();
     fprintf(stderr, "observation-analysis: descriptors=%u activated=%u visits=%" PRIu64
             " retained=%u raw_bytes=%zu event_bytes=%zu\n", descriptor_count,
             full_active, total_visits, snapshot_count, snapshot_bytes, events->len);
     if (!compressed_seal(&event_buffer)) {
         /* An overflowing partial JSON record/member is never published. */
+        diagnostic_refusal("trace-byte-capacity", "trace", "encoded-byte-capacity",
+                           current_pc, NULL);
         compressed_rewind(&event_buffer, 0);
         failure = "trace-byte-capacity";
     }
@@ -2409,19 +2671,28 @@ void observation_analysis_finish(CPUArchState *env)
                 ",\"retained_visits\":%u}", total_visits, snapshot_count);
     fprintf(out, "}\n");
     fclose(out);
-    if (compressed_seal(&terminal))
+    bool trace_ok = compressed_seal(&terminal);
+    if (trace_ok)
         fwrite(terminal.bytes->str, 1, terminal.bytes->len, trace_output);
+    else
+        diagnostic_refusal("trace-byte-capacity", "trace", "terminal-buffer", current_pc, NULL);
     compressed_destroy(&terminal);
-    if (fflush(trace_output) || ferror(trace_output))
-        fprintf(stderr, "observation-analysis: trace-write-failed\n");
+    if (fflush(trace_output) || ferror(trace_output)) trace_ok = false;
     ended = true;
-    fclose(trace);
-    fclose(trace_output);
+    if (fclose(trace)) trace_ok = false;
+    if (fclose(trace_output)) trace_ok = false;
     compressed_destroy(&event_buffer);
     while (descriptor_chunks) {
         ObsDescriptorChunk *next = descriptor_chunks->next;
         g_free(descriptor_chunks);
         descriptor_chunks = next;
+    }
+    if (trace_ok) diagnostic_terminal(D_PUBLISHED);
+    else fprintf(stderr, "observation-analysis: trace-write-failed\n");
+    if (diagnostic_output) {
+        FILE *out = diagnostic_output;
+        diagnostic_output = NULL;
+        if (fclose(out)) diagnostic_error();
     }
 }
 
@@ -2472,6 +2743,23 @@ void observation_analysis_init(void)
             fprintf(stderr, "observation-analysis: invalid trace byte cap\n"); exit(1);
         }
         max_trace_bytes = n;
+    }
+    const char *diagnostic_path = getenv("BINRADAR_OBS_DIAGNOSTICS_FILE");
+    if (diagnostic_path) {
+        diagnostic_start = g_get_monotonic_time();
+        diagnostic_output = fopen(diagnostic_path, "w");
+        if (!diagnostic_output) { perror("observation-analysis diagnostics"); exit(1); }
+        ObsDiagnosticRow row;
+        if (diagnostic_begin(&row, D_START)) {
+            diagnostic_append(&row, ",\"clock\":\"monotonic\",\"monotonic_start_us\":%"
+                              PRId64 ",\"mode\":\"%s\",\"event_limit\":%u"
+                              ",\"trace_limit_bytes\":%zu,\"snapshot_limit_bytes\":%u"
+                              ",\"shadow_limit_bytes\":%u",
+                              (int64_t)diagnostic_start,
+                              oracle_only ? "oracle" : snapshot_only ? "snapshot" : "full",
+                              max_events, max_trace_bytes, OBS_BYTES, OBS_BYTES);
+            diagnostic_end(&row);
+        }
     }
     trace_output = fopen(path, "wb");
     if (!trace_output) { perror("observation-analysis trace"); exit(1); }
