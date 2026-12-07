@@ -21,6 +21,19 @@ static bool model_scan_decline(void)
 }
 
 
+/* Bind only this synchronous check's ABI operands.  Never leave a model
+ * guard installed while the real guest body or a nested call executes. */
+static void model_memory_check(CPUArchState *env, target_ulong addr,
+                               target_ulong size, target_ulong pc, int ea_reg,
+                               unsigned address_mask, unsigned size_mask)
+{
+    if (size != 0 && binradar_memcheck_enabled) {
+        observation_analysis_model_access(address_mask, size_mask);
+        provenance_model_check_access(env, addr, size, pc, ea_reg);
+        observation_analysis_model_access(0, 0);
+    }
+}
+
 /* ---- Guest range validation (Phase 3) ----
  * libc-model bodies must not read or classify guest memory that the real
  * libc call could not complete: a host-side scan over an invalid guest
@@ -372,12 +385,10 @@ static inline int model_strcmp(CPUX86State* env, uintptr_t pc, uintptr_t n,
     size_t s2_len = width - (*(unsigned char *)g2h((target_ulong)s2 + width - 1) == 0);
     /* memcheck-only: the host string functions read guest memory without
      * interval checks; validate the read ranges here (access pc = caller). */
-    if (binradar_memcheck_enabled) {
-        provenance_model_check_access(env, (target_ulong)s1, s1_width, pc,
-                                      R_EDI);
-        provenance_model_check_access(env, (target_ulong)s2, s2_width, pc,
-                                      R_ESI);
-    }
+    model_memory_check(env, (target_ulong)s1, s1_width, pc, R_EDI,
+                       3, bounded ? 4 : 0);
+    model_memory_check(env, (target_ulong)s2, s2_width, pc, R_ESI,
+                       3, bounded ? 4 : 0);
 
     if (!symbolic_mode || !symbolic_collection_active()) return mode;
     bool s1_exprs_allocated = false, s2_exprs_allocated = false;
@@ -463,9 +474,9 @@ static inline int model_strlen_scanned(CPUX86State* env, uintptr_t pc,
     model_read.an = len;
     /* memcheck-only: the host string function reads guest memory without
      * interval checks; validate the read range here (access pc = caller). */
-    if (binradar_memcheck_enabled) {
-        provenance_model_check_access(env, (target_ulong)s1, len, pc, reg);
-    }
+    model_memory_check(env, (target_ulong)s1, len, pc, reg,
+                       reg == R_EDI ? 1 : 2,
+                       bounded ? (reg == R_EDI ? 2 : 4) : 0);
     if (!symbolic_mode || !symbolic_collection_active()) return mode;
     bool s1_exprs_allocated = false;
     Expr** s1_exprs = get_expr_addr_span((uintptr_t)s1, len,
@@ -560,9 +571,7 @@ static inline int model_memchr(CPUX86State* env, uintptr_t pc)
     }
     model_read.an = consumed;
     len = consumed;
-    if (binradar_memcheck_enabled) {
-        provenance_model_check_access(env, (target_ulong)p, len, pc, R_EDI);
-    }
+    model_memory_check(env, (target_ulong)p, len, pc, R_EDI, 1, 4);
     if (!symbolic_mode || !symbolic_collection_active()) return mode;
 
     bool exprs_allocated = false;
@@ -632,10 +641,8 @@ static inline int model_memcmp(CPUX86State* env, uintptr_t pc)
     model_read.an = model_read.bn = consumed;
     n = consumed;
     /* memcheck-only: validate the read ranges here (access pc = caller). */
-    if (binradar_memcheck_enabled) {
-        provenance_model_check_access(env, (target_ulong)s1, n, pc, R_EDI);
-        provenance_model_check_access(env, (target_ulong)s2, n, pc, R_ESI);
-    }
+    model_memory_check(env, (target_ulong)s1, n, pc, R_EDI, 3, 4);
+    model_memory_check(env, (target_ulong)s2, n, pc, R_ESI, 3, 4);
 
     if (!symbolic_mode || !symbolic_collection_active()) return mode;
     bool s1_exprs_allocated = false, s2_exprs_allocated = false;

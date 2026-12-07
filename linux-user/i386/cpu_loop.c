@@ -23,6 +23,7 @@
 #include "cpu_loop-common.h"
 #include "../snapshot.h"
 #include "../provenance.h"
+#include "../observation-analysis.h"
 
 /***********************************************************/
 /* CPUX86 core interface */
@@ -97,7 +98,9 @@ void cpu_loop(CPUX86State *env)
         cpu_exec_end(cs);
         process_queued_cpu_work(cs);
         pc = env->segs[R_CS].base + env->eip;
-        fprintf(stderr, "[run] [pc %lx]\n", pc);
+        if (!observation_analysis_enabled) {
+            fprintf(stderr, "[run] [pc %lx]\n", pc);
+        }
 
         switch(trapnr) {
         case 0x80:

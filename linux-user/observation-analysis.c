@@ -11,6 +11,7 @@
 #include "tcg/symbolic/symbolic-instrumentation.h"
 #include "syscall_nr.h"
 #include <zlib.h>
+#include <stdio_ext.h>
 
 /* Exported by the existing symbolic TCG helper registry. */
 const char *tcg_find_helper(TCGContext *s, uintptr_t value);
@@ -42,11 +43,11 @@ static FILE *trace, *trace_output;
 static ObsCompressed event_buffer;
 static GString *events;
 static size_t max_trace_bytes = OBS_EVENT_BYTES, header_bytes;
-static size_t snapshot_compressed_bytes;
+static size_t snapshot_compressed_bytes, payload_compressed_bytes;
 #define OBS_TERMINAL_BYTES 16384u
 static bool full_active, deactivation_pending, instrumentation_retired;
-static bool captured_visit;
-static uint64_t snapshot_stride = 1;
+static bool captured_visit, stop_at_finding, finding_suspended;
+static uint64_t snapshot_stride = 1, required_hit = UINT64_MAX;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
 static unsigned event_count, max_events = 2000000, branch_count;
 static target_ulong target_fault_pc;
@@ -169,13 +170,25 @@ typedef struct ObsObjectIdentity {
 typedef struct ObsRegion {
     const char *kind;
     target_ulong base, size, captured;
+    uint64_t payload_id;
     ObsObjectIdentity object;
     GArray *segments;
 } ObsRegion;
+typedef struct ObsPayload {
+    char digest[65];
+    uint64_t id;
+    unsigned refs;
+    bool published;
+    GString *encoded;
+} ObsPayload;
+static GHashTable *interned_payloads;
+static uint64_t next_payload_id;
+
 typedef struct ObsSnapshot {
     uint64_t id, regs[16];
     size_t bytes;
     GArray *regions;
+    GPtrArray *payloads;
     GString *encoded;
     unsigned fixed_bases[6], fixed_count, segment_count, heap_start, heap_end;
     bool partial, dense;
@@ -228,7 +241,7 @@ static void reject_fault_window(void)
 static bool collector_stopped(void)
 {
     return ended || (failure && (!window_failed() || have_finding)) ||
-           (have_finding && (snapshot_only || oracle_only));
+           (have_finding && (snapshot_only || oracle_only || finding_suspended));
 }
 
 static target_ulong normalized(target_ulong pc)
@@ -401,10 +414,12 @@ static void diagnostic_terminal(ObsDiagnosticKind kind)
         diagnostic_append(&row, ",\"finding_admitted\":%s,\"event_count\":%u"
                           ",\"event_bytes\":%zu,\"visits\":%" PRIu64
                           ",\"snapshot_encodes\":%" PRIu64 ",\"shadow_bytes\":%zu"
+                          ",\"retained_payloads\":%u,\"payload_compressed_bytes\":%zu"
                           ",\"instrumentation_retired\":%s",
                           have_finding ? "true" : "false", event_count,
                           events->len, total_visits, snapshot_encodes, shadow_bytes,
-                          instrumentation_retired ? "true" : "false");
+                          interned_payloads ? g_hash_table_size(interned_payloads) : 0,
+                          payload_compressed_bytes, instrumentation_retired ? "true" : "false");
     diagnostic_end(&row);
 }
 
@@ -477,6 +492,9 @@ static ssize_t compressed_write(void *opaque, const char *bytes, size_t size)
 
 static void compressed_rewind(ObsCompressed *c, size_t end)
 {
+    /* The stdio tail belongs to the discarded continuation/window too. A
+     * finding cursor is installed only after compressed_seal flushes it. */
+    if (c == &event_buffer && trace) __fpurge(trace);
     deflateReset(&c->stream);
     g_string_truncate(c->bytes, end);
     c->dirty = c->overflow = false;
@@ -484,6 +502,10 @@ static void compressed_rewind(ObsCompressed *c, size_t end)
 
 static bool compressed_seal(ObsCompressed *c)
 {
+    if (c == &event_buffer && trace && fflush(trace)) {
+        observation_analysis_unsupported("trace-write-failed");
+        return false;
+    }
     if (c->overflow) return false;
     if (c->dirty) {
         c->stream.next_in = NULL;
@@ -506,13 +528,14 @@ static FILE *compressed_file(ObsCompressed *c)
     cookie_io_functions_t io = {.write = compressed_write};
     FILE *out = fopencookie(c, "w", io);
     if (!out) { perror("observation-analysis gzip buffer"); exit(1); }
-    setvbuf(out, NULL, _IONBF, 0);
+    setvbuf(out, NULL, _IOFBF, 16384);
     return out;
 }
 
 static size_t event_limit(void)
 {
-    size_t reserved = header_bytes + snapshot_compressed_bytes + OBS_TERMINAL_BYTES;
+    size_t reserved = header_bytes + snapshot_compressed_bytes +
+                      payload_compressed_bytes + OBS_TERMINAL_BYTES;
     return reserved < max_trace_bytes ? max_trace_bytes - reserved : 0;
 }
 
@@ -646,6 +669,14 @@ static ObsObject *object_at(target_ulong addr)
 {
     if (object_cache && addr >= object_cache->base &&
         addr - object_cache->base < object_cache->size) return object_cache;
+    /* GLib search allocates a temporary sequence node. Stack/global bytes
+     * and an empty heap need no tree search at all; derive bounds from the
+     * current index so allocation/free cannot leave a stale negative cache. */
+    GSequenceIter *first = g_sequence_get_begin_iter(object_index);
+    if (g_sequence_iter_is_end(first) || addr < ((ObsObject *)g_sequence_get(first))->base)
+        return NULL;
+    ObsObject *last = g_sequence_get(g_sequence_iter_prev(g_sequence_get_end_iter(object_index)));
+    if (addr >= last->base && addr - last->base >= last->size) return NULL;
     ObsObject key = {.base = addr};
     GSequenceIter *it = g_sequence_search(object_index, &key, object_compare, NULL);
     if (g_sequence_iter_is_begin(it)) return NULL;
@@ -1040,6 +1071,17 @@ static void release_snapshot(ObsSnapshot *s)
         }
         g_array_free(s->regions, true);
     }
+    if (s->payloads) {
+        for (unsigned i = 0; i < s->payloads->len; i++) {
+            ObsPayload *p = g_ptr_array_index(s->payloads, i);
+            if (--p->refs) continue;
+            g_hash_table_remove(interned_payloads, p->digest);
+            payload_compressed_bytes -= p->encoded->len;
+            g_string_free(p->encoded, true);
+            g_free(p);
+        }
+        g_ptr_array_free(s->payloads, true);
+    }
     if (s->encoded) g_string_free(s->encoded, true);
     g_free(s);
 }
@@ -1052,6 +1094,14 @@ static void evict_snapshot(unsigned index)
     snapshot_count--;
     memmove(snapshots + index, snapshots + index + 1,
             (snapshot_count - index) * sizeof(*snapshots));
+}
+
+static unsigned snapshot_victim(void)
+{
+    unsigned index = snapshot_count > 8 ? 8 : 0;
+    if (snapshot_only && snapshots[index]->id == required_hit)
+        index = index + 1 < snapshot_count ? index + 1 : 0;
+    return snapshot_only && snapshots[index]->id == required_hit ? snapshot_count : index;
 }
 
 /* No raw region is retained. Permission-checked page chunks are streamed
@@ -1144,8 +1194,29 @@ static void hex_bytes(FILE *out, const uint8_t *bytes, size_t count)
     }
 }
 
-static void write_payload(FILE *out, target_ulong base, target_ulong size)
+static void payload_init_bits(target_ulong base, size_t size, uint8_t *bits)
 {
+    memset(bits, 0, bitmap_bytes(size));
+    ObsObject *o = size ? object_at(base) : NULL;
+    if (o && size <= o->size - (base - o->base)) {
+        target_ulong offset = base - o->base;
+        if (!o->init_bitmap && !o->init_small && !o->init_count) {
+            size_t initialized_size = o->init_default && offset < o->init_extent ?
+                MIN((target_ulong)size, o->init_extent - offset) : 0;
+            assign_bits(bits, 0, initialized_size, true);
+            return;
+        }
+        for (size_t i = 0; i < size; i++)
+            if (object_init_value(o, offset + i)) bits[i >> 3] |= 1u << (i & 7);
+        return;
+    }
+    for (size_t i = 0; i < size; i++)
+        if (initialized(base + i)) bits[i >> 3] |= 1u << (i & 7);
+}
+
+static void write_payload(FILE *out, target_ulong base, target_ulong size, GChecksum *hash)
+{
+    uint8_t captured[OBS_INIT_PAGE];
     fprintf(out, "\"data\":\"");
     for (target_ulong at = 0; at < size;) {
         size_t n = MIN(size - at, OBS_INIT_PAGE - (base + at) % OBS_INIT_PAGE);
@@ -1154,22 +1225,90 @@ static void write_payload(FILE *out, target_ulong base, target_ulong size)
             observation_analysis_unsupported("snapshot-read-race");
             return;
         }
-        hex_bytes(out, p, n); unlock_user(p, base + at, 0); at += n;
+        if (hash) {
+            /* A shared mapping can change even while this guest is stopped.
+             * Hash and encode the same captured chunk, not two live reads. */
+            memcpy(captured, p, n);
+            g_checksum_update(hash, captured, n);
+            hex_bytes(out, captured, n);
+        } else {
+            hex_bytes(out, p, n);
+        }
+        unlock_user(p, base + at, 0); at += n;
     }
     fprintf(out, "\",\"init\":\"");
     uint8_t bits[512];
-    ObsObject *o = size ? object_at(base) : NULL;
     for (target_ulong at = 0; at < size;) {
         size_t n = MIN(size - at, sizeof(bits) * 8);
-        memset(bits, 0, bitmap_bytes(n));
-        for (size_t i = 0; i < n; i++) {
-            bool valid = o && base + at + i - o->base < o->size ?
-                object_init_value(o, base + at + i - o->base) : initialized(base + at + i);
-            if (valid) bits[i >> 3] |= 1u << (i & 7);
-        }
+        payload_init_bits(base + at, n, bits);
+        if (hash) g_checksum_update(hash, bits, bitmap_bytes(n));
         hex_bytes(out, bits, bitmap_bytes(n)); at += n;
     }
     fprintf(out, "\"");
+}
+
+static ObsPayload *intern_payload(ObsSnapshot *s, const ObsRegion *r)
+{
+    /* Hash actual bytes AND initialization, never just allocation identity or
+     * a dirty flag: unsupported writers may still change readable memory. */
+    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(hash, (const guchar *)&r->size, sizeof(r->size));
+    for (target_ulong at = 0; at < r->size;) {
+        size_t n = MIN(r->size - at, OBS_INIT_PAGE - (r->base + at) % OBS_INIT_PAGE);
+        void *bytes = lock_user(VERIFY_READ, r->base + at, n, 1);
+        if (!bytes) {
+            g_checksum_free(hash);
+            observation_analysis_unsupported("snapshot-read-race");
+            return NULL;
+        }
+        g_checksum_update(hash, bytes, n);
+        unlock_user(bytes, r->base + at, 0);
+        at += n;
+    }
+    uint8_t bits[512];
+    for (target_ulong at = 0; at < r->size;) {
+        size_t n = MIN(r->size - at, sizeof(bits) * 8);
+        payload_init_bits(r->base + at, n, bits);
+        g_checksum_update(hash, bits, bitmap_bytes(n));
+        at += n;
+    }
+    char digest[65];
+    memcpy(digest, g_checksum_get_string(hash), sizeof(digest));
+    g_checksum_free(hash);
+    ObsPayload *p = interned_payloads ? g_hash_table_lookup(interned_payloads, digest) : NULL;
+    if (!p) {
+        uint64_t id = ++next_payload_id;
+        ObsCompressed encoded = {0};
+        compressed_init(&encoded, event_limit());
+        FILE *out = compressed_file(&encoded);
+        fprintf(out, "{\"kind\":\"snapshot_payload\",\"id\":%" PRIu64
+                ",\"size\":%" PRIu64 ",", id, (uint64_t)r->size);
+        GChecksum *captured_hash = g_checksum_new(G_CHECKSUM_SHA256);
+        g_checksum_update(captured_hash, (const guchar *)&r->size, sizeof(r->size));
+        write_payload(out, r->base, r->size, captured_hash);
+        if (strcmp(digest, g_checksum_get_string(captured_hash)))
+            observation_analysis_unsupported("snapshot-read-race");
+        g_checksum_free(captured_hash);
+        fprintf(out, "}\n");
+        fclose(out);
+        if (failure || !compressed_seal(&encoded)) {
+            compressed_destroy(&encoded);
+            if (!failure) observation_analysis_unsupported("trace-byte-capacity");
+            return NULL;
+        }
+        p = g_new0(ObsPayload, 1);
+        memcpy(p->digest, digest, sizeof(digest));
+        p->id = id;
+        p->encoded = encoded.bytes;
+        deflateEnd(&encoded.stream);
+        if (!interned_payloads) interned_payloads = g_hash_table_new(g_str_hash, g_str_equal);
+        g_hash_table_insert(interned_payloads, p->digest, p);
+        payload_compressed_bytes += p->encoded->len;
+    }
+    if (!s->payloads) s->payloads = g_ptr_array_new();
+    p->refs++;
+    g_ptr_array_add(s->payloads, p);
+    return p;
 }
 
 static void write_snapshot(FILE *out, const ObsSnapshot *s)
@@ -1192,15 +1331,17 @@ static void write_snapshot(FILE *out, const ObsSnapshot *s)
                           ",\"state\":\"%s\",\"lifetime_known\":%s", o->id, o->gen,
                           (uint64_t)normalized(o->pc), o->live ? "live" : "freed",
                           o->lifetime_known ? "true" : "false");
-        if (r->captured == r->size || (o->id && !o->live)) {
-            fputc(',', out); write_payload(out, r->base, r->captured);
+        if (r->payload_id) {
+            fprintf(out, ",\"payload_id\":%" PRIu64, r->payload_id);
+        } else if (r->captured == r->size || (o->id && !o->live)) {
+            fputc(',', out); write_payload(out, r->base, r->captured, NULL);
         } else {
             fprintf(out, ",\"segments\":[");
             for (unsigned j = 0; r->segments && j < r->segments->len; j++) {
                 ObsSegment segment = g_array_index(r->segments, ObsSegment, j);
                 fprintf(out, "%s{\"offset\":%" PRIu64 ",", j ? "," : "",
                         (uint64_t)segment.offset);
-                write_payload(out, r->base + segment.offset, segment.size);
+                write_payload(out, r->base + segment.offset, segment.size, NULL);
                 fputc('}', out);
             }
             fputc(']', out);
@@ -1231,28 +1372,35 @@ static void snapshot(CPUArchState *env)
     failure = NULL;
     hit_id = total_visits++;
     hit = true;
+    bool previous_captured = captured_visit;
     captured_visit = false;
     event_count = branch_count = 0;
-    saved_epoch++;
-    saved_next = OBS_SAVED_BASE;
-    memset(saved_used, 0, sizeof(saved_used));
     pending_valid = false;
     last_access = NULL;
     external_pending = false;
-    compressed_rewind(&event_buffer, 0);
+    if (!snapshot_only) {
+        saved_epoch++;
+        saved_next = OBS_SAVED_BASE;
+        memset(saved_used, 0, sizeof(saved_used));
+        compressed_rewind(&event_buffer, 0);
+    } else if (previous_captured) {
+        /* Clear the last captured branch window once. Unsampled visits
+         * emit no events and never reserve saved-argument IDs. */
+        compressed_rewind(&event_buffer, 0);
+    }
     if (snapshot_only && hit_id >= 8) {
         if ((hit_id - 8) / snapshot_stride >= 8 && snapshot_stride <= UINT64_MAX / 2) {
             snapshot_stride *= 2;
-            /* Compact by original ID, even when the payload budget already
-             * evicted some visits: sampling must not depend on guest layout. */
+            /* A requested primary fault hit remains an actual pinned sample,
+             * not a renumbered geometric hit or an end-state substitute. */
             for (unsigned i = snapshot_count; i-- > 0;)
-                if (snapshots[i]->id >= 8 &&
+                if (snapshots[i]->id >= 8 && snapshots[i]->id != required_hit &&
                     (snapshots[i]->id - 8) % snapshot_stride) evict_snapshot(i);
         }
-        if ((hit_id - 8) % snapshot_stride) return;
+        if ((hit_id - 8) % snapshot_stride && hit_id != required_hit) return;
     }
     captured_visit = true;
-    if (snapshot_count == OBS_VISITS) evict_snapshot(8);
+    if (snapshot_count == OBS_VISITS) evict_snapshot(snapshot_victim());
     target_ulong sp = env->regs[R_ESP], stack_size = 0;
     while (stack_size < OBS_SAMPLE && stack_size <= (target_ulong)-1 - sp) {
         target_ulong addr = sp + stack_size;
@@ -1322,8 +1470,30 @@ static void snapshot(CPUArchState *env)
         capture_range(s, r, 0, dense ? r->size : MIN(r->size, (target_ulong)OBS_SAMPLE + 8));
         if (r->captured != r->size) s->partial = true;
     }
-    while (snapshot_count && s->bytes > OBS_BYTES - snapshot_bytes)
-        evict_snapshot(snapshot_count > 8 ? 8 : 0);
+    while (snapshot_count && s->bytes > OBS_BYTES - snapshot_bytes) {
+        unsigned victim = snapshot_victim();
+        if (victim == snapshot_count) {
+            /* A later sample cannot displace the specifically requested
+             * primary fault visit. Omission remains explicit sampling. */
+            captured_visit = false;
+            release_snapshot(s);
+            return;
+        }
+        evict_snapshot(victim);
+    }
+    /* Pool only complete dense live bytes. Sparse gaps and tiny/stack data
+     * keep the existing inline representation and logical byte accounting. */
+    for (unsigned i = 0; i < s->regions->len; i++) {
+        ObsRegion *r = &g_array_index(s->regions, ObsRegion, i);
+        if (r->captured != r->size || r->captured < OBS_INIT_PAGE ||
+            !strcmp(r->kind, "stack") || (r->object.id && !r->object.live)) continue;
+        ObsPayload *payload = intern_payload(s, r);
+        if (!payload) {
+            release_snapshot(s);
+            return;
+        }
+        r->payload_id = payload->id;
+    }
     ObsCompressed encoded = {0};
     compressed_init(&encoded, event_limit());
     FILE *out = compressed_file(&encoded);
@@ -1348,6 +1518,7 @@ static void snapshot(CPUArchState *env)
     snapshots[snapshot_count++] = s;
     snapshot_bytes += s->bytes;
     snapshot_compressed_bytes += s->encoded->len;
+    if (snapshot_only) return;
     memset(defined, 0, sizeof(defined));
     memset(dependency_free, 0, sizeof(dependency_free));
     memset(value_initialized, 0, sizeof(value_initialized));
@@ -2974,9 +3145,22 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
         observation_analysis_finish(env);
         return;
     }
-    /* Same-PC signals and unfiltered provisional findings retain real-signal
-     * precedence, including the signal's complete dependency window. */
+    /* Retirement cannot supply the dependency window of a later same-PC
+     * real signal. Refuse this capture so the planner can use one bounded
+     * full-continuation replay; never relabel it as the earlier finding. */
+    if (have_finding && finding_suspended && instrumentation_retired) {
+        have_finding = false;
+        finding_suspended = false;
+        have_terminal_signal = true;
+        observation_analysis_unsupported("continuation-signal-window");
+        observation_analysis_finish(env);
+        return;
+    }
+    /* Before retirement (including a fault in the finding instruction), the
+     * current full window still supports ordinary real-signal precedence. */
     have_finding = false;
+    finding_suspended = false;
+    deactivation_pending = false;
     bool main = env->eip >= code_start && env->eip < code_end;
     bool access = main && pending_valid && !failure;
     unsigned unresolved = OBS_HIDDEN_BASE;
@@ -3014,11 +3198,12 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
                 ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\",\"regs\":",
                 (uint64_t)normalized(reference_pc), (uint64_t)env->eip, sig);
         ids(sources, count);
-        fprintf(trace, ",\"mem\":[");
+        fprintf(trace, ",\"hit_id\":%" PRIu64 ",\"mem\":[", hit_id);
         if (access && pending_access->kind != O_DIV && sig != TARGET_SIGABRT)
             fprintf(trace, "{\"addr\":%" PRIu64 ",\"size\":%u}",
                     (uint64_t)(addr ? addr : pending_addr), pending_access->width);
         fprintf(trace, "]}\n");
+        fflush(trace);
         writing_fault = false;
     }
     observation_analysis_finish(env);
@@ -3146,6 +3331,11 @@ void observation_analysis_finding(void)
     admitted_finding = *f;
     have_finding = true;
     diagnostic_pc(D_ADMITTED, f->access_pc);
+    if (stop_at_finding && full_active && target_fault_pc &&
+        normalized(f->access_pc) == target_fault_pc) {
+        finding_suspended = true;
+        deactivation_pending = true;
+    }
 }
 
 static void publish_finding(void)
@@ -3168,6 +3358,7 @@ static void publish_finding(void)
             f->tracked_offset, (uint64_t)f->actual_pc,
             f->quality == PROV_FINDING_TAGGED ? "tagged" : "fallback");
     ids(finding_sources, finding_source_count);
+    fprintf(trace, ",\"hit_id\":%" PRIu64, hit_id);
     fprintf(trace, ",\"addr_regs\":"); ids(finding_addr_sources, finding_addr_count);
     fprintf(trace, ",\"size_regs\":"); ids(finding_size_sources, finding_size_count);
     fprintf(trace, ",\"access_addr\":%" PRIu64 ",\"access_width\":%" PRIu64 ",\"mem\":[",
@@ -3176,6 +3367,7 @@ static void publish_finding(void)
         fprintf(trace, "{\"addr\":%" PRIu64 ",\"size\":%" PRIu64 "}",
                 (uint64_t)f->access_addr, (uint64_t)f->access_width);
     fprintf(trace, "]}\n");
+    fflush(trace);
     writing_fault = false;
 }
 
@@ -3198,12 +3390,25 @@ void observation_analysis_finish(CPUArchState *env)
     if (!failure && !compressed_seal(&event_buffer))
         observation_analysis_unsupported("window_overflow");
     if (failure && terminal_signal_seen) have_terminal_signal = true;
+    if (!failure) for (unsigned i = 0; i < snapshot_count; i++) {
+        const ObsSnapshot *s = snapshots[i];
+        for (unsigned j = 0; s->payloads && j < s->payloads->len; j++) {
+            ObsPayload *p = g_ptr_array_index(s->payloads, j);
+            if (p->published) continue;
+            fwrite(p->encoded->str, 1, p->encoded->len, trace_output);
+            p->published = true;
+        }
+    }
     for (unsigned i = 0; i < snapshot_count; i++) {
         if (!failure)
             fwrite(snapshots[i]->encoded->str, 1, snapshots[i]->encoded->len, trace_output);
         release_snapshot(snapshots[i]);
     }
     if (!failure) fwrite(events->str, 1, events->len, trace_output);
+    if (interned_payloads) {
+        g_hash_table_destroy(interned_payloads);
+        interned_payloads = NULL;
+    }
     ObsCompressed terminal = {0};
     compressed_init(&terminal, OBS_TERMINAL_BYTES / 2);
     FILE *out = compressed_file(&terminal);
@@ -3269,6 +3474,19 @@ void observation_analysis_init(void)
     }
     snapshot_only = mode && !strcmp(mode, "snapshot");
     oracle_only = mode && !strcmp(mode, "oracle");
+    const char *stop = getenv("BINRADAR_OBS_STOP_AT_FINDING");
+    if (stop && strcmp(stop, "0") && strcmp(stop, "1")) {
+        fprintf(stderr, "observation-analysis: invalid finding stop mode\n"); exit(1);
+    }
+    stop_at_finding = stop && !strcmp(stop, "1");
+    const char *required = getenv("BINRADAR_OBS_REQUIRED_HIT");
+    if (required) {
+        errno = 0;
+        required_hit = strtoull(required, &end, 10);
+        if (errno || *required < '0' || *required > '9' || *end) {
+            fprintf(stderr, "observation-analysis: invalid required hit\n"); exit(1);
+        }
+    }
     const char *fault = getenv("BINRADAR_OBS_FAULT_PC");
     if (fault) {
         errno = 0;
@@ -3313,9 +3531,10 @@ void observation_analysis_init(void)
     ObsCompressed header = {0};
     compressed_init(&header, OBS_TERMINAL_BYTES);
     FILE *out = compressed_file(&header);
-    fprintf(out, "{\"kind\":\"header\",\"schema_version\":2,\"capture_mode\":\"%s\",\"architecture\":{"
+    fprintf(out, "{\"kind\":\"header\",\"schema_version\":2,\"capture_mode\":\"%s\",%s\"architecture\":{"
             "\"scratch_base\":16,\"hidden_base\":%u,\"saved_base\":%u,\"saved_limit\":%u}}\n",
             oracle_only ? "oracle" : snapshot_only ? "snapshot" : "full",
+            oracle_only ? "" : "\"snapshot_payloads\":1,",
             (unsigned)OBS_HIDDEN_BASE, (unsigned)OBS_SAVED_BASE, OBS_DEPS);
     fclose(out);
     if (!compressed_seal(&header)) {
@@ -3330,7 +3549,7 @@ void observation_analysis_init(void)
     cookie_io_functions_t io = {.write = event_write};
     trace = fopencookie(NULL, "w", io);
     if (!trace) { perror("observation-analysis event buffer"); exit(1); }
-    setvbuf(trace, NULL, _IONBF, 0);
+    setvbuf(trace, NULL, _IOFBF, 16384);
     live_objects = g_hash_table_new(g_direct_hash, g_direct_equal);
     object_index = g_sequence_new(NULL);
     init_pages = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);

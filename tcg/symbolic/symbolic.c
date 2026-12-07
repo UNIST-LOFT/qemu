@@ -10244,18 +10244,6 @@ static void model_memory_strncpy_commit(CPUArchState *env, target_ulong src,
     model_write = (ModelWrite){STRNCPY, src, dst, copied, size};
 }
 
-static void model_memory_check(CPUArchState *env, target_ulong addr,
-                               target_ulong size, int ea_reg,
-                               unsigned address_mask, unsigned size_mask)
-{
-    if (size != 0 && binradar_memcheck_enabled) {
-        observation_analysis_model_access(address_mask, size_mask);
-        provenance_model_check_access(env, addr, size, model_caller_addr,
-                                      ea_reg);
-        observation_analysis_model_access(0, 0);
-    }
-}
-
 static void model_observation_startup(uintptr_t pc, CPUArchState *env)
 {
     if (!observation_analysis_enabled || startup_captured || !startup_slots) return;
@@ -10514,8 +10502,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                  * underruns/overruns are detected.  OSPREY (Stage 2.4):
                  * the combined copy event snapshots source shadow before
                  * destination invalidation and records exact F03. */
-                model_memory_check(env, dst, len, R_EDI, 3, 4);
-                model_memory_check(env, src, len, R_ESI, 3, 4);
+                model_memory_check(env, dst, len, model_caller_addr, R_EDI, 3, 4);
+                model_memory_check(env, src, len, model_caller_addr, R_ESI, 3, 4);
                 mode = 2;
                 clear_call_args_temps();
                 clear_xmm_regs(env);
@@ -10531,7 +10519,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                 model_memory_fill_commit(env, value, dst, len);
                 /* memcheck-only: validate the full fill interval (see
                  * above). Fill value is neither an address nor a count. */
-                model_memory_check(env, dst, len, R_EDI, 1, 4);
+                model_memory_check(env, dst, len, model_caller_addr, R_EDI, 1, 4);
                 mode = 2;
                 clear_call_args_temps();
                 clear_xmm_regs(env);
@@ -10558,7 +10546,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                      * source with its actual RSI provenance.  OSPREY
                      * (Stage 2.4) records the exact
                      * scanned-length-plus-NUL F03. Its count is not a GPR. */
-                    model_memory_check(env, dst, len, R_EDI, 3, 0);
+                    model_memory_check(env, dst, len, model_caller_addr, R_EDI, 3, 0);
                     clear_call_args_temps();
                     clear_xmm_regs(env);
                 }
@@ -10587,7 +10575,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                      * F03 (source_length+1 including NUL when padded);
                      * the zero-padding tail is an overwrite, not a copy,
                      * and invalidates the exact destination bytes. */
-                    model_memory_check(env, dst, n, R_EDI, 3, 4);
+                    model_memory_check(env, dst, n, model_caller_addr, R_EDI, 3, 4);
                 }
                 if (mode != 0) {
                     clear_call_args_temps();
