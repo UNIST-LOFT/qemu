@@ -38,6 +38,9 @@ void observation_analysis_save_args(CPUArchState *env, ObservationArgs *args);
 const unsigned *observation_analysis_args(ObservationArgs *args);
 void observation_analysis_release_args(ObservationArgs *args);
 void observation_analysis_active_args(ObservationArgs *args);
+/* Synchronous model preflight uses current saved operands, even when its
+ * provenance record attributes the access to a main-image return address. */
+void observation_analysis_model_access(unsigned address_mask, unsigned size_mask);
 /* Checked before provenance reserves its sticky publication slot. */
 bool observation_analysis_accept_finding(target_ulong pc);
 /* Binding kind for a known-zero padding overwrite (no value operands). */

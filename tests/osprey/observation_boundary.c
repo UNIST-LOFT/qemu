@@ -90,3 +90,9 @@ void observation_analysis_finding(void)
 {
     require_disabled();
 }
+
+void observation_analysis_model_access(unsigned address_mask, unsigned size_mask)
+{
+    (void)address_mask; (void)size_mask;
+    require_disabled();
+}
