@@ -304,7 +304,7 @@ int binradar_forkserver_wait_child(
                     if (errno != EINTR) return -1;
                 }
                 if (cache != NULL) {
-                    binradar_cache_drain_patch(cache);
+                    binradar_cache_drain_patch(cache, !driver->replay_case);
                     binradar_cache_drain_capture(cache);
                 }
                 driver->cancel_requested = true;
@@ -345,7 +345,7 @@ int binradar_forkserver_wait_child(
                     (long)child_usage.ru_maxrss);
             if (salvage != NULL) salvage(salvage_opaque, (uint32_t *)&status);
             if (cache != NULL) {
-                binradar_cache_drain_patch(cache);
+                binradar_cache_drain_patch(cache, !driver->replay_case);
                 binradar_cache_drain_capture(cache);
             }
             *status_out = (uint32_t)status;
@@ -360,7 +360,7 @@ int binradar_forkserver_wait_child(
         if (polled < 0) return -1;
         if (polled > 0) {
             if (poll_fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-                binradar_cache_drain_patch(cache);
+                binradar_cache_drain_patch(cache, !driver->replay_case);
             }
             if (count == 2 &&
                 (poll_fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -369,7 +369,7 @@ int binradar_forkserver_wait_child(
         }
     }
     if (cache != NULL) {
-        binradar_cache_drain_patch(cache);
+        binradar_cache_drain_patch(cache, !driver->replay_case);
         binradar_cache_drain_capture(cache);
     }
     *status_out = (uint32_t)status;

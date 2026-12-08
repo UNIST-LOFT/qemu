@@ -270,7 +270,8 @@ void binradar_cache_feedback_release(BinradarManager *manager);
 bool binradar_cache_feedback_write(
     BinradarManager *manager, uint32_t iteration, uint32_t patch_id,
     const GArray *branches, const BinradarMutationFeedbackView *mutation);
-void binradar_cache_drain_patch(BinradarManager *manager);
+/* CASE suppresses only diagnostic copies; parsing and vectors stay complete. */
+void binradar_cache_drain_patch(BinradarManager *manager, bool log_results);
 void binradar_cache_drain_capture(BinradarManager *manager);
 void binradar_cache_reset_child(BinradarManager *manager);
 bool binradar_cache_load_filter(BinradarManager *manager, const char *path);

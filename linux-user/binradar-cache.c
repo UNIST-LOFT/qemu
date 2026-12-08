@@ -699,9 +699,11 @@ PatchedResult *binradar_cache_result(BinradarManager *manager,
     return &manager->current->patch_results[patch_id];
 }
 
-static void binradar_manager_handle_patch_line(BinradarManager *manager, const char *line) {
+static void binradar_manager_handle_patch_line(BinradarManager *manager,
+                                               const char *line,
+                                               bool log_results) {
     sbsv_row *row = NULL;
-    log_msg("[binradar] [patch-res] %s\n", line);
+    if (log_results) log_msg("[binradar] [patch-res] %s\n", line);
     sbsv_parser_parse_line_detached(manager->patch_result_parser, line, 0, &row);
     int cur_iter = binradar_cache_iteration(manager, -1);
     if (manager->replay_mode &&
@@ -743,7 +745,9 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager, const c
     }
 }
 
-static void binradar_manager_handle_patch_bytes(BinradarManager *manager, const char *buf, size_t len) {
+static void binradar_manager_handle_patch_bytes(BinradarManager *manager,
+                                                const char *buf, size_t len,
+                                                bool log_results) {
     for (size_t i = 0; i < len; i++) {
         char c = buf[i];
 
@@ -751,7 +755,8 @@ static void binradar_manager_handle_patch_bytes(BinradarManager *manager, const 
             if (manager->replay_mode) manager->cache_capture_overflow = true;
             // Line too long, reset buffer
             manager->line_buf[manager->line_idx] = '\0';
-            binradar_manager_handle_patch_line(manager, manager->line_buf);
+            binradar_manager_handle_patch_line(manager, manager->line_buf,
+                                               log_results);
             manager->line_idx = 0;
         }
 
@@ -759,18 +764,20 @@ static void binradar_manager_handle_patch_bytes(BinradarManager *manager, const 
 
         if (c == '\n') {
             manager->line_buf[manager->line_idx - 1] = '\0';
-            binradar_manager_handle_patch_line(manager, manager->line_buf);
+            binradar_manager_handle_patch_line(manager, manager->line_buf,
+                                               log_results);
             manager->line_idx = 0;
         }
     }
 }
 
-void binradar_cache_drain_patch(BinradarManager *manager) {
+void binradar_cache_drain_patch(BinradarManager *manager, bool log_results) {
     char buf[4096];
     for (;;) {
         ssize_t n = read(manager->patch_fd_r, buf, sizeof(buf));
         if (n > 0) {
-            binradar_manager_handle_patch_bytes(manager, buf, (size_t)n);
+            binradar_manager_handle_patch_bytes(manager, buf, (size_t)n,
+                                                log_results);
             continue;
         }
         if (n == 0) {
