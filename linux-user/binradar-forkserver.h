@@ -99,6 +99,8 @@ typedef struct BinradarForkserverDriver {
     int status_fd;
     int cancel_fd;
     bool replay_mode;
+    /* CASE only: generation keeps its existing child and attempt caps. */
+    bool replay_case;
     uint32_t request_id;
     uint8_t cancel_bytes[sizeof(uint32_t)];
     size_t cancel_bytes_used;
@@ -115,6 +117,7 @@ typedef struct BinradarForkserverDriver {
     int consecutive_bad_attempts;
     int bad_attempt_limit;
     int64_t attempt_deadline_us;
+    int64_t replay_child_timeout_ms;
 } BinradarForkserverDriver;
 
 typedef bool (*BinradarForkserverSalvage)(void *opaque,

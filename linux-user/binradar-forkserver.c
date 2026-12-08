@@ -94,7 +94,20 @@ bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
     driver->status_fd = status_fd;
     driver->replay_mode = g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0;
     driver->cancel_fd = -1;
+    driver->replay_child_timeout_ms = 60000;
     if (driver->replay_mode) {
+        const char *value = getenv("BINRADAR_REPLAY_CHILD_TIMEOUT");
+        if (value != NULL) {
+            char *end;
+            errno = 0;
+            int64_t seconds = g_ascii_strtoll(value, &end, 10);
+            if (value[0] < '0' || value[0] > '9' || end == value ||
+                *end != '\0' || errno != 0 || seconds <= 0 || seconds > INT_MAX) {
+                log_msg("[replay] [config-error] [name BINRADAR_REPLAY_CHILD_TIMEOUT]\n");
+                return false;
+            }
+            driver->replay_child_timeout_ms = seconds * 1000;
+        }
         const char *fd = getenv("BINRADAR_REPLAY_CANCEL_FD");
         if (fd == NULL || atoi(fd) < 3) return false;
         driver->cancel_fd = atoi(fd);
@@ -244,6 +257,11 @@ int binradar_forkserver_wait_child(
 {
     int status = 0;
     int64_t child_timeout_ms = binradar_forkserver_child_timeout_ms();
+    if (driver != NULL && driver->replay_case) {
+        int64_t replay_timeout_ms = driver->replay_child_timeout_ms;
+        if (child_timeout_ms < 0 || replay_timeout_ms < child_timeout_ms)
+            child_timeout_ms = replay_timeout_ms;
+    }
     int64_t child_deadline = child_timeout_ms >= 0
         ? g_get_monotonic_time() + child_timeout_ms * 1000 : -1;
     struct pollfd poll_fds[2];

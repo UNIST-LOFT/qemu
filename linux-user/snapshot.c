@@ -201,6 +201,11 @@ static GArray *snapshot_replay_inputs;
 static uint32_t *snapshot_replay_external;
 static bool snapshot_replay_boundary_unsupported;
 static bool snapshot_replay_active;
+static bool snapshot_replay_syscall_reported;
+/* Diagnostic negatives only: never captures, outcomes or vector equivalence.
+ * Keys include the complete descriptor and mutation in this live snapshot. */
+static GHashTable *snapshot_replay_failures;
+#define SNAPSHOT_REPLAY_FAILURE_LIMIT 1024u
 
 static void snapshot_replay_release_plans(void);
 static uint32_t snapshot_replay_plan_ids(uint32_t **ids_out);
@@ -303,6 +308,7 @@ void check_all_env_var(void) {
     check_env_var("BINRADAR_PROBE_FILE");
     check_env_var("BINRADAR_QUERY_WINDOW_FILE");
     check_env_var("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
+    check_env_var("BINRADAR_REPLAY_CHILD_TIMEOUT");
     check_env_var("BINRADAR_FORKSERVER_ITERATION_TIMEOUT");
     // Memcheck related
     check_env_var("BINRADAR_MEMCHECK_ENABLE");
@@ -2956,17 +2962,20 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 break;
             }
             if (!supported) {
+                __atomic_store_n(snapshot_replay_external, 1u, __ATOMIC_RELEASE);
+            }
+            if (!supported && !snapshot_replay_syscall_reported) {
+                snapshot_replay_syscall_reported = true;
                 log_msg("[replay] [unsupported-syscall] [nr %lu] "
                         "[arg0 %lx] [arg1 %lx] [arg2 %lx] [arg3 %lx] "
                         "[arg4 %lx] [arg5 %lx] [ret %lld] [errno %lld] "
-                        "[reason %s]\n",
+                        "[reason %s] [diagnostics first-only]\n",
                         (unsigned long)syscall_no, (unsigned long)syscall_arg0,
                         (unsigned long)syscall_arg1, (unsigned long)syscall_arg2,
                         (unsigned long)syscall_arg3, (unsigned long)syscall_arg4,
                         (unsigned long)syscall_arg5, (long long)result,
                         result < 0 && result >= -4095 ? -(long long)result : 0,
                         reason != NULL ? reason : "unsupported-fd-operation");
-                __atomic_store_n(snapshot_replay_external, 1u, __ATOMIC_RELEASE);
             }
         }
     }
@@ -5578,6 +5587,10 @@ static uint32_t snapshot_replay_plan_ids(uint32_t **ids_out)
 
 static void snapshot_replay_release_plans(void)
 {
+    if (snapshot_replay_failures != NULL) {
+        g_hash_table_destroy(snapshot_replay_failures);
+        snapshot_replay_failures = NULL;
+    }
     if (snapshot_replay_plans == NULL) return;
     for (guint i = 0; i < snapshot_replay_plans->len; i++) {
         snapshot_mutation_free(g_array_index(snapshot_replay_plans,
@@ -5662,6 +5675,27 @@ static char *snapshot_replay_quote(const char *value)
     return g_string_free(quoted, FALSE);
 }
 
+static BinradarReplayReason snapshot_replay_failure(
+    uint32_t mutation, const char *descriptor, BinradarReplayReason reason)
+{
+    if (snapshot_replay_failures == NULL) {
+        if (reason == BINRADAR_REPLAY_REASON_NONE) return reason;
+        snapshot_replay_failures = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, NULL);
+    }
+    char *key = g_strdup_printf("%u:%s", mutation, descriptor);
+    if (reason == BINRADAR_REPLAY_REASON_NONE) {
+        reason = GPOINTER_TO_UINT(g_hash_table_lookup(snapshot_replay_failures, key));
+        g_free(key);
+    } else {
+        if (g_hash_table_size(snapshot_replay_failures) >=
+            SNAPSHOT_REPLAY_FAILURE_LIMIT)
+            g_hash_table_remove_all(snapshot_replay_failures);
+        g_hash_table_replace(snapshot_replay_failures, key, GUINT_TO_POINTER(reason));
+    }
+    return reason;
+}
+
 static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
                                        uint32_t mutation, uint32_t source,
                                        BinradarReplayOutcome outcome,
@@ -5725,11 +5759,37 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             BINRADAR_REPLAY_REASON_INVALID_DESCRIPTOR, NULL);
         return false;
     }
+    BinradarReplayReason failure = snapshot_replay_failure(
+        mutation, descriptor, BINRADAR_REPLAY_REASON_NONE);
+    /* A previously authenticated positive trap must survive later audit
+     * failures. Diagnostic memoization never supplies a capture or verdict. */
+    if (failure == BINRADAR_REPLAY_REASON_PREDICATE_TRAP) {
+        snapshot_replay_case_reply(driver, mutation,
+            BINRADAR_REPLAY_SOURCE_EXECUTED,
+            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, failure, NULL);
+        return false;
+    }
+    /* Only committed unmutated artifact attempt 1 supplies this oracle. A
+     * legitimate normal baseline has none; executing more children cannot
+     * repair its absence, and original PROBE is never a substitute. */
+    if (!manager->poc_fault_valid) {
+        snapshot_replay_case_reply(driver, mutation,
+            BINRADAR_REPLAY_SOURCE_EXECUTED,
+            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE,
+            BINRADAR_REPLAY_REASON_INCOMPLETE_OBSERVATION, NULL);
+        return false;
+    }
     if (retained->external_unsupported || !snapshot_replay_restore_inputs()) {
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED,
             BINRADAR_REPLAY_OUTCOME_IGNORED,
             BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE, NULL);
+        return false;
+    }
+    if (failure == BINRADAR_REPLAY_REASON_TIMEOUT) {
+        snapshot_replay_case_reply(driver, mutation,
+            BINRADAR_REPLAY_SOURCE_EXECUTED,
+            BINRADAR_REPLAY_OUTCOME_IGNORED, failure, NULL);
         return false;
     }
     if (binradar_replay_lookup(manager, mutation, descriptor, &result)) {
@@ -5754,9 +5814,11 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     snapshot_prepare_mutation_epoch();
     mod_manager->current = retained->plan;
     snapshot_replay_active = true;
-    /* One replay child keeps the configured per-child cap; the expired
-     * generation attempt budget never applies here. */
+    /* CASE has its independent cap (also bounded by the existing child cap),
+     * never the expired generation attempt budget. */
     driver->attempt_deadline_us = -1;
+    driver->replay_case = true;
+    snapshot_replay_syscall_reported = false;
     fflush(NULL);
     trace_mem_flush();
     log_msg_flush();
@@ -5785,6 +5847,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
         __atomic_store_n(snapshot_replay_external, 1u, __ATOMIC_RELEASE);
     mod_manager->current = NULL;
     snapshot_replay_active = false;
+    driver->replay_case = false;
     if (waited < 0) exit_with_status(6);
     SnapshotExitInfo *outcome = snapshot_exit_info_ptr();
     bool external = __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0;
@@ -5798,6 +5861,8 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
      * NULL outcome forbids reuse while preserving that positive evidence. */
     if (applied && binradar_replay_admit(manager, mutation, 1, descriptor,
                                          reusable ? outcome : NULL, &result)) {
+        if (result.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP)
+            snapshot_replay_failure(mutation, descriptor, result.reason);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED, result.outcome,
             result.reason, &result);
@@ -5810,6 +5875,8 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             : BINRADAR_REPLAY_REASON_INCOMPLETE_OBSERVATION;
         bool ignored = reason == BINRADAR_REPLAY_REASON_TIMEOUT ||
             reason == BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE;
+        if (reason == BINRADAR_REPLAY_REASON_TIMEOUT)
+            snapshot_replay_failure(mutation, descriptor, reason);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED,
             ignored ? BINRADAR_REPLAY_OUTCOME_IGNORED
@@ -5957,6 +6024,9 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 {
                     uint32_t *ids = NULL;
                     uint32_t count = snapshot_replay_plan_ids(&ids);
+                    if (count == 0)
+                        log_msg("[replay] [coverage] [retained 0] "
+                                "[status unavailable] [reason no-retained-mutations]\n");
                     bool sent = binradar_forkserver_send_ack(&driver, 0) &&
                         binradar_forkserver_send_replay_list(&driver, ids, count);
                     g_free(ids);
@@ -6088,6 +6158,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 if (!snapshot_replay_restore_inputs()) replay_reusable = false;
                 __atomic_store_n(snapshot_replay_external, 0u, __ATOMIC_RELEASE);
                 snapshot_replay_active = true;
+                snapshot_replay_syscall_reported = false;
             }
             if (!snapshot_brobs_drain()) {
                 replay_reusable = false;

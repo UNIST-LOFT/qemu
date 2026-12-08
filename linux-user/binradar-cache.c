@@ -2209,7 +2209,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     g_hash_table_insert(manager->replay_exact,
                         g_strdup_printf("%u:%s", mutation, descriptor),
                         record);
-    manager->retained_mutations = manager->replay_records->len;
+    /* Replay adds representatives, not retained mutation plans. */
     binradar_replay_result(manager, record, BINRADAR_REPLAY_SOURCE_EXECUTED,
                            "fresh", result);
     return true;

@@ -5357,9 +5357,88 @@ static void test_request_collection_aggregation(void)
     g_free(path);
 }
 
-/* Continuation policy (P2).  One unusable attempt must not end a healthy
- * queue, a long tail of ordinary mutation misses must not trip the failure
- * limit, and a discarded baseline is reported as baseline-unavailable. */
+/* Exact diagnostic negatives do not imply capture/vector equivalence. */
+static void test_replay_failure_memo(void)
+{
+    snapshot_replay_failure(41, "p1", BINRADAR_REPLAY_REASON_TIMEOUT);
+    CHECK(snapshot_replay_failure(41, "p1", BINRADAR_REPLAY_REASON_NONE) ==
+              BINRADAR_REPLAY_REASON_TIMEOUT,
+          "exact timeout remains diagnostic and is remembered");
+    CHECK(snapshot_replay_failure(42, "p1", BINRADAR_REPLAY_REASON_NONE) ==
+              BINRADAR_REPLAY_REASON_NONE &&
+          snapshot_replay_failure(41, "Op1p0", BINRADAR_REPLAY_REASON_NONE) ==
+              BINRADAR_REPLAY_REASON_NONE,
+          "timeout negatives never cross mutation or equivalent descriptor");
+    snapshot_replay_failure(41, "/p1p0", BINRADAR_REPLAY_REASON_PREDICATE_TRAP);
+    CHECK(snapshot_replay_failure(41, "/p1p0", BINRADAR_REPLAY_REASON_NONE) ==
+              BINRADAR_REPLAY_REASON_PREDICATE_TRAP,
+          "positive authenticated trap diagnosis survives without a capture");
+    for (unsigned i = 0; i <= SNAPSHOT_REPLAY_FAILURE_LIMIT; i++)
+        snapshot_replay_failure(i + 100, "p1", BINRADAR_REPLAY_REASON_TIMEOUT);
+    CHECK(g_hash_table_size(snapshot_replay_failures) <=
+              SNAPSHOT_REPLAY_FAILURE_LIMIT,
+          "diagnostic failure memo has a hard bound");
+    snapshot_replay_release_plans();
+}
+
+static void test_replay_child_deadline(void)
+{
+    const char *names[] = {"BINRADAR_REPLAY_SERVER", "BINRADAR_REPLAY_CANCEL_FD",
+        "BINRADAR_REPLAY_CHILD_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT"};
+    char *saved[G_N_ELEMENTS(names)];
+    for (unsigned i = 0; i < G_N_ELEMENTS(names); i++)
+        saved[i] = g_strdup(getenv(names[i]));
+    int cancel[2];
+    CHECK(pipe(cancel) == 0, "replay deadline creates cancellation pipe");
+    char fd[32];
+    g_snprintf(fd, sizeof(fd), "%d", cancel[0]);
+    g_setenv(names[0], "1", TRUE);
+    g_setenv(names[1], fd, TRUE);
+    g_unsetenv(names[2]);
+    g_setenv(names[3], "1", TRUE);
+    BinradarForkserverDriver driver;
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]) &&
+              driver.replay_child_timeout_ms == 60000,
+          "unset replay child cap defaults to sixty seconds");
+    const char *invalid[] = {"", "0", "-1", "+1", " 1", "1 ", "1.5",
+                             "nan", "2147483648"};
+    for (unsigned i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        g_setenv(names[2], invalid[i], TRUE);
+        CHECK(!binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+              "invalid explicit replay child timeout fails configuration");
+    }
+    g_setenv(names[2], "2", TRUE);
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+          "positive replay timeout initializes");
+    driver.replay_child_timeout_ms = 1; /* Tiny internal cap, not public seconds. */
+    for (unsigned replay = 0; replay < 2; replay++) {
+        driver.replay_case = replay != 0;
+        pid_t child = fork();
+        CHECK(child >= 0, "deadline test forks a harmless sleeper");
+        if (child == 0) { g_usleep(50000); _exit(0); }
+        uint32_t status = 0;
+        CHECK(binradar_forkserver_wait_child(&driver, child, NULL, &status,
+                                             NULL, NULL) == (replay ? 1 : 0),
+              "replay cap kills CASE only, not ordinary generation");
+    }
+    driver.replay_child_timeout_ms = 2000;
+    pid_t child = fork();
+    CHECK(child >= 0, "minimum-cap test forks a harmless sleeper");
+    if (child == 0) { g_usleep(1200000); _exit(0); }
+    uint32_t status = 0;
+    CHECK(binradar_forkserver_wait_child(&driver, child, NULL, &status,
+                                         NULL, NULL) == 1,
+          "existing smaller child cap still bounds replay");
+    close(cancel[0]);
+    close(cancel[1]);
+    for (unsigned i = 0; i < G_N_ELEMENTS(names); i++) {
+        if (saved[i] != NULL) g_setenv(names[i], saved[i], TRUE);
+        else g_unsetenv(names[i]);
+        g_free(saved[i]);
+    }
+}
+
+/* Ordinary no-observation misses must not acquire a failure-limit policy. */
 static void test_forkserver_continuation_policy(void)
 {
     BinradarForkserverDriver driver = {0};
@@ -6289,6 +6368,8 @@ int main(void)
     test_binradar_window_keeps_snapshot_budget();
     test_request_collection_aggregation();
     test_forkserver_continuation_policy();
+    test_replay_failure_memo();
+    test_replay_child_deadline();
     test_invalid_patch_result();
     test_raw_first_real_regions();
     test_request_metadata_real_regions();
