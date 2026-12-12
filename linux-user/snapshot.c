@@ -200,6 +200,8 @@ typedef struct SnapshotReplayInput {
 static GArray *snapshot_replay_inputs;
 static uint32_t *snapshot_replay_external;
 static bool snapshot_replay_boundary_unsupported;
+static bool snapshot_replay_mapped_input;
+static struct stat snapshot_replay_mapped_identity;
 static bool snapshot_replay_active;
 static bool snapshot_replay_syscall_reported;
 /* Diagnostic negatives only: never captures, outcomes or vector equivalence.
@@ -851,8 +853,13 @@ uint8_t snapshot_on_entrypoint_hit(target_ulong pc) {
      * snapshot below, so children inherit the marker. */
     snapshot_mark_entrypoint_reached();
 
-    log_msg("[snapshot] [entrypoint-hit] [pc %lx] [count %lu]\n",
-              pc, binradar_entrypoint_hit_count);
+    /* Patch-zero generation and CASE can re-enter millions of times. Keep
+     * the snapshot boundary and exact [exit] count, not each intermediate hit. */
+    if (binradar_entrypoint_hit_count == 1 || binradar_manager == NULL ||
+        !binradar_manager->cache_enabled || binradar_manager->patch_cnt != 0) {
+        log_msg("[snapshot] [entrypoint-hit] [pc %lx] [count %lu]\n",
+                pc, binradar_entrypoint_hit_count);
+    }
 
     return binradar_forkserver_enable && binradar_entrypoint_hit_count == 1;
 }
@@ -2781,6 +2788,50 @@ static bool snapshot_replay_same_stat(const struct stat *a, const struct stat *b
         a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+/* A Linux MAP_SHARED mapping opened O_RDONLY cannot acquire write access
+ * via mprotect. Require the actual immutable FROM_FILE testcase, not just
+ * any readable FD. Retain its identity even if the prefix closes the FD. */
+static const char *snapshot_replay_shared_mapping(int fd, uintptr_t prot,
+                                                  uintptr_t flags,
+                                                  uintptr_t length,
+                                                  uintptr_t offset)
+{
+    struct stat mapped, named;
+    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    if (flags != TARGET_MAP_SHARED || prot != PROT_READ)
+        return "shared-map-not-read-only-file";
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY ||
+        fstat(fd, &mapped) != 0 || !S_ISREG(mapped.st_mode) ||
+        mapped.st_size <= 0 || offset >= (uint64_t)mapped.st_size ||
+        length > (uint64_t)mapped.st_size - offset)
+        return "shared-map-fd-or-extent";
+    if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") != 0 ||
+        path == NULL || stat(path, &named) != 0 ||
+        !snapshot_replay_same_stat(&mapped, &named) ||
+        (snapshot_replay_mapped_input &&
+         !snapshot_replay_same_stat(&mapped, &snapshot_replay_mapped_identity)))
+        return "shared-map-not-immutable-testcase";
+    if (!snapshot_replay_mapped_input) {
+        snapshot_replay_mapped_identity = mapped;
+        snapshot_replay_mapped_input = true;
+        log_msg("[replay] [shared-map] [fd %d] [source immutable-testcase]\n", fd);
+    }
+    return NULL;
+}
+
+static bool snapshot_replay_mapped_input_valid(void)
+{
+    if (!snapshot_replay_mapped_input) return true;
+    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    struct stat now;
+    if (path != NULL && stat(path, &now) == 0 &&
+        snapshot_replay_same_stat(&snapshot_replay_mapped_identity, &now))
+        return true;
+    log_msg("[replay] [restore-failed] [reason mapped-testcase-changed]\n");
+    snapshot_replay_boundary_unsupported = true;
+    return false;
+}
+
 static const char *snapshot_replay_input_invalid(SnapshotReplayInput *input,
                                                 const struct stat *observed)
 {
@@ -2840,11 +2891,25 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
 #ifdef TARGET_NR_fcntl64
         fcntl_call |= syscall_no == TARGET_NR_fcntl64;
 #endif
-        if (!afl_fork_child && result >= 0 &&
-            ((syscall_no == TARGET_NR_mmap && (syscall_arg3 & MAP_SHARED)) ||
-             syscall_no == TARGET_NR_clone || syscall_no == TARGET_NR_fork ||
-             syscall_no == TARGET_NR_vfork))
-            snapshot_replay_boundary_unsupported = true;
+        if (!afl_fork_child && result >= 0 && !snapshot_replay_boundary_unsupported) {
+            if (syscall_no == TARGET_NR_mmap && (syscall_arg3 & TARGET_MAP_SHARED)) {
+                int map_fd = (int32_t)(uint32_t)syscall_arg4;
+                const char *reason = snapshot_replay_shared_mapping(
+                    map_fd, syscall_arg2, syscall_arg3, syscall_arg1, syscall_arg5);
+                if (reason != NULL) {
+                    snapshot_replay_boundary_unsupported = true;
+                    log_msg("[replay] [unsupported-boundary] [reason %s] "
+                            "[fd %d] [prot %lx] [flags %lx] [length %lu] "
+                            "[offset %lu]\n", reason, map_fd, syscall_arg2,
+                            syscall_arg3, syscall_arg1, syscall_arg5);
+                }
+            } else if (syscall_no == TARGET_NR_clone || syscall_no == TARGET_NR_fork ||
+                       syscall_no == TARGET_NR_vfork) {
+                snapshot_replay_boundary_unsupported = true;
+                log_msg("[replay] [unsupported-boundary] [reason process-creation] "
+                        "[nr %lu]\n", syscall_no);
+            }
+        }
         if ((syscall_no == TARGET_NR_open || syscall_no == TARGET_NR_openat ||
              syscall_no == TARGET_NR_dup || syscall_no == TARGET_NR_dup2 ||
              syscall_no == TARGET_NR_dup3 ||
@@ -2941,8 +3006,24 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 }
                 break;
             case TARGET_NR_mmap:
-                supported = (syscall_arg3 & MAP_ANONYMOUS) &&
-                    !(syscall_arg3 & MAP_SHARED);
+                supported = (syscall_arg3 & TARGET_MAP_ANONYMOUS) &&
+                    !(syscall_arg3 & TARGET_MAP_SHARED);
+                reason = "child-file-or-shared-mapping";
+                break;
+            case TARGET_NR_gettid: case TARGET_NR_getpid:
+            case TARGET_NR_set_tid_address:
+                /* Even an eventual self-abort does not prove the returned
+                 * identity was never consumed by guest control flow. */
+                supported = false;
+                reason = "process-or-thread-identity";
+                break;
+            case TARGET_NR_tgkill: case TARGET_NR_tkill:
+                supported = false;
+                reason = "thread-directed-signal";
+                break;
+            case TARGET_NR_openat: case TARGET_NR_open:
+                supported = false;
+                reason = "post-snapshot-path-lookup";
                 break;
             /* Only fork-local operations are accepted below.  Clock, entropy
              * and process-identity queries deliberately fall through to the
@@ -2954,7 +3035,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
             case TARGET_NR_rt_sigaction: case TARGET_NR_rt_sigprocmask:
             case TARGET_NR_rt_sigreturn: case TARGET_NR_sigaltstack:
             case TARGET_NR_exit: case TARGET_NR_exit_group:
-            case TARGET_NR_set_tid_address: case TARGET_NR_set_robust_list:
+            case TARGET_NR_set_robust_list:
             case TARGET_NR_arch_prctl:
                 break;
             default:
@@ -5496,7 +5577,8 @@ static void snapshot_replay_audit(void)
 
 static bool snapshot_replay_restore_inputs(void)
 {
-    bool supported = !snapshot_replay_boundary_unsupported;
+    bool supported = !snapshot_replay_boundary_unsupported &&
+        snapshot_replay_mapped_input_valid();
     for (guint i = 0; i < snapshot_replay_inputs->len; i++) {
         SnapshotReplayInput *input = &g_array_index(snapshot_replay_inputs,
                                                    SnapshotReplayInput, i);
@@ -5850,7 +5932,8 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     driver->replay_case = false;
     if (waited < 0) exit_with_status(6);
     SnapshotExitInfo *outcome = snapshot_exit_info_ptr();
-    bool external = __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0;
+    bool external = !snapshot_replay_mapped_input_valid() ||
+        __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0;
     if (external) retained->external_unsupported = true;
     bool applied = __atomic_load_n(&shared_trace_data->mutation_plan_applied,
                                     __ATOMIC_ACQUIRE) != 0;
@@ -6155,7 +6238,10 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                  * Restore before every child, including the generation baseline.
                  * A failed audit does not discard useful diagnostic plans, but
                  * their observations must never become reusable results. */
-                if (!snapshot_replay_restore_inputs()) replay_reusable = false;
+                if (!snapshot_replay_restore_inputs()) {
+                    snapshot_replay_boundary_unsupported = true;
+                    replay_reusable = false;
+                }
                 __atomic_store_n(snapshot_replay_external, 0u, __ATOMIC_RELEASE);
                 snapshot_replay_active = true;
                 snapshot_replay_syscall_reported = false;
@@ -6194,8 +6280,8 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
             }
             if (driver.replay_mode) {
                 snapshot_replay_active = false;
-                if (__atomic_load_n(snapshot_replay_external,
-                                    __ATOMIC_ACQUIRE) != 0) {
+                if (!snapshot_replay_mapped_input_valid() ||
+                    __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0) {
                     replay_reusable = false;
                 }
             }
@@ -6540,6 +6626,17 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 &driver, attempt_result, attempt_discarded, deadline_kill,
                 binradar_mode && engine_failure,
                 binradar_mode && attempt == 1, remaining_plans);
+        /* Only a committed artifact baseline establishes the immutable
+         * oracle. Do not override discarded baselines or engine failures.
+         * Keep the actual queue size and stay at the FINISH boundary. */
+        if (driver.replay_mode && attempt == 1 &&
+            stop_reason == BINRADAR_FORKSERVER_STOP_CONTINUE) {
+            if (!binradar_manager->poc_fault_valid) {
+                stop_reason = BINRADAR_FORKSERVER_STOP_MISSING_ARTIFACT_ORACLE;
+            } else if (snapshot_replay_boundary_unsupported) {
+                stop_reason = BINRADAR_FORKSERVER_STOP_UNSUPPORTED_BOUNDARY;
+            }
+        }
         if (binradar_mode) {
             snapshot_collection_status_publish(&collection_status);
         }

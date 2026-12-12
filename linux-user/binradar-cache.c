@@ -955,16 +955,28 @@ static bool binradar_parse_cwe_node(BinradarExprParser *parser,
             !binradar_parse_cwe_node(parser, &node.right, stack_bytes)) {
             goto invalid;
         }
-    } else if (*p == 'V') {
-        p++;
+    } else if (*p == 'V' || *p == 'I') {
+        node.op = *p++ == 'V' ? BRCACHE_EXPR_VALID : BRCACHE_EXPR_INVALID;
         if (!binradar_parse_decimal_u32(&p, &value) ||
             value >= BRCACHE_MAX_OBSERVATIONS) goto invalid;
-        node.op = BRCACHE_EXPR_VALID;
         node.variable = value;
         parser->cursor = p;
     } else {
-        if (*p++ != 'c' || (*p != '1' && *p != '2')) goto invalid;
-        node.op = *p++ == '1' ? BRCACHE_EXPR_POINTER : BRCACHE_EXPR_SIZE;
+        if (*p++ != 'c') goto invalid;
+        char kind = *p++;
+        if (kind == '5') {
+            if (*p++ != 'o' || !binradar_parse_decimal_u32(&p, &value) ||
+                value >= BRCACHE_MAX_OBSERVATIONS) goto invalid;
+            node.op = BRCACHE_EXPR_COMPARE;
+            node.variable = value;
+            node.comparison = *p++;
+            if (!node.comparison || !strchr("=!<L>G", node.comparison)) goto invalid;
+        } else if (kind == '1' || kind == '2' || kind == '4') {
+            node.op = kind == '1' ? BRCACHE_EXPR_POINTER : BRCACHE_EXPR_SIZE;
+            node.inclusive = kind == '4';
+        } else {
+            goto invalid;
+        }
         if (*p == 'p') {
             p++;
             node.cell_kind = BRCACHE_CELL_REGISTER;
@@ -978,7 +990,11 @@ static bool binradar_parse_cwe_node(BinradarExprParser *parser,
             if (!binradar_parse_decimal_u32(&p, &value) ||
                 value >= BRCACHE_MAX_OBSERVATIONS) goto invalid;
             node.cell_index = value;
-        } else if (*p == 's') {
+        } else if (*p == 'u' && node.op == BRCACHE_EXPR_COMPARE) {
+            p++;
+            node.cell_kind = BRCACHE_CELL_LITERAL;
+            if (!binradar_parse_u64(&p, &node.unsigned_literal)) goto invalid;
+        } else if (*p == 's' && node.op != BRCACHE_EXPR_COMPARE) {
             p++;
             if (!binradar_parse_decimal_u32(&p, &value) || *p != 'i') {
                 goto invalid;
@@ -1002,7 +1018,7 @@ static bool binradar_parse_cwe_node(BinradarExprParser *parser,
         if (node.op == BRCACHE_EXPR_POINTER) {
             if (width != 0 && width != 8) goto invalid;
             node.scale = 1;
-        } else {
+        } else if (node.op == BRCACHE_EXPR_SIZE) {
             if (width == 8 || *p != 'q') goto invalid;
             p++;
             if (!binradar_parse_decimal_u32(&p, &value) ||
@@ -1030,7 +1046,7 @@ static bool binradar_parse_cwe_predicate(BinradarCachePredicate *predicate,
     if (g_str_has_prefix(descriptor, "c3")) {
         parser.cursor += 2;
         if (*parser.cursor != 'A' && *parser.cursor != 'O' &&
-            *parser.cursor != 'V') return false;
+            *parser.cursor != 'V' && *parser.cursor != 'I') return false;
     } else if (*descriptor != 'c') {
         return false;
     }
@@ -1055,10 +1071,10 @@ static bool binradar_observation_indexes(const BinradarCachePredicate *predicate
         const BinradarExprNode *node = &g_array_index(
             predicate->expr_nodes, BinradarExprNode, i);
         if ((node->op == BRCACHE_EXPR_OBSERVATION ||
-             node->op == BRCACHE_EXPR_VALID) && node->variable >= count)
-            return false;
-        if ((node->op == BRCACHE_EXPR_POINTER || node->op == BRCACHE_EXPR_SIZE) &&
-            node->cell_kind == BRCACHE_CELL_OBSERVATION &&
+             node->op == BRCACHE_EXPR_VALID || node->op == BRCACHE_EXPR_INVALID ||
+             node->op == BRCACHE_EXPR_COMPARE) &&
+            node->variable >= count) return false;
+        if (node->cell_kind == BRCACHE_CELL_OBSERVATION &&
             node->cell_index >= count) return false;
     }
     return true;
@@ -1535,8 +1551,37 @@ static bool binradar_eval_cwe_node(
         return binradar_eval_cwe_node(predicate, node->right, regs, stack,
                 stack_size, clamp, obs, status, values, ready, safe, crashed);
     }
-    if (node->op == BRCACHE_EXPR_VALID) {
-        *safe = status[node->variable] == 0;
+    if (node->op == BRCACHE_EXPR_VALID || node->op == BRCACHE_EXPR_INVALID) {
+        bool valid = status[node->variable] == 0;
+        *safe = node->op == BRCACHE_EXPR_VALID ? valid : !valid;
+        return true;
+    }
+    if (node->op == BRCACHE_EXPR_COMPARE) {
+        if (!ready[index]) {
+            if (status[node->variable] || (node->cell_kind == BRCACHE_CELL_OBSERVATION &&
+                                            status[node->cell_index])) {
+                *crashed = true;
+                return true;
+            }
+            uint64_t left = obs[node->variable], right;
+            switch (node->cell_kind) {
+            case BRCACHE_CELL_OBSERVATION: right = obs[node->cell_index]; break;
+            case BRCACHE_CELL_REGISTER: right = regs[node->cell_index]; break;
+            case BRCACHE_CELL_LITERAL: right = node->unsigned_literal; break;
+            default: return false;
+            }
+            switch (node->comparison) {
+            case '=': values[index] = left == right; break;
+            case '!': values[index] = left != right; break;
+            case '<': values[index] = left < right; break;
+            case 'L': values[index] = left <= right; break;
+            case '>': values[index] = left > right; break;
+            case 'G': values[index] = left >= right; break;
+            default: return false;
+            }
+            ready[index] = 1;
+        }
+        *safe = values[index] != 0;
         return true;
     }
     if (node->op != BRCACHE_EXPR_POINTER && node->op != BRCACHE_EXPR_SIZE) {
@@ -1557,9 +1602,13 @@ static bool binradar_eval_cwe_node(
         }
         ready[index] = 1;
     }
-    *safe = node->op == BRCACHE_EXPR_POINTER
-        ? values[index] >= clamp->begin && values[index] < clamp->end
-        : values[index] < clamp->end - clamp->begin;
+    if (node->op == BRCACHE_EXPR_POINTER) {
+        *safe = values[index] >= clamp->begin && values[index] < clamp->end;
+    } else if (node->inclusive) {
+        *safe = clamp->begin < clamp->end && values[index] <= clamp->end - clamp->begin;
+    } else {
+        *safe = values[index] < clamp->end - clamp->begin;
+    }
     return true;
 }
 

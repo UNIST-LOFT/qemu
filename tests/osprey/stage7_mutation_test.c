@@ -2728,7 +2728,7 @@ static void test_invalid_patch_result(void)
                 "[patch] [id: int] [br: int] [v: int]") != SBSV_OK) {
             _exit(2);
         }
-        binradar_cache_drain_patch(&manager);
+        binradar_cache_drain_patch(&manager, false);
         _exit(0);
     }
     close(fds[0]);
@@ -4065,7 +4065,14 @@ static void test_logical_predicate_native(void)
     manager.cache_family = BRCACHE_FAMILY_CWE805;
     manager.cache_stack_size = 8;
     regs[0] = 150; regs[1] = 50; regs[2] = UINT64_MAX;
+    CHECK(predicate_branch_matches(&manager, "c4p3q1", regs, clamps, 1),
+          "empty clamps cannot justify zero inclusive size");
+    CHECK(predicate_branch_matches(&manager, "c4p2q2", regs, clamps, 2),
+          "visited inclusive scale overflow traps even on an empty clamp");
     clamps[255][0] = 100; clamps[255][1] = 200;
+    CHECK(predicate_branch_matches(&manager, "c4p1q2", regs, clamps, 0) &&
+          predicate_branch_matches(&manager, "c2p1q2", regs, clamps, 1),
+          "only inclusive sizes admit an exact nonempty fit");
     CHECK(predicate_branch_matches(&manager, "c3Ac1p0c2p1q1", regs,
               clamps, 0), "CWE conjunction uses the same safe clamp");
     CHECK(predicate_branch_matches(&manager, "c3Oc1p0c2p2q8", regs,
@@ -4090,7 +4097,7 @@ static void test_logical_predicate_native(void)
     CHECK(predicate_branch_matches(&manager, "c3AOc1p0c2p2q8c2p2q8", regs,
               clamps, 2), "nested skipped RHS preserves its following sibling");
     const char *invalid_cwe[] = {
-        "p0", "c3c1p0", "Ac1p0c1p1", "c3Ac1p0", "c3Oc1p0p0",
+        "p0", "c3c1p0", "Ac1p0c1p1", "c3Ac1p0", "c3Oc1p0p0", "c3I0",
         "c3Oc1p0c2p16q1", "c3Oc1p0c2s8i65536q1",
         "c3Oc1p0c1s32i0", "c3Oc1p0c2s64i0q1",
         "c3Oc1p0c2s8i0q3", "c3Oc1p0c1s64i1",
@@ -4172,6 +4179,10 @@ static void test_observation_predicate_native(void)
     CHECK(!binradar_replay_descriptor(&manager, "Op1o2") &&
           !binradar_replay_descriptor(&manager, "AV0V64"),
           "native bounds checks skipped observation and validity leaves");
+    CHECK(!binradar_replay_descriptor(&manager, "I1") &&
+          !binradar_replay_descriptor(&manager, "Op1I1") &&
+          !binradar_replay_descriptor(&manager, "c3I1"),
+          "generic descriptors reject CWE-only invalidity even in a dead operand");
     record.header.branch = 0;
     CHECK(binradar_replay_descriptor(&manager, "Ap0o1"), "native invalid capture descriptor set");
     for (unsigned failure = 0; failure < 8; failure++) {
@@ -4199,12 +4210,25 @@ static void test_observation_predicate_native(void)
     clamps[255][0] = 0; clamps[255][1] = 100;
     record.header.flags |= BRCACHE_FLAG_CWE805;
     record.values[0] = 105; record.values[1] = 20; record.status[1] = 0;
-    const struct { const char *descriptor; int branch; } cwe[] = {
-        {"c3Ac1o0c2o1q1", 1}, {"c3Oc1o0c2o1q1", 0},
-        {"c3AV1c1o0", 0}, {"c3V1", 0},
+    record.regs[3] = 20;
+    const struct { const char *descriptor; int branch; uint8_t status; } cwe[] = {
+        {"c3Ac1o0c2o1q1", 1, 0}, {"c3Oc1o0c2o1q1", 0, 0},
+        {"c3AV1c1o0", 0, 0}, {"c3V1", 0, 0},
+        {"c3AV1c5o1Gp3", 0, 0}, {"c5o1>p3", 1, 0},
+        {"c5o0<o1", 1, 0}, {"c5o1Lo0", 0, 0},
+        {"c5o0!u105", 1, 0}, {"c5o0=u105", 0, 0},
+        {"c5o0<u18446744073709551615", 0, 0},
+        {"c3AV1c5o1Gp3", 1, 3}, {"c5o1Gp3", 2, 3},
+        {"c3Oc5o0=o1V0", 2, 3}, {"c3OV0c5o0=o1", 0, 3},
+        {"c3I1", 1, 0}, {"c3I1", 0, 1}, {"c3I1", 0, 2},
+        {"c3I1", 0, 3}, {"c3I1", 0, 4},
+        {"c3OI1c5o1Gp3", 0, 0}, {"c3OI1c5o1>p3", 1, 0},
+        {"c3OI1c5o1Gp3", 0, 3}, {"c3Oc5o1Gp3I1", 2, 3},
     };
     for (size_t i = 0; i < G_N_ELEMENTS(cwe); i++) {
         GArray *vector = NULL;
+        record.status[1] = cwe[i].status;
+        record.values[1] = cwe[i].status ? 0 : 20;
         record.header.branch = cwe[i].branch;
         g_byte_array_set_size(manager.cache_bytes, 0);
         g_byte_array_append(manager.cache_bytes, (uint8_t *)&record.header, sizeof(record.header));
@@ -4216,8 +4240,16 @@ static void test_observation_predicate_native(void)
               "native CWE observation and validity retain same-clamp semantics");
         if (vector) g_array_free(vector, TRUE);
     }
-    CHECK(!binradar_replay_descriptor(&manager, "c3Oc1o0c1o2"),
-          "native CWE bounds checks unvisited observation leaves");
+    const char *invalid_cwe[] = {
+        "c3OV0I2", "c3I64", "c3I", "c3I-1", "c3I4294967296", "c3!V0", "I0",
+        "c3Oc1o0c1o2", "c3OV0c5o2Gu0", "c3OV0c5o0Go2", "c3OV0c5o0Gp16",
+        "c3OV0c4o2q1", "c3OV0c5o0Gu18446744073709551616", "c5o0Gs8i0",
+        "c5o0+o0", "c5p0Gu1", "c4s64i0q1", "c4u0q1", "c4p0q3", "c5o0Gu1q1", "c5o0",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(invalid_cwe); i++) {
+        CHECK(!binradar_replay_descriptor(&manager, invalid_cwe[i]),
+              "native CWE bounds checks both operands even on skipped leaves");
+    }
     for (unsigned i = 0; i < BINRADAR_REPLAY_SLOT_COUNT; i++) {
         g_free(manager.cache_predicates[i].descriptor);
         if (manager.cache_predicates[i].expr_nodes)
@@ -5466,6 +5498,35 @@ static void test_forkserver_continuation_policy(void)
     }
     CHECK(driver.consecutive_bad_attempts == 1,
           "no-observation misses leave the bad-attempt counter alone");
+    BinradarForkserverDriver resident = {.replay_mode = true};
+    for (uint32_t i = 1; i < BINRADAR_REPLAY_NO_OBSERVATION_LIMIT; i++) {
+        CHECK(binradar_forkserver_stop_reason(
+                  &resident, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+                  false, false, false, 3) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+              "a short empty resident streak can recover");
+    }
+    BinradarForkserverDriver last = resident, useful = resident, reset = resident;
+    useful.retained_mutations = 1;
+    CHECK(binradar_forkserver_stop_reason(
+              &resident, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT &&
+          resident.consecutive_bad_attempts == 0,
+          "a long empty resident streak stops without an engine failure");
+    CHECK(binradar_forkserver_stop_reason(
+              &last, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+              false, false, false, 0) == BINRADAR_FORKSERVER_STOP_EXHAUSTED,
+          "actual exhaustion is not partial coverage of the queue");
+    CHECK(binradar_forkserver_stop_reason(
+              &useful, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+          "a retained plan exempts productive resident queues");
+    CHECK(binradar_forkserver_stop_reason(
+              &reset, BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, false,
+              false, false, false, 3) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+          binradar_forkserver_stop_reason(
+              &reset, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+          "a site observation resets the resident miss streak");
     /* The bounded limit is reached only by genuinely bad attempts. */
     driver.bad_attempt_limit = 3;
     CHECK(binradar_forkserver_stop_reason(

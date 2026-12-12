@@ -44,7 +44,8 @@
  */
 /* CASE text is bounded JSON {mutation,capture}; capture preserves the admitted
  * representative's path, SHA-256, descriptor, selector and reuse identity. */
-#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c09u
+#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0au
+#define BINRADAR_REPLAY_NO_OBSERVATION_LIMIT 64u
 #define BINRADAR_REPLAY_CASE_TEXT_MAX 32768u
 #define BINRADAR_REPLAY_GENERATE 0u
 #define BINRADAR_REPLAY_FINISH 1u
@@ -92,6 +93,10 @@ typedef enum BinradarForkserverStopReason {
     BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE = 4,
     /* Incomplete collection: discard this attempt and never sweep again. */
     BINRADAR_FORKSERVER_STOP_CAPACITY = 5,
+    /* Resident generation only. FINISH still returns a live, empty LIST. */
+    BINRADAR_FORKSERVER_STOP_MISSING_ARTIFACT_ORACLE = 6,
+    BINRADAR_FORKSERVER_STOP_UNSUPPORTED_BOUNDARY = 7,
+    BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT = 8,
 } BinradarForkserverStopReason;
 
 typedef struct BinradarForkserverDriver {
@@ -114,6 +119,7 @@ typedef struct BinradarForkserverDriver {
     uint32_t next_attempt;
     uint32_t attempt_result;
     uint32_t last_wait_result;
+    uint32_t consecutive_empty_misses;
     int consecutive_bad_attempts;
     int bad_attempt_limit;
     int64_t attempt_deadline_us;

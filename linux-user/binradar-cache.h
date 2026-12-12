@@ -68,6 +68,8 @@ typedef enum BinradarExprOp {
     BRCACHE_EXPR_LOGICAL_OR,
     BRCACHE_EXPR_POINTER,
     BRCACHE_EXPR_SIZE,
+    BRCACHE_EXPR_COMPARE,
+    BRCACHE_EXPR_INVALID,
 } BinradarExprOp;
 
 typedef struct BinradarExprNode {
@@ -75,7 +77,12 @@ typedef struct BinradarExprNode {
     uint32_t left;
     uint32_t right;
     uint16_t variable;
-    int64_t literal;
+    bool inclusive;
+    char comparison;
+    union {
+        int64_t literal;
+        uint64_t unsigned_literal;
+    };
     uint8_t cell_kind;
     uint8_t scale;
     uint16_t cell_index;
@@ -88,6 +95,7 @@ typedef enum BinradarCacheCellKind {
     BRCACHE_CELL_STACK16,
     BRCACHE_CELL_STACK32,
     BRCACHE_CELL_STACK64,
+    BRCACHE_CELL_LITERAL,
 } BinradarCacheCellKind;
 
 typedef struct BinradarCachePredicate {
@@ -270,7 +278,7 @@ void binradar_cache_feedback_release(BinradarManager *manager);
 bool binradar_cache_feedback_write(
     BinradarManager *manager, uint32_t iteration, uint32_t patch_id,
     const GArray *branches, const BinradarMutationFeedbackView *mutation);
-/* CASE suppresses only diagnostic copies; parsing and vectors stay complete. */
+/* Generation/CASE suppress only diagnostic copies; parsing and vectors stay complete. */
 void binradar_cache_drain_patch(BinradarManager *manager, bool log_results);
 void binradar_cache_drain_capture(BinradarManager *manager);
 void binradar_cache_reset_child(BinradarManager *manager);

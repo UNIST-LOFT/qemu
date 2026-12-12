@@ -56,6 +56,12 @@ const char *binradar_forkserver_stop_reason_name(uint32_t reason)
     case BINRADAR_FORKSERVER_STOP_FAILURE_LIMIT: return "failure-limit";
     case BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE: return "resource-failure";
     case BINRADAR_FORKSERVER_STOP_CAPACITY: return "capacity";
+    case BINRADAR_FORKSERVER_STOP_MISSING_ARTIFACT_ORACLE:
+        return "missing-artifact-oracle";
+    case BINRADAR_FORKSERVER_STOP_UNSUPPORTED_BOUNDARY:
+        return "unsupported-boundary";
+    case BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT:
+        return "no-observation-limit";
     }
     return "invalid";
 }
@@ -268,6 +274,10 @@ int binradar_forkserver_wait_child(
     nfds_t count = 0;
 
     if (driver == NULL || status_out == NULL) return -1;
+    /* Only ordinary verification needs per-hit debug copies. Parsing and
+     * authentication still see every byte, including on all final drains. */
+    bool log_patch_results = cache != NULL && !driver->replay_case &&
+        !(cache->cache_enabled && cache->patch_cnt == 0);
     log_msg("[forkserver] [wait-child] [pid %d] [cache %p]\n", (int)child_pid,
             (void *)cache);
     if (cache != NULL) {
@@ -304,7 +314,7 @@ int binradar_forkserver_wait_child(
                     if (errno != EINTR) return -1;
                 }
                 if (cache != NULL) {
-                    binradar_cache_drain_patch(cache, !driver->replay_case);
+                    binradar_cache_drain_patch(cache, log_patch_results);
                     binradar_cache_drain_capture(cache);
                 }
                 driver->cancel_requested = true;
@@ -345,7 +355,7 @@ int binradar_forkserver_wait_child(
                     (long)child_usage.ru_maxrss);
             if (salvage != NULL) salvage(salvage_opaque, (uint32_t *)&status);
             if (cache != NULL) {
-                binradar_cache_drain_patch(cache, !driver->replay_case);
+                binradar_cache_drain_patch(cache, log_patch_results);
                 binradar_cache_drain_capture(cache);
             }
             *status_out = (uint32_t)status;
@@ -360,7 +370,7 @@ int binradar_forkserver_wait_child(
         if (polled < 0) return -1;
         if (polled > 0) {
             if (poll_fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-                binradar_cache_drain_patch(cache, !driver->replay_case);
+                binradar_cache_drain_patch(cache, log_patch_results);
             }
             if (count == 2 &&
                 (poll_fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -369,7 +379,7 @@ int binradar_forkserver_wait_child(
         }
     }
     if (cache != NULL) {
-        binradar_cache_drain_patch(cache, !driver->replay_case);
+        binradar_cache_drain_patch(cache, log_patch_results);
         binradar_cache_drain_capture(cache);
     }
     *status_out = (uint32_t)status;
@@ -415,6 +425,23 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
                 driver->consecutive_bad_attempts, driver->attempt,
                 remaining_plans);
         return BINRADAR_FORKSERVER_STOP_FAILURE_LIMIT;
+    }
+    /* A site miss is not an engine failure. Bound only a resident queue
+     * that has never delivered a useful plan; ordinary sweeps and genuinely
+     * exhausted queues retain their existing accounting and disposition. */
+    if (driver->replay_mode && driver->retained_mutations == 0) {
+        if (attempt_result == BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
+            driver->consecutive_empty_misses++;
+            if (remaining_plans > 0 && driver->consecutive_empty_misses >=
+                    BINRADAR_REPLAY_NO_OBSERVATION_LIMIT) {
+                log_msg("[replay] [no-observation-limit] [consecutive %u] "
+                        "[remaining %u]\n", driver->consecutive_empty_misses,
+                        remaining_plans);
+                return BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT;
+            }
+        } else {
+            driver->consecutive_empty_misses = 0;
+        }
     }
     return remaining_plans > 0 ? BINRADAR_FORKSERVER_STOP_CONTINUE
                               : BINRADAR_FORKSERVER_STOP_EXHAUSTED;
