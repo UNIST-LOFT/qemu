@@ -45,7 +45,6 @@
 /* CASE text is bounded JSON {mutation,capture}; capture preserves the admitted
  * representative's path, SHA-256, descriptor, selector and reuse identity. */
 #define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0au
-#define BINRADAR_REPLAY_NO_OBSERVATION_LIMIT 64u
 #define BINRADAR_REPLAY_CASE_TEXT_MAX 32768u
 #define BINRADAR_REPLAY_GENERATE 0u
 #define BINRADAR_REPLAY_FINISH 1u
@@ -119,6 +118,8 @@ typedef struct BinradarForkserverDriver {
     uint32_t next_attempt;
     uint32_t attempt_result;
     uint32_t last_wait_result;
+    /* Resident generation only; zero disables the empty-queue cutoff. */
+    uint32_t no_observation_limit;
     uint32_t consecutive_empty_misses;
     int consecutive_bad_attempts;
     int bad_attempt_limit;

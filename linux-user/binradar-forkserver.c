@@ -90,6 +90,21 @@ static bool binradar_forkserver_set_nonblock(int fd)
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static int binradar_replay_setting(const char *name, int minimum, int fallback)
+{
+    const char *value = getenv(name);
+    if (value == NULL) return fallback;
+    char *end;
+    errno = 0;
+    int64_t parsed = g_ascii_strtoll(value, &end, 10);
+    if (value[0] < '0' || value[0] > '9' || *end != '\0' || errno != 0 ||
+        parsed < minimum || parsed > INT_MAX) {
+        log_msg("[replay] [config-error] [name %s]\n", name);
+        return -1;
+    }
+    return (int)parsed;
+}
+
 bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
                                      int control_fd, int status_fd)
 {
@@ -100,20 +115,13 @@ bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
     driver->status_fd = status_fd;
     driver->replay_mode = g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0;
     driver->cancel_fd = -1;
-    driver->replay_child_timeout_ms = 60000;
     if (driver->replay_mode) {
-        const char *value = getenv("BINRADAR_REPLAY_CHILD_TIMEOUT");
-        if (value != NULL) {
-            char *end;
-            errno = 0;
-            int64_t seconds = g_ascii_strtoll(value, &end, 10);
-            if (value[0] < '0' || value[0] > '9' || end == value ||
-                *end != '\0' || errno != 0 || seconds <= 0 || seconds > INT_MAX) {
-                log_msg("[replay] [config-error] [name BINRADAR_REPLAY_CHILD_TIMEOUT]\n");
-                return false;
-            }
-            driver->replay_child_timeout_ms = seconds * 1000;
-        }
+        int seconds = binradar_replay_setting("BINRADAR_REPLAY_CHILD_TIMEOUT", 1, 60);
+        int limit = binradar_replay_setting(
+            "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", 0, 64);
+        if (seconds < 0 || limit < 0) return false;
+        driver->replay_child_timeout_ms = (int64_t)seconds * 1000;
+        driver->no_observation_limit = (uint32_t)limit;
         const char *fd = getenv("BINRADAR_REPLAY_CANCEL_FD");
         if (fd == NULL || atoi(fd) < 3) return false;
         driver->cancel_fd = atoi(fd);
@@ -394,6 +402,9 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
 {
     if (driver == NULL) return BINRADAR_FORKSERVER_STOP_EXHAUSTED;
     driver->attempt_result = (uint32_t)attempt_result;
+    if (attempt_result != BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
+        driver->consecutive_empty_misses = 0;
+    }
     if (attempt_result == BINRADAR_FORKSERVER_ATTEMPT_CAPACITY) {
         return BINRADAR_FORKSERVER_STOP_CAPACITY;
     }
@@ -429,18 +440,16 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
     /* A site miss is not an engine failure. Bound only a resident queue
      * that has never delivered a useful plan; ordinary sweeps and genuinely
      * exhausted queues retain their existing accounting and disposition. */
-    if (driver->replay_mode && driver->retained_mutations == 0) {
-        if (attempt_result == BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
-            driver->consecutive_empty_misses++;
-            if (remaining_plans > 0 && driver->consecutive_empty_misses >=
-                    BINRADAR_REPLAY_NO_OBSERVATION_LIMIT) {
-                log_msg("[replay] [no-observation-limit] [consecutive %u] "
-                        "[remaining %u]\n", driver->consecutive_empty_misses,
-                        remaining_plans);
-                return BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT;
-            }
-        } else {
-            driver->consecutive_empty_misses = 0;
+    if (driver->replay_mode && driver->no_observation_limit > 0 &&
+        driver->retained_mutations == 0 &&
+        attempt_result == BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
+        driver->consecutive_empty_misses++;
+        if (remaining_plans > 0 && driver->consecutive_empty_misses >=
+                driver->no_observation_limit) {
+            log_msg("[replay] [no-observation-limit] [consecutive %u] "
+                    "[remaining %u]\n", driver->consecutive_empty_misses,
+                    remaining_plans);
+            return BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT;
         }
     }
     return remaining_plans > 0 ? BINRADAR_FORKSERVER_STOP_CONTINUE

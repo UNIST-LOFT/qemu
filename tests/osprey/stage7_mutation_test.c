@@ -5413,10 +5413,101 @@ static void test_replay_failure_memo(void)
     snapshot_replay_release_plans();
 }
 
+static BinradarForkserverStopReason resident_miss(
+    BinradarForkserverDriver *driver, uint32_t remaining)
+{
+    return binradar_forkserver_stop_reason(
+        driver, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
+        false, false, false, remaining);
+}
+
+static void test_replay_no_observation_limit(const int cancel[2], const char *key)
+{
+    BinradarForkserverDriver driver;
+    const char *invalid[] = {"", "-1", "+1", " 1", "1 ", "1.5", "1x", "0x10",
+                             "2147483648", "18446744073709551616"};
+    for (unsigned i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        g_setenv(key, invalid[i], TRUE);
+        CHECK(!binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+              "invalid resident miss limits fail startup");
+    }
+    g_setenv(key, "2147483647", TRUE);
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]) &&
+          driver.no_observation_limit == 2147483647u,
+          "the maximum supported resident miss limit is representable");
+    g_unsetenv(key);
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+          "unset resident limit initializes");
+    for (unsigned i = 1; i < 64; i++) {
+        CHECK(resident_miss(&driver, 66 - i) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+              "a short empty resident streak can recover");
+    }
+    BinradarForkserverDriver last = driver, useful = driver;
+    useful.retained_mutations = 1;
+    CHECK(resident_miss(&driver, 2) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT &&
+          driver.consecutive_bad_attempts == 0,
+          "the default stops at 64 misses without an engine failure");
+    CHECK(resident_miss(&last, 0) == BINRADAR_FORKSERVER_STOP_EXHAUSTED,
+          "actual exhaustion takes precedence over the cutoff");
+    CHECK(resident_miss(&useful, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+          "a retained plan exempts productive resident queues");
+
+    g_setenv(key, "65", TRUE);
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+          "higher resident limit initializes");
+    g_setenv(key, "0", TRUE); /* Already initialized drivers keep their policy. */
+    for (unsigned i = 1; i <= 64; i++) {
+        CHECK(resident_miss(&driver, 132 - i) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+              "a higher limit allows the first 64 misses");
+    }
+    BinradarForkserverDriver empty = driver;
+    CHECK(resident_miss(&empty, 67) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT,
+          "a configured threshold still stops a wholly empty streak");
+    driver.retained_mutations = 1;
+    CHECK(binradar_forkserver_stop_reason(
+              &driver, BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, false, false,
+              false, false, 67) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+          driver.consecutive_empty_misses == 0,
+          "mutation 65 can hit, retain evidence and reset the streak");
+    for (unsigned i = 66; i > 0; i--) {
+        CHECK(resident_miss(&driver, i) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+              "later misses cannot cut off a productive resident queue");
+    }
+    CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+          "zero is a valid resident limit");
+    for (unsigned i = 128; i > 0; i--) {
+        CHECK(resident_miss(&driver, i) == BINRADAR_FORKSERVER_STOP_CONTINUE,
+              "zero disables the cutoff even on an empty queue");
+    }
+    CHECK(resident_miss(&driver, 0) == BINRADAR_FORKSERVER_STOP_EXHAUSTED,
+          "disabled cutoff still respects exhaustion");
+    g_setenv(key, "2", TRUE);
+    const BinradarForkserverAttemptResult interruptions[] = {
+        BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, BINRADAR_FORKSERVER_ATTEMPT_TIMEOUT,
+        BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT,
+    };
+    for (unsigned i = 0; i < G_N_ELEMENTS(interruptions); i++) {
+        BinradarForkserverAttemptResult result = interruptions[i];
+        CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
+              "short resident limit initializes");
+        driver.bad_attempt_limit = 3;
+        CHECK(resident_miss(&driver, 4) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+              binradar_forkserver_stop_reason(
+                  &driver, result, result != BINRADAR_FORKSERVER_ATTEMPT_COMPLETED,
+                  result == BINRADAR_FORKSERVER_ATTEMPT_TIMEOUT, false, false, 3) ==
+                  BINRADAR_FORKSERVER_STOP_CONTINUE &&
+              resident_miss(&driver, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+              resident_miss(&driver, 1) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT,
+              "a different result restarts the entire miss window");
+    }
+    g_unsetenv(key);
+}
+
 static void test_replay_child_deadline(void)
 {
     const char *names[] = {"BINRADAR_REPLAY_SERVER", "BINRADAR_REPLAY_CANCEL_FD",
-        "BINRADAR_REPLAY_CHILD_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT"};
+        "BINRADAR_REPLAY_CHILD_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT",
+        "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"};
     char *saved[G_N_ELEMENTS(names)];
     for (unsigned i = 0; i < G_N_ELEMENTS(names); i++)
         saved[i] = g_strdup(getenv(names[i]));
@@ -5428,6 +5519,7 @@ static void test_replay_child_deadline(void)
     g_setenv(names[1], fd, TRUE);
     g_unsetenv(names[2]);
     g_setenv(names[3], "1", TRUE);
+    test_replay_no_observation_limit(cancel, names[4]);
     BinradarForkserverDriver driver;
     CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]) &&
               driver.replay_child_timeout_ms == 60000,
@@ -5490,7 +5582,8 @@ static void test_forkserver_continuation_policy(void)
           "an unusable exit advances the bad-attempt counter");
     /* Ordinary no-observation misses neither advance nor reset it, so a long
      * tail of mutation misses cannot stop a healthy queue. */
-    for (uint32_t i = 0; i < 50; i++) {
+    driver.no_observation_limit = 1;
+    for (uint32_t i = 0; i < 65; i++) {
         CHECK(binradar_forkserver_stop_reason(
                   &driver, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
                   false, false, false, 6) == BINRADAR_FORKSERVER_STOP_CONTINUE,
@@ -5498,35 +5591,6 @@ static void test_forkserver_continuation_policy(void)
     }
     CHECK(driver.consecutive_bad_attempts == 1,
           "no-observation misses leave the bad-attempt counter alone");
-    BinradarForkserverDriver resident = {.replay_mode = true};
-    for (uint32_t i = 1; i < BINRADAR_REPLAY_NO_OBSERVATION_LIMIT; i++) {
-        CHECK(binradar_forkserver_stop_reason(
-                  &resident, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
-                  false, false, false, 3) == BINRADAR_FORKSERVER_STOP_CONTINUE,
-              "a short empty resident streak can recover");
-    }
-    BinradarForkserverDriver last = resident, useful = resident, reset = resident;
-    useful.retained_mutations = 1;
-    CHECK(binradar_forkserver_stop_reason(
-              &resident, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
-              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT &&
-          resident.consecutive_bad_attempts == 0,
-          "a long empty resident streak stops without an engine failure");
-    CHECK(binradar_forkserver_stop_reason(
-              &last, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
-              false, false, false, 0) == BINRADAR_FORKSERVER_STOP_EXHAUSTED,
-          "actual exhaustion is not partial coverage of the queue");
-    CHECK(binradar_forkserver_stop_reason(
-              &useful, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
-              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE,
-          "a retained plan exempts productive resident queues");
-    CHECK(binradar_forkserver_stop_reason(
-              &reset, BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, false,
-              false, false, false, 3) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
-          binradar_forkserver_stop_reason(
-              &reset, BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION, true,
-              false, false, false, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE,
-          "a site observation resets the resident miss streak");
     /* The bounded limit is reached only by genuinely bad attempts. */
     driver.bad_attempt_limit = 3;
     CHECK(binradar_forkserver_stop_reason(

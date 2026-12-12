@@ -1,4 +1,4 @@
-#include "sbsv.h"
+#include "sbsv_internal.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,38 +7,15 @@
 
 static bool sbsv_is_space(char ch);
 
-static const char* sbsv_escape_replacement(char ch, size_t* out_len) {
+static char sbsv_escape_code(char ch) {
     switch (ch) {
-        case '\b':
-            *out_len = 2;
-            return "\\b";
-        case '\t':
-            *out_len = 2;
-            return "\\t";
-        case '\n':
-            *out_len = 2;
-            return "\\n";
-        case '\f':
-            *out_len = 2;
-            return "\\f";
-        case '\r':
-            *out_len = 2;
-            return "\\r";
-        case '\"':
-            *out_len = 2;
-            return "\\\"";
-        case '\\':
-            *out_len = 2;
-            return "\\\\";
-        case '[':
-            *out_len = 2;
-            return "\\[";
-        case ']':
-            *out_len = 2;
-            return "\\]";
-        default:
-            *out_len = 0;
-            return NULL;
+        case '\b': return 'b';
+        case '\t': return 't';
+        case '\n': return 'n';
+        case '\f': return 'f';
+        case '\r': return 'r';
+        case '"': case '\\': return ch;
+        default: return '\0';
     }
 }
 
@@ -76,34 +53,20 @@ static bool sbsv_unescape_char(char escaped, char* out_raw) {
     }
 }
 
-static bool sbsv_can_start_quote(const char* current, size_t current_len) {
-    size_t start = 0;
-    size_t end = current_len;
-    size_t words = 0;
-    bool in_word = false;
-
-    while (start < end && sbsv_is_space(current[start])) {
-        start += 1;
-    }
-    while (end > start && sbsv_is_space(current[end - 1])) {
-        end -= 1;
-    }
-    if (start == end) {
-        return true;
-    }
-    if (current_len == 0 || !sbsv_is_space(current[current_len - 1])) {
+static bool sbsv_can_start_quote(const char* start, const char* cursor) {
+    if (cursor != start && !sbsv_is_space(cursor[-1])) {
         return false;
     }
-    while (start < end) {
-        if (sbsv_is_space(current[start])) {
-            in_word = false;
-        } else if (!in_word) {
-            words += 1;
-            in_word = true;
-        }
-        start += 1;
+    while (start < cursor && sbsv_is_space(*start)) {
+        ++start;
     }
-    return words == 1;
+    while (start < cursor && !sbsv_is_space(*start)) {
+        ++start;
+    }
+    while (start < cursor && sbsv_is_space(*start)) {
+        ++start;
+    }
+    return start == cursor;
 }
 
 const char* sbsv_status_str(sbsv_status status) {
@@ -133,143 +96,74 @@ static void sbsv_trim_view(const char** start, const char** end) {
     }
 }
 
-static sbsv_status sbsv_append_char(char** buffer, size_t* len, size_t* cap, char ch) {
-    char* new_buffer;
-
-    if (*len + 1 >= *cap) {
-        size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
-        while (*len + 1 >= new_cap) {
-            new_cap *= 2;
-        }
-        new_buffer = (char*)realloc(*buffer, new_cap);
-        if (new_buffer == NULL) {
-            return SBSV_ERR_ALLOC;
-        }
-        *buffer = new_buffer;
-        *cap = new_cap;
-    }
-
-    (*buffer)[*len] = ch;
-    *len += 1;
-    (*buffer)[*len] = '\0';
-    return SBSV_OK;
-}
-
-static sbsv_status sbsv_append_bytes(char** buffer, size_t* len, size_t* cap, const char* src, size_t src_len) {
-    char* new_buffer;
-
-    if (*len + src_len >= *cap) {
-        size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
-        while (*len + src_len >= new_cap) {
-            new_cap *= 2;
-        }
-        new_buffer = (char*)realloc(*buffer, new_cap);
-        if (new_buffer == NULL) {
-            return SBSV_ERR_ALLOC;
-        }
-        *buffer = new_buffer;
-        *cap = new_cap;
-    }
-
-    if (src_len > 0) {
-        memcpy(*buffer + *len, src, src_len);
-    }
-    *len += src_len;
-    (*buffer)[*len] = '\0';
-    return SBSV_OK;
-}
-
 sbsv_status sbsv_escape_str(const char* input, char** output) {
-    size_t index;
-    size_t length;
-    size_t out_len;
-    size_t out_cap;
+    size_t length, i, pos = 0;
+    size_t* stack = NULL;
+    size_t count = 0, capacity = 0, next_open = 0, depth = 0;
     char* result;
-    size_t* bracket_stack;
-    size_t bracket_stack_count;
-    size_t bracket_stack_cap;
-    unsigned char* escape_bracket;
 
     if (input == NULL || output == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
     length = strlen(input);
-    out_cap = length * 2 + 1;
-    if (out_cap < 16) {
-        out_cap = 16;
-    }
-
-    result = (char*)malloc(out_cap);
-    if (result == NULL) {
+    if (length > (SIZE_MAX - 1) / 2) {
         return SBSV_ERR_ALLOC;
     }
-    bracket_stack = NULL;
-    bracket_stack_count = 0;
-    bracket_stack_cap = 0;
-    escape_bracket = NULL;
-    if (length > 0) {
-        escape_bracket = (unsigned char*)calloc(length, sizeof(unsigned char));
-        if (escape_bracket == NULL) {
-            free(result);
-            return SBSV_ERR_ALLOC;
-        }
-    }
-
-    for (index = 0; index < length; ++index) {
-        if (input[index] == '[') {
-            if (bracket_stack_count >= bracket_stack_cap) {
-                size_t new_cap = (bracket_stack_cap == 0) ? 8 : (bracket_stack_cap * 2);
-                size_t* new_stack = (size_t*)realloc(bracket_stack, sizeof(size_t) * new_cap);
-                if (new_stack == NULL) {
-                    free(bracket_stack);
-                    free(escape_bracket);
-                    free(result);
+    /* Only the positions of unmatched openers need to survive this pass. */
+    for (i = 0; i < length; ++i) {
+        if (input[i] == '[') {
+            if (count == capacity) {
+                size_t* grown;
+                if (capacity > SIZE_MAX / sizeof(size_t) / 2) {
+                    free(stack);
                     return SBSV_ERR_ALLOC;
                 }
-                bracket_stack = new_stack;
-                bracket_stack_cap = new_cap;
+                capacity = capacity == 0 ? 8 : capacity * 2;
+                grown = (size_t*)realloc(stack, capacity * sizeof(size_t));
+                if (grown == NULL) {
+                    free(stack);
+                    return SBSV_ERR_ALLOC;
+                }
+                stack = grown;
             }
-            bracket_stack[bracket_stack_count] = index;
-            bracket_stack_count += 1;
-        } else if (input[index] == ']') {
-            if (bracket_stack_count == 0) {
-                escape_bracket[index] = 1;
+            stack[count++] = i;
+        } else if (input[i] == ']' && count != 0) {
+            --count;
+        }
+    }
+
+    /* Every input byte expands to at most two bytes. */
+    result = (char*)malloc(length * 2 + 1);
+    if (result == NULL) {
+        free(stack);
+        return SBSV_ERR_ALLOC;
+    }
+    for (i = 0; i < length; ++i) {
+        char ch = input[i];
+        if (ch == '[') {
+            if (next_open < count && stack[next_open] == i) {
+                result[pos++] = '\\';
+                ++next_open;
             } else {
-                bracket_stack_count -= 1;
+                ++depth;
+            }
+        } else if (ch == ']') {
+            if (depth == 0) {
+                result[pos++] = '\\';
+            } else {
+                --depth;
+            }
+        } else {
+            char code = sbsv_escape_code(ch);
+            if (code != '\0') {
+                result[pos++] = '\\';
+                ch = code;
             }
         }
+        result[pos++] = ch;
     }
-    while (bracket_stack_count > 0) {
-        bracket_stack_count -= 1;
-        escape_bracket[bracket_stack[bracket_stack_count]] = 1;
-    }
-    free(bracket_stack);
-
-    out_len = 0;
-    result[0] = '\0';
-
-    for (index = 0; index < length; ++index) {
-        size_t escaped_len;
-        const char* escaped = sbsv_escape_replacement(input[index], &escaped_len);
-        sbsv_status st;
-
-        if ((input[index] == '[' || input[index] == ']') && !escape_bracket[index]) {
-            st = sbsv_append_char(&result, &out_len, &out_cap, input[index]);
-        } else if (escaped != NULL) {
-            st = sbsv_append_bytes(&result, &out_len, &out_cap, escaped, escaped_len);
-        } else {
-            st = sbsv_append_char(&result, &out_len, &out_cap, input[index]);
-        }
-
-        if (st != SBSV_OK) {
-            free(escape_bracket);
-            free(result);
-            return st;
-        }
-    }
-
-    free(escape_bracket);
+    free(stack);
+    result[pos] = '\0';
     *output = result;
     return SBSV_OK;
 }
@@ -303,30 +197,6 @@ sbsv_status sbsv_unescape_str(const char* input, char** output) {
         }
     }
 
-    if (strict) {
-        bool escape = false;
-        for (i = 0; i < length; ++i) {
-            if (escape) {
-                char ignored;
-                if (!sbsv_unescape_char(src[i], &ignored)) {
-                    return SBSV_ERR_INVALID_ARG;
-                }
-                escape = false;
-                continue;
-            }
-            if (src[i] == '\\') {
-                escape = true;
-                continue;
-            }
-            if (src[i] == '"') {
-                return SBSV_ERR_INVALID_ARG;
-            }
-        }
-        if (escape) {
-            return SBSV_ERR_INVALID_ARG;
-        }
-    }
-
     result = (char*)malloc(length + 1);
     if (result == NULL) {
         return SBSV_ERR_ALLOC;
@@ -349,7 +219,7 @@ sbsv_status sbsv_unescape_str(const char* input, char** output) {
                 free(result);
                 return SBSV_ERR_INVALID_ARG;
             }
-        } else if (src[i] == '\\' && strict) {
+        } else if (strict && (src[i] == '\\' || src[i] == '"')) {
             free(result);
             return SBSV_ERR_INVALID_ARG;
         }
@@ -363,180 +233,100 @@ sbsv_status sbsv_unescape_str(const char* input, char** output) {
     return SBSV_OK;
 }
 
-static sbsv_status sbsv_tokenize_line_internal(const char* line, sbsv_token_list* out_tokens, int strict) {
-    size_t length;
-    size_t max_tokens;
-    size_t pointer_bytes;
-    char** items;
-    void* allocation = NULL;
-    char* write_cursor;
-    char* token_start = NULL;
-    const char* read_cursor;
-    int level = 0;
-    bool escape = false;
+sbsv_status sbsv_scan_tokens(
+    const char* line, size_t length, int strict, sbsv_token_buffer* buffer
+) {
+    size_t level = 0;
     bool quote = false;
-    size_t count = 0;
+    char* start = NULL;
+    char* cursor;
+    const char* limit;
 
+    buffer->count = 0;
+    buffer->partial = NULL;
+    if (buffer->items == NULL || length > buffer->capacity) {
+        /* Even empty tokens use two brackets each. */
+        size_t slots = length / 2 + 1;
+        char** grown;
+        if (length == SIZE_MAX || slots > (SIZE_MAX - length - 1) / sizeof(char*)) {
+            return SBSV_ERR_ALLOC;
+        }
+        grown = (char**)realloc(buffer->items, slots * sizeof(char*) + length + 1);
+        if (grown == NULL) {
+            return SBSV_ERR_ALLOC;
+        }
+        buffer->items = grown;
+        buffer->capacity = length;
+    }
+    cursor = (char*)(buffer->items + buffer->capacity / 2 + 1);
+    memcpy(cursor, line, length);
+    cursor[length] = '\0';
+    limit = cursor + length;
+    for (; *cursor != '\0'; ++cursor) {
+        char ch = *cursor;
+        if (ch == '\\' && level != 0) {
+            if (cursor[1] != '\0') {
+                ++cursor;
+            }
+        } else if (ch == '"' && level != 0 && (quote || sbsv_can_start_quote(start, cursor))) {
+            quote = !quote;
+        } else if (!quote && ch == '[') {
+            if (level++ == 0) {
+                start = cursor + 1;
+                /* For long fields let libc scan runs of ordinary bytes.
+                 * Leave the closing bracket to the usual trimming path. */
+                if (limit - start >= 64) {
+                    char* end = strchr(start, ']');
+                    if (end != NULL && end - start >= 64) {
+                        size_t span = (size_t)(end - start);
+                        if (memchr(start, '[', span) == NULL
+                            && memchr(start, '\\', span) == NULL
+                            && memchr(start, '"', span) == NULL) {
+                            cursor = end - 1;
+                        }
+                    }
+                }
+            }
+        } else if (!quote && ch == ']') {
+            if (level == 0) {
+                if (strict) {
+                    return SBSV_ERR_INVALID_ARG;
+                }
+            } else if (--level == 0) {
+                while (start < cursor && sbsv_is_space(*start)) {
+                    ++start;
+                }
+                char* end = cursor;
+                while (end > start && sbsv_is_space(end[-1])) {
+                    --end;
+                }
+                *end = '\0';
+                buffer->items[buffer->count++] = start;
+            }
+        }
+    }
+    if (level != 0) {
+        buffer->partial = start;
+        return SBSV_ERR_INVALID_ARG;
+    }
+    return SBSV_OK;
+}
+
+static sbsv_status sbsv_tokenize_line_internal(const char* line, sbsv_token_list* out_tokens, int strict) {
+    sbsv_token_buffer buffer = {0};
+    sbsv_status status;
     if (line == NULL || out_tokens == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
-    out_tokens->items = NULL;
-    out_tokens->count = 0;
-    out_tokens->allocation = NULL;
-    length = strlen(line);
-    max_tokens = length / 2 + 1;
-    if (
-        max_tokens > SIZE_MAX / sizeof(char*)
-        || max_tokens * sizeof(char*) > SIZE_MAX - length - 1
-    ) {
-        return SBSV_ERR_ALLOC;
+    memset(out_tokens, 0, sizeof(*out_tokens));
+    status = sbsv_scan_tokens(line, strlen(line), strict, &buffer);
+    if (status != SBSV_OK || buffer.count == 0) {
+        free(buffer.items);
+        return status;
     }
-    pointer_bytes = max_tokens * sizeof(char*);
-    allocation = malloc(pointer_bytes + length + 1);
-    if (allocation == NULL) {
-        return SBSV_ERR_ALLOC;
-    }
-    items = (char**)allocation;
-    write_cursor = (char*)allocation + pointer_bytes;
-
-    if (
-        memchr(line, '\\', length) == NULL
-        && memchr(line, '"', length) == NULL
-    ) {
-        for (read_cursor = line; *read_cursor != '\0'; ++read_cursor) {
-            char ch = *read_cursor;
-            if (ch == '[') {
-                level += 1;
-                if (level == 1) {
-                    token_start = write_cursor;
-                } else {
-                    *write_cursor++ = ch;
-                }
-            } else if (ch == ']') {
-                level -= 1;
-                if (level < 0) {
-                    if (strict) {
-                        free(allocation);
-                        return SBSV_ERR_INVALID_ARG;
-                    }
-                    level = 0;
-                    token_start = NULL;
-                } else if (level == 0) {
-                    const char* trimmed_start = token_start;
-                    const char* trimmed_end = write_cursor;
-                    size_t token_length;
-
-                    sbsv_trim_view(&trimmed_start, &trimmed_end);
-                    token_length = (size_t)(trimmed_end - trimmed_start);
-                    if (trimmed_start != token_start && token_length > 0) {
-                        memmove(token_start, trimmed_start, token_length);
-                    }
-                    items[count++] = token_start;
-                    write_cursor = token_start + token_length;
-                    *write_cursor++ = '\0';
-                    token_start = NULL;
-                } else {
-                    *write_cursor++ = ch;
-                }
-            } else if (level > 0) {
-                *write_cursor++ = ch;
-            }
-        }
-        if (level > 0) {
-            free(allocation);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        goto finished;
-    }
-
-    for (read_cursor = line; *read_cursor != '\0'; ++read_cursor) {
-        char ch = *read_cursor;
-
-        if (escape) {
-            escape = false;
-            *write_cursor++ = ch;
-            continue;
-        }
-        if (ch == '\\' && level > 0) {
-            escape = true;
-            *write_cursor++ = ch;
-            continue;
-        }
-        if (
-            ch == '"'
-            && level > 0
-            && (
-                quote
-                || sbsv_can_start_quote(
-                    token_start,
-                    token_start == NULL ? 0 : (size_t)(write_cursor - token_start)
-                )
-            )
-        ) {
-            quote = !quote;
-            *write_cursor++ = ch;
-            continue;
-        }
-
-        if (ch == '[' && !quote) {
-            level += 1;
-            if (level == 1) {
-                token_start = write_cursor;
-            } else {
-                *write_cursor++ = ch;
-            }
-            continue;
-        }
-        if (ch == ']' && !quote) {
-            level -= 1;
-            if (level < 0) {
-                if (strict) {
-                    free(allocation);
-                    return SBSV_ERR_INVALID_ARG;
-                }
-                level = 0;
-                token_start = NULL;
-                continue;
-            }
-            if (level == 0) {
-                const char* trimmed_start = token_start;
-                const char* trimmed_end = write_cursor;
-                size_t token_length;
-
-                sbsv_trim_view(&trimmed_start, &trimmed_end);
-                token_length = (size_t)(trimmed_end - trimmed_start);
-                if (trimmed_start != token_start && token_length > 0) {
-                    memmove(token_start, trimmed_start, token_length);
-                }
-                items[count++] = token_start;
-                write_cursor = token_start + token_length;
-                *write_cursor++ = '\0';
-                token_start = NULL;
-            } else {
-                *write_cursor++ = ch;
-            }
-            continue;
-        }
-
-        if (level > 0) {
-            *write_cursor++ = ch;
-        }
-    }
-
-    if (quote || level > 0) {
-        free(allocation);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-finished:
-    if (count == 0) {
-        free(allocation);
-        return SBSV_OK;
-    }
-    out_tokens->items = items;
-    out_tokens->count = count;
-    out_tokens->allocation = allocation;
+    out_tokens->items = buffer.items;
+    out_tokens->count = buffer.count;
+    out_tokens->allocation = buffer.items;
     return SBSV_OK;
 }
 

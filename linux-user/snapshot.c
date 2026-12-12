@@ -311,6 +311,7 @@ void check_all_env_var(void) {
     check_env_var("BINRADAR_QUERY_WINDOW_FILE");
     check_env_var("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
     check_env_var("BINRADAR_REPLAY_CHILD_TIMEOUT");
+    check_env_var("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT");
     check_env_var("BINRADAR_FORKSERVER_ITERATION_TIMEOUT");
     // Memcheck related
     check_env_var("BINRADAR_MEMCHECK_ENABLE");

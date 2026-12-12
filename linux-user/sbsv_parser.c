@@ -1,4 +1,4 @@
-#include "sbsv.h"
+#include "sbsv_internal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -10,15 +10,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    FIELD_INT, FIELD_HEX, FIELD_FLOAT, FIELD_STR, FIELD_BOOL, FIELD_NULL, FIELD_CUSTOM
+} sbsv_field_kind;
+
+typedef struct {
+    sbsv_field_kind kind;
+    size_t list_depth;
+    size_t custom_index;
+} sbsv_field_type;
+
 struct sbsv_schema_field {
     char* name_with_tag;
     char* name;
+    size_t name_length;
     char* type_name;
+    sbsv_field_type type;
     int nullable;
 };
 
 struct sbsv_schema {
     char* name;
+    size_t index;
     sbsv_schema_field* fields;
     size_t field_count;
     size_t field_capacity;
@@ -49,6 +62,20 @@ typedef struct {
     int is_capture;
 } sbsv_ignore_prefix_token;
 
+/* Entries borrow a complete schema name. A '$' at name[length] marks
+ * a proper prefix. Store indices, not pointers into the growable array. */
+typedef struct {
+    const char* name;
+    size_t length;
+    size_t index;
+} sbsv_schema_entry;
+
+typedef struct {
+    sbsv_row row;
+    size_t schema_index;
+    sbsv_field fields[];
+} sbsv_row_storage;
+
 struct sbsv_parser {
     int ignore_unknown;
     char* last_error;
@@ -56,6 +83,9 @@ struct sbsv_parser {
     sbsv_schema* schemas;
     size_t schema_count;
     size_t schema_capacity;
+    sbsv_schema_entry* schema_table;
+    size_t entry_count;
+    size_t table_capacity;
 
     sbsv_custom_type* custom_types;
     size_t custom_type_count;
@@ -67,8 +97,7 @@ struct sbsv_parser {
 
     sbsv_ignore_prefix_token* ignored_prefix;
     size_t ignored_prefix_count;
-    size_t ignored_prefix_capacity;
-    int save_ignored_prefix;
+    size_t saved_field_count;
 
     sbsv_row** rows;
     size_t row_count;
@@ -76,38 +105,16 @@ struct sbsv_parser {
 };
 
 struct sbsv_body_parser {
-    char* last_error;
+    sbsv_parser common;
     sbsv_schema schema;
-    int has_schema;
-    sbsv_custom_type* custom_types;
-    size_t custom_type_count;
-    size_t custom_type_capacity;
 };
-
-typedef struct {
-    char* schema_name;
-    sbsv_token_list tokens;
-    char** data_tokens;
-    size_t data_count;
-    size_t data_capacity;
-    int data_tokens_borrowed;
-    sbsv_field* ignored_fields;
-    size_t ignored_field_count;
-    size_t ignored_field_capacity;
-} sbsv_preprocessed_line;
-
-typedef struct {
-    char* schema_name;
-    size_t schema_name_length;
-    int ambiguous_sub_schema;
-    char inline_schema_name[128];
-} sbsv_schema_prefix_scan;
 
 static sbsv_status sbsv_parse_row_for_schema(
     sbsv_parser* parser,
-    sbsv_schema* schema,
+    const sbsv_schema* schema,
     char** tokens,
     size_t token_count,
+    size_t start,
     sbsv_row** out_row
 );
 
@@ -121,9 +128,6 @@ static void sbsv_parser_set_error(sbsv_parser* parser, const char* format, ...) 
         return;
     }
 
-    free(parser->last_error);
-    parser->last_error = NULL;
-
     va_start(args, format);
     va_copy(copy, args);
     needed = vsnprintf(NULL, 0, format, args);
@@ -134,47 +138,13 @@ static void sbsv_parser_set_error(sbsv_parser* parser, const char* format, ...) 
     }
 
     message = (char*)malloc((size_t)needed + 1);
-    if (message == NULL) {
-        va_end(copy);
-        return;
+    if (message != NULL) {
+        vsnprintf(message, (size_t)needed + 1, format, copy);
+        /* The old detail may be an argument to this outer error. */
+        free(parser->last_error);
+        parser->last_error = message;
     }
-
-    vsnprintf(message, (size_t)needed + 1, format, copy);
     va_end(copy);
-    parser->last_error = message;
-}
-
-static void sbsv_body_parser_set_error(sbsv_body_parser* parser, const char* format, ...) {
-    va_list args;
-    va_list copy;
-    int needed;
-    char* message;
-
-    if (parser == NULL || format == NULL) {
-        return;
-    }
-
-    free(parser->last_error);
-    parser->last_error = NULL;
-
-    va_start(args, format);
-    va_copy(copy, args);
-    needed = vsnprintf(NULL, 0, format, args);
-    va_end(args);
-    if (needed < 0) {
-        va_end(copy);
-        return;
-    }
-
-    message = (char*)malloc((size_t)needed + 1);
-    if (message == NULL) {
-        va_end(copy);
-        return;
-    }
-
-    vsnprintf(message, (size_t)needed + 1, format, copy);
-    va_end(copy);
-    parser->last_error = message;
 }
 
 static char* sbsv_strdup_local(const char* value) {
@@ -374,8 +344,10 @@ static void sbsv_schema_field_free(sbsv_schema_field* field) {
     if (field == NULL) {
         return;
     }
+    if (field->name != field->name_with_tag) {
+        free(field->name);
+    }
     free(field->name_with_tag);
-    free(field->name);
     free(field->type_name);
 }
 
@@ -389,8 +361,11 @@ void sbsv_row_free(sbsv_row* row) {
     for (i = 0; i < row->field_count; ++i) {
         sbsv_value_clear(&row->fields[i].value);
     }
-    free(row->fields);
     free(row);
+}
+
+size_t sbsv_row_schema_index(const sbsv_row* row) {
+    return ((const sbsv_row_storage*)row)->schema_index;
 }
 
 static void sbsv_schema_free(sbsv_schema* schema) {
@@ -459,14 +434,11 @@ void sbsv_parser_clear_rows(sbsv_parser* parser) {
     }
 }
 
-void sbsv_parser_free(sbsv_parser* parser) {
+static void sbsv_parser_destroy(sbsv_parser* parser) {
     size_t i;
 
-    if (parser == NULL) {
-        return;
-    }
-
     sbsv_parser_clear_rows(parser);
+    free(parser->schema_table);
 
     for (i = 0; i < parser->schema_count; ++i) {
         sbsv_schema_free(&parser->schemas[i]);
@@ -491,7 +463,13 @@ void sbsv_parser_free(sbsv_parser* parser) {
     free(parser->rows);
 
     free(parser->last_error);
-    free(parser);
+}
+
+void sbsv_parser_free(sbsv_parser* parser) {
+    if (parser != NULL) {
+        sbsv_parser_destroy(parser);
+        free(parser);
+    }
 }
 
 const char* sbsv_parser_last_error(const sbsv_parser* parser) {
@@ -501,318 +479,125 @@ const char* sbsv_parser_last_error(const sbsv_parser* parser) {
     return parser->last_error;
 }
 
-static sbsv_schema* sbsv_find_schema(sbsv_parser* parser, const char* schema_name) {
-    size_t i;
-    for (i = 0; i < parser->schema_count; ++i) {
-        if (strcmp(parser->schemas[i].name, schema_name) == 0) {
-            return &parser->schemas[i];
-        }
-    }
-    return NULL;
-}
-
-static int sbsv_token_view_has_value(const char* start, size_t len) {
-    size_t i = 0;
-    size_t end = len;
-
-    if (start == NULL) {
-        return 0;
-    }
-    while (i < end && sbsv_is_space_char(start[i])) {
-        i += 1;
-    }
-    while (end > i && sbsv_is_space_char(start[end - 1])) {
-        end -= 1;
-    }
-    while (i < end && !sbsv_is_space_char(start[i])) {
-        i += 1;
-    }
-    while (i < end && sbsv_is_space_char(start[i])) {
-        i += 1;
-    }
-    return i < end;
-}
-
-static int sbsv_token_view_is_empty(const char* start, size_t len) {
-    size_t i;
-
-    if (start == NULL) {
-        return 1;
-    }
-    for (i = 0; i < len; ++i) {
-        if (!sbsv_is_space_char(start[i])) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static bool sbsv_scan_can_start_quote(const char* current, size_t current_len) {
-    size_t start = 0;
-    size_t end = current_len;
-    size_t words = 0;
-    bool in_word = false;
-
-    if (current == NULL) {
-        return true;
-    }
-    while (start < end && sbsv_is_space_char(current[start])) {
-        start += 1;
-    }
-    while (end > start && sbsv_is_space_char(current[end - 1])) {
-        end -= 1;
-    }
-    if (start == end) {
-        return true;
-    }
-    if (current_len == 0 || !sbsv_is_space_char(current[current_len - 1])) {
-        return false;
-    }
-    while (start < end) {
-        if (sbsv_is_space_char(current[start])) {
-            in_word = false;
-        } else if (!in_word) {
-            words += 1;
-            in_word = true;
-        }
-        start += 1;
-    }
-    return words == 1;
-}
-
-static sbsv_status sbsv_append_schema_name_suffix_range(
-    sbsv_schema_prefix_scan* scan,
-    const char* start,
-    size_t len
+/* Open addressing, no deletions, at most half full. */
+static sbsv_schema_entry* sbsv_schema_slot(
+    sbsv_schema_entry* table, size_t capacity, const char* name, size_t length
 ) {
-    const char* trimmed_start = start;
-    size_t trimmed_len = len;
-    size_t separator = scan->schema_name == NULL ? 0 : 1;
-    size_t new_len;
-    char* destination;
+    uint32_t hash = 2166136261u;
+    size_t i;
+    for (i = 0; i < length; ++i) {
+        hash = (hash ^ (unsigned char)name[i]) * 16777619u;
+    }
+    i = hash & (capacity - 1);
+    while (table[i].name != NULL) {
+        if (table[i].length == length && memcmp(table[i].name, name, length) == 0) {
+            break;
+        }
+        i = (i + 1) & (capacity - 1);
+    }
+    return &table[i];
+}
 
-    while (trimmed_len > 0 && sbsv_is_space_char(*trimmed_start)) {
-        trimmed_start += 1;
-        trimmed_len -= 1;
+static const sbsv_schema_entry* sbsv_lookup(
+    const sbsv_parser* parser, const char* name, size_t length
+) {
+    const sbsv_schema_entry* entry;
+    if (parser->table_capacity == 0) {
+        return NULL;
     }
-    while (trimmed_len > 0 && sbsv_is_space_char(trimmed_start[trimmed_len - 1])) {
-        trimmed_len -= 1;
+    entry = sbsv_schema_slot(parser->schema_table, parser->table_capacity, name, length);
+    return entry->name == NULL ? NULL : entry;
+}
+
+static sbsv_schema* sbsv_find_schema(const sbsv_parser* parser, const char* name) {
+    const sbsv_schema_entry* entry = sbsv_lookup(parser, name, strlen(name));
+    if (entry == NULL || entry->name[entry->length] != '\0') {
+        return NULL;
     }
-    if (trimmed_len == 0) {
+    return &parser->schemas[entry->index];
+}
+
+static sbsv_status sbsv_reserve_entries(sbsv_parser* parser, size_t needed) {
+    size_t capacity = parser->table_capacity ? parser->table_capacity : 8;
+    sbsv_schema_entry* table;
+    size_t i;
+
+    if (needed <= parser->table_capacity / 2) {
         return SBSV_OK;
     }
-    if (scan->schema_name_length > SIZE_MAX - separator - trimmed_len) {
-        return SBSV_ERR_ALLOC;
-    }
-    new_len = scan->schema_name_length + separator + trimmed_len;
-
-    if (new_len < sizeof(scan->inline_schema_name)) {
-        destination = scan->inline_schema_name;
-    } else if (scan->schema_name == scan->inline_schema_name) {
-        destination = (char*)malloc(new_len + 1);
-        if (destination != NULL) {
-            memcpy(destination, scan->inline_schema_name, scan->schema_name_length);
+    while (needed > capacity / 2) {
+        if (capacity > SIZE_MAX / sizeof(*table) / 2) {
+            return SBSV_ERR_ALLOC;
         }
-    } else {
-        destination = (char*)realloc(scan->schema_name, new_len + 1);
+        capacity *= 2;
     }
-    if (destination == NULL) {
+    table = (sbsv_schema_entry*)calloc(capacity, sizeof(*table));
+    if (table == NULL) {
         return SBSV_ERR_ALLOC;
     }
-    if (separator != 0) {
-        destination[scan->schema_name_length] = '$';
+    for (i = 0; i < parser->table_capacity; ++i) {
+        sbsv_schema_entry entry = parser->schema_table[i];
+        if (entry.name != NULL) {
+            *sbsv_schema_slot(table, capacity, entry.name, entry.length) = entry;
+        }
     }
-    memcpy(destination + scan->schema_name_length + separator, trimmed_start, trimmed_len);
-    destination[new_len] = '\0';
-    scan->schema_name = destination;
-    scan->schema_name_length = new_len;
+    free(parser->schema_table);
+    parser->schema_table = table;
+    parser->table_capacity = capacity;
     return SBSV_OK;
 }
 
-static void sbsv_schema_prefix_scan_free(sbsv_schema_prefix_scan* scan) {
-    if (scan == NULL) {
-        return;
-    }
-    if (scan->schema_name != scan->inline_schema_name) {
-        free(scan->schema_name);
-    }
-    scan->schema_name = NULL;
-    scan->schema_name_length = 0;
-    scan->ambiguous_sub_schema = 0;
-}
+static sbsv_status sbsv_register_schema(sbsv_parser* parser, sbsv_schema* schema) {
+    const char* name = schema->name;
+    size_t length;
+    size_t needed = parser->entry_count;
+    sbsv_status status;
 
-static int sbsv_schema_root_may_match(const sbsv_parser* parser, const char* line) {
-    const char* start;
-    const char* end;
-    size_t root_len;
-    size_t i;
-
-    if (parser == NULL || line == NULL || parser->ignored_prefix_count > 0) {
-        return 1;
-    }
-    start = strchr(line, '[');
-    if (start == NULL) {
-        return 0;
-    }
-    start += 1;
-    end = strchr(start, ']');
-    if (end == NULL) {
-        return 0;
-    }
-    while (start < end && sbsv_is_space_char(*start)) {
-        start += 1;
-    }
-    while (end > start && sbsv_is_space_char(end[-1])) {
-        end -= 1;
-    }
-    root_len = (size_t)(end - start);
-    if (root_len == 0 || sbsv_token_view_has_value(start, root_len)) {
-        return 0;
-    }
-
-    for (i = 0; i < parser->schema_count; ++i) {
-        const char* schema_name = parser->schemas[i].name;
-        const char* separator = strchr(schema_name, '$');
-        size_t schema_root_len = separator == NULL
-            ? strlen(schema_name)
-            : (size_t)(separator - schema_name);
-        if (schema_root_len == root_len && memcmp(schema_name, start, root_len) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int sbsv_schema_name_may_match(sbsv_parser* parser, const char* schema_name, int ambiguous_sub_schema) {
-    size_t i;
-    size_t schema_name_len;
-
-    if (parser == NULL || schema_name == NULL) {
-        return 0;
-    }
-    if (sbsv_find_schema(parser, schema_name) != NULL) {
-        return 1;
-    }
-    if (!ambiguous_sub_schema) {
-        return 0;
-    }
-
-    schema_name_len = strlen(schema_name);
-    for (i = 0; i < parser->schema_count; ++i) {
-        const char* existing = parser->schemas[i].name;
-        if (
-            strncmp(existing, schema_name, schema_name_len) == 0
-            && existing[schema_name_len] == '$'
-        ) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static sbsv_status sbsv_scan_schema_name_prefix(sbsv_parser* parser, const char* line, sbsv_schema_prefix_scan* out_scan) {
-    size_t ignored_prefix_count;
-    size_t token_index = 0;
-    int level = 0;
-    bool escape = false;
-    bool quote = false;
-    const char* token_start = NULL;
-    size_t current_len = 0;
-    const char* cursor;
-
-    if (line == NULL || out_scan == NULL) {
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    memset(out_scan, 0, sizeof(*out_scan));
-    ignored_prefix_count = parser == NULL ? 0 : parser->ignored_prefix_count;
-
-    for (cursor = line; *cursor != '\0'; ++cursor) {
-        char ch = *cursor;
-
-        if (escape) {
-            escape = false;
-            if (level > 0) {
-                current_len += 2;
-            }
+    /* Check all conflicts and reserve storage before publishing any prefix. */
+    for (length = 0; ; ++length) {
+        const sbsv_schema_entry* entry;
+        if (name[length] != '$' && name[length] != '\0') {
             continue;
         }
-
-        if (ch == '\\' && level > 0) {
-            escape = true;
-            continue;
+        entry = sbsv_lookup(parser, name, length);
+        if (entry == NULL) {
+            ++needed;
+        } else if (name[length] == '\0' || entry->name[length] == '\0') {
+            sbsv_parser_set_error(parser, "Schema '%s' conflicts with existing schema '%s'", name, entry->name);
+            return SBSV_ERR_INVALID_ARG;
         }
-
-        if (ch == '"' && level > 0 && (quote || sbsv_scan_can_start_quote(token_start, current_len))) {
-            quote = !quote;
-            current_len += 1;
-            continue;
-        }
-
-        if (ch == '[' && !quote) {
-            level += 1;
-            if (level == 1) {
-                token_start = cursor + 1;
-                current_len = 0;
-                continue;
-            }
-        } else if (ch == ']' && !quote) {
-            level -= 1;
-            if (level == 0) {
-                if (!sbsv_token_view_is_empty(token_start, current_len)) {
-                    if (token_index >= ignored_prefix_count) {
-                        if (sbsv_token_view_has_value(token_start, current_len)) {
-                            return SBSV_OK;
-                        }
-                        sbsv_status status = sbsv_append_schema_name_suffix_range(out_scan, token_start, current_len);
-                        if (status != SBSV_OK) {
-                            sbsv_schema_prefix_scan_free(out_scan);
-                            return status;
-                        }
-                    }
-                    token_index += 1;
-                }
-                token_start = NULL;
-                current_len = 0;
-                continue;
-            }
-            if (level < 0) {
-                level = 0;
-                return SBSV_OK;
-            }
-        }
-
-        if (level > 0) {
-            current_len += 1;
+        if (name[length] == '\0') {
+            break;
         }
     }
 
-    if (level > 0 || quote) {
-        out_scan->ambiguous_sub_schema =
-            sbsv_token_view_is_empty(token_start, current_len)
-            || !sbsv_token_view_has_value(token_start, current_len);
+    status = sbsv_grow_array((void**)&parser->schemas, sizeof(sbsv_schema), &parser->schema_capacity, parser->schema_count + 1);
+    if (status != SBSV_OK) {
+        return status;
     }
+    status = sbsv_reserve_entries(parser, needed);
+    if (status != SBSV_OK) {
+        return status;
+    }
+    schema->index = parser->schema_count;
+    parser->schemas[parser->schema_count++] = *schema;
+    for (length = 0; ; ++length) {
+        sbsv_schema_entry* entry;
+        if (name[length] != '$' && name[length] != '\0') {
+            continue;
+        }
+        entry = sbsv_schema_slot(parser->schema_table, parser->table_capacity, name, length);
+        if (entry->name == NULL) {
+            entry->name = name;
+            entry->length = length;
+            entry->index = schema->index;
+        }
+        if (name[length] == '\0') {
+            break;
+        }
+    }
+    parser->entry_count = needed;
     return SBSV_OK;
-}
-
-static const sbsv_schema* sbsv_find_schema_const(const sbsv_parser* parser, const char* schema_name) {
-    size_t i;
-    for (i = 0; i < parser->schema_count; ++i) {
-        if (strcmp(parser->schemas[i].name, schema_name) == 0) {
-            return &parser->schemas[i];
-        }
-    }
-    return NULL;
-}
-
-static sbsv_custom_type* sbsv_find_custom_type(sbsv_parser* parser, const char* type_name) {
-    size_t i;
-    for (i = 0; i < parser->custom_type_count; ++i) {
-        if (strcmp(parser->custom_types[i].name, type_name) == 0) {
-            return &parser->custom_types[i];
-        }
-    }
-    return NULL;
 }
 
 static sbsv_custom_type* sbsv_find_custom_type_in_array(sbsv_custom_type* custom_types, size_t custom_type_count, const char* type_name) {
@@ -825,173 +610,94 @@ static sbsv_custom_type* sbsv_find_custom_type_in_array(sbsv_custom_type* custom
     return NULL;
 }
 
-static int sbsv_type_is_builtin(const char* type_name) {
-    return strcmp(type_name, "int") == 0
-        || strcmp(type_name, "float") == 0
-        || strcmp(type_name, "str") == 0
-        || strcmp(type_name, "bool") == 0
-        || strcmp(type_name, "null") == 0
-        || strcmp(type_name, "hex") == 0;
+static sbsv_field_kind sbsv_builtin_kind(const char* name, size_t length) {
+    static const struct {
+        const char* name;
+        sbsv_field_kind kind;
+    } types[] = {
+        {"int", FIELD_INT}, {"hex", FIELD_HEX}, {"float", FIELD_FLOAT},
+        {"str", FIELD_STR}, {"bool", FIELD_BOOL}, {"null", FIELD_NULL}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        if (strlen(types[i].name) == length && memcmp(name, types[i].name, length) == 0) {
+            return types[i].kind;
+        }
+    }
+    return FIELD_CUSTOM;
 }
 
-static int sbsv_type_is_supported(sbsv_custom_type* custom_types, size_t custom_type_count, const char* type_name) {
-    size_t len;
-    char* subtype;
-    int supported;
-
-    if (type_name == NULL || type_name[0] == '\0') {
-        return 0;
+static int sbsv_compile_type(const sbsv_parser* parser, const char* name, sbsv_field_type* type) {
+    size_t length = strlen(name);
+    size_t i;
+    while (length >= 4 && memcmp(name, "list", 4) == 0) {
+        if (length < 7 || name[4] != '[' || name[length - 1] != ']') {
+            return 0;
+        }
+        ++type->list_depth;
+        name += 5;
+        length -= 6;
     }
-    if (sbsv_type_is_builtin(type_name)) {
+    type->kind = sbsv_builtin_kind(name, length);
+    if (type->kind != FIELD_CUSTOM) {
         return 1;
     }
-    len = strlen(type_name);
-    if (strncmp(type_name, "list", 4) == 0) {
-        if (len < 7 || strncmp(type_name, "list[", 5) != 0 || type_name[len - 1] != ']') {
-            return 0;
-        }
-        subtype = (char*)malloc(len - 5);
-        if (subtype == NULL) {
-            return 0;
-        }
-        memcpy(subtype, type_name + 5, len - 6);
-        subtype[len - 6] = '\0';
-        supported = sbsv_type_is_supported(custom_types, custom_type_count, subtype);
-        free(subtype);
-        return supported;
-    }
-    return sbsv_find_custom_type_in_array(custom_types, custom_type_count, type_name) != NULL;
-}
-
-static int sbsv_schema_names_conflict(const char* left, const char* right) {
-    const char* l = left;
-    const char* r = right;
-
-    while (1) {
-        const char* lend = strchr(l, '$');
-        const char* rend = strchr(r, '$');
-        size_t llen = (lend == NULL) ? strlen(l) : (size_t)(lend - l);
-        size_t rlen = (rend == NULL) ? strlen(r) : (size_t)(rend - r);
-
-        if (llen != rlen || strncmp(l, r, llen) != 0) {
-            return 0;
-        }
-        if (lend == NULL || rend == NULL) {
+    /* A prefix can be compiled before more custom types are registered. */
+    for (i = 0; i < parser->custom_type_count; ++i) {
+        const char* custom = parser->custom_types[i].name;
+        if (strlen(custom) == length && memcmp(name, custom, length) == 0) {
+            type->custom_index = i;
             return 1;
         }
-        l = lend + 1;
-        r = rend + 1;
     }
+    return 0;
 }
 
-static void sbsv_split_token_default(const char* token, char** out_key, char** out_value) {
-    const char* cursor;
-    size_t key_len;
-
-    *out_key = NULL;
-    *out_value = NULL;
-
-    if (token == NULL) {
-        return;
+static size_t sbsv_key_length(const char* token) {
+    const char* end = token;
+    while (*end != '\0' && !sbsv_is_space_char(*end)) {
+        ++end;
     }
-
-    cursor = token;
-    while (*cursor != '\0' && !sbsv_is_space_char(*cursor)) {
-        cursor += 1;
-    }
-
-    key_len = (size_t)(cursor - token);
-    *out_key = (char*)malloc(key_len + 1);
-    if (*out_key == NULL) {
-        return;
-    }
-    memcpy(*out_key, token, key_len);
-    (*out_key)[key_len] = '\0';
-    sbsv_trim_inplace(*out_key);
-    {
-        char* unescaped_key = NULL;
-        if (sbsv_unescape_str(*out_key, &unescaped_key) != SBSV_OK) {
-            free(*out_key);
-            *out_key = NULL;
-            return;
-        }
-        free(*out_key);
-        *out_key = unescaped_key;
-    }
-
-    while (*cursor != '\0' && sbsv_is_space_char(*cursor)) {
-        cursor += 1;
-    }
-
-    *out_value = sbsv_strdup_local(cursor);
-    if (*out_value == NULL) {
-        free(*out_key);
-        *out_key = NULL;
-        return;
-    }
-    sbsv_trim_inplace(*out_value);
+    return (size_t)(end - token);
 }
 
-static void sbsv_split_token_schema(const char* token, char** out_key, char** out_value) {
-    const char* delimiter;
-    size_t key_len;
+static void sbsv_split_token(const char* token, const char* delimiter, char** key, char** value) {
+    size_t length = (size_t)(delimiter - token);
+    char* encoded = (char*)malloc(length + 1);
 
-    *out_key = NULL;
-    *out_value = NULL;
-
-    if (token == NULL) {
+    *key = NULL;
+    *value = NULL;
+    if (encoded == NULL) {
         return;
     }
-
-    delimiter = strchr(token, ':');
-    if (delimiter == NULL) {
-        *out_key = sbsv_strdup_local(token);
-        *out_value = sbsv_strdup_local("");
-        if (*out_key != NULL) {
-            sbsv_trim_inplace(*out_key);
-            {
-                char* unescaped_key = NULL;
-                if (sbsv_unescape_str(*out_key, &unescaped_key) != SBSV_OK) {
-                    free(*out_key);
-                    *out_key = NULL;
-                } else {
-                    free(*out_key);
-                    *out_key = unescaped_key;
-                }
-            }
-        }
-        if (*out_value != NULL) {
-            sbsv_trim_inplace(*out_value);
-        }
-        return;
-    }
-
-    key_len = (size_t)(delimiter - token);
-    *out_key = (char*)malloc(key_len + 1);
-    if (*out_key == NULL) {
-        return;
-    }
-    memcpy(*out_key, token, key_len);
-    (*out_key)[key_len] = '\0';
-    sbsv_trim_inplace(*out_key);
-    {
-        char* unescaped_key = NULL;
-        if (sbsv_unescape_str(*out_key, &unescaped_key) != SBSV_OK) {
-            free(*out_key);
-            *out_key = NULL;
+    memcpy(encoded, token, length);
+    encoded[length] = '\0';
+    sbsv_trim_inplace(encoded);
+    if (encoded[0] == '"' || strchr(encoded, '\\') != NULL) {
+        sbsv_status status = sbsv_unescape_str(encoded, key);
+        free(encoded);
+        if (status != SBSV_OK) {
             return;
         }
-        free(*out_key);
-        *out_key = unescaped_key;
+    } else {
+        *key = encoded;
     }
 
-    *out_value = sbsv_strdup_local(delimiter + 1);
-    if (*out_value == NULL) {
-        free(*out_key);
-        *out_key = NULL;
-        return;
+    if (*delimiter != '\0') {
+        ++delimiter;
     }
-    sbsv_trim_inplace(*out_value);
+    while (sbsv_is_space_char(*delimiter)) {
+        ++delimiter;
+    }
+    *value = sbsv_strdup_local(delimiter);
+}
+
+static void sbsv_split_token_default(const char* token, char** key, char** value) {
+    sbsv_split_token(token, token + sbsv_key_length(token), key, value);
+}
+
+static void sbsv_split_token_schema(const char* token, char** key, char** value) {
+    sbsv_split_token(token, token + strcspn(token, ":"), key, value);
 }
 
 static sbsv_status sbsv_schema_add_field(sbsv_schema* schema, sbsv_schema_field field) {
@@ -1045,211 +751,133 @@ static sbsv_status sbsv_parser_add_schema_name_suffix(char** name, const char* s
     return SBSV_OK;
 }
 
-sbsv_status sbsv_parser_add_schema(sbsv_parser* parser, const char* schema_expr) {
-    sbsv_token_list tokens;
-    sbsv_schema parsed;
-    size_t i;
-    sbsv_status status;
-    int body_started = 0;
+static sbsv_status sbsv_compile_field(
+    sbsv_parser* parser, sbsv_schema* schema, const char* token, int body_only
+) {
+    sbsv_schema_field field = {0};
+    char* key;
+    char* value;
+    const char* tag;
+    size_t length;
+    sbsv_status status = SBSV_ERR_INVALID_ARG;
 
-    if (parser == NULL || schema_expr == NULL) {
+    if (strchr(token, ':') == NULL) {
+        sbsv_parser_set_error(parser, "Invalid schema token [%s]: missing type annotation", token);
         return SBSV_ERR_INVALID_ARG;
     }
+    sbsv_split_token_schema(token, &key, &value);
+    if (key == NULL || value == NULL) {
+        free(key);
+        free(value);
+        return SBSV_ERR_ALLOC;
+    }
+    field.name_with_tag = key;
+    field.type_name = value;
+    length = strlen(key);
+    if (length > 0 && key[length - 1] == '?') {
+        key[length - 1] = '\0';
+        field.nullable = 1;
+    }
+    if (!sbsv_validate_tagged_field_name(key)) {
+        sbsv_parser_set_error(parser, "Invalid schema field name '%s': use only [A-Za-z0-9_-] and optional $ tags", key);
+    } else if (!sbsv_compile_type(parser, value, &field.type)) {
+        sbsv_parser_set_error(parser, "Unsupported type: %s", value);
+    } else if (!body_only && schema->field_count == 0 && field.nullable) {
+        sbsv_parser_set_error(parser, "Invalid schema %s: first body field '%s' cannot be nullable", schema->name, key);
+    } else {
+        tag = strchr(key, '$');
+        if (tag == NULL) {
+            field.name = key;
+        } else {
+            size_t base_length = (size_t)(tag - key);
+            field.name = (char*)malloc(base_length + 1);
+            if (field.name == NULL) {
+                sbsv_schema_field_free(&field);
+                return SBSV_ERR_ALLOC;
+            }
+            memcpy(field.name, key, base_length);
+            field.name[base_length] = '\0';
+        }
+        field.name_length = strlen(field.name);
+        status = sbsv_schema_add_field(schema, field);
+    }
+    if (status != SBSV_OK) {
+        sbsv_schema_field_free(&field);
+    }
+    return status;
+}
 
-    memset(&tokens, 0, sizeof(tokens));
-    memset(&parsed, 0, sizeof(parsed));
-
-    status = sbsv_tokenize_line_strict(schema_expr, &tokens);
+static sbsv_status sbsv_compile_schema(
+    sbsv_parser* parser, const char* expression, int body_only, sbsv_schema* parsed
+) {
+    sbsv_token_list tokens;
+    size_t i = 0;
+    sbsv_status status = sbsv_tokenize_line_strict(expression, &tokens);
     if (status != SBSV_OK) {
         sbsv_parser_set_error(parser, "Invalid schema: failed to tokenize");
         return status;
     }
-
-    if (tokens.count == 0) {
-        sbsv_parser_set_error(parser, "Invalid schema %s: too short", schema_expr);
-        sbsv_free_token_list(&tokens);
-        return SBSV_ERR_INVALID_ARG;
+    if (!body_only) {
+        if (tokens.count == 0) {
+            sbsv_parser_set_error(parser, "Invalid schema %s: too short", expression);
+            status = SBSV_ERR_INVALID_ARG;
+            goto done;
+        }
+        if (!sbsv_validate_name(tokens.items[0])) {
+            sbsv_parser_set_error(parser, "Invalid schema name '%s': use only [A-Za-z0-9_-]", tokens.items[0]);
+            status = SBSV_ERR_INVALID_ARG;
+            goto done;
+        }
     }
-
-    parsed.name = sbsv_strdup_local(tokens.items[0]);
-    if (parsed.name == NULL) {
-        sbsv_free_token_list(&tokens);
-        return SBSV_ERR_ALLOC;
+    parsed->name = sbsv_strdup_local(body_only ? "" : tokens.items[i++]);
+    if (parsed->name == NULL) {
+        status = SBSV_ERR_ALLOC;
+        goto done;
     }
-    if (!sbsv_validate_name(parsed.name)) {
-        sbsv_parser_set_error(parser, "Invalid schema name '%s': use only [A-Za-z0-9_-]", parsed.name);
-        sbsv_schema_free(&parsed);
-        sbsv_free_token_list(&tokens);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    for (i = 1; i < tokens.count; ++i) {
-        char* key = NULL;
-        char* value = NULL;
-        sbsv_schema_field field;
-
-        memset(&field, 0, sizeof(field));
+    while (!body_only && i < tokens.count && strchr(tokens.items[i], ':') == NULL) {
+        char* key;
+        char* value;
         sbsv_split_token_default(tokens.items[i], &key, &value);
         if (key == NULL || value == NULL) {
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_ALLOC;
+            status = SBSV_ERR_ALLOC;
+        } else if (*value != '\0' || !sbsv_validate_name(key)) {
+            sbsv_parser_set_error(parser, "Invalid sub-schema name '%s': use only [A-Za-z0-9_-]", tokens.items[i]);
+            status = SBSV_ERR_INVALID_ARG;
+        } else {
+            status = sbsv_parser_add_schema_name_suffix(&parsed->name, key);
         }
-
-        if (strlen(key) == 0) {
-            sbsv_parser_set_error(parser, "Invalid schema %s: empty name", tokens.items[i]);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        if (strchr(tokens.items[i], ':') == NULL) {
-            if (body_started || strlen(value) != 0) {
-                sbsv_parser_set_error(parser, "Invalid schema token [%s]: missing type annotation", tokens.items[i]);
-                free(key);
-                free(value);
-                sbsv_schema_free(&parsed);
-                sbsv_free_token_list(&tokens);
-                return SBSV_ERR_INVALID_ARG;
-            }
-            if (!sbsv_validate_name(key)) {
-                sbsv_parser_set_error(parser, "Invalid sub-schema name '%s': use only [A-Za-z0-9_-]", key);
-                free(key);
-                free(value);
-                sbsv_schema_free(&parsed);
-                sbsv_free_token_list(&tokens);
-                return SBSV_ERR_INVALID_ARG;
-            }
-            status = sbsv_parser_add_schema_name_suffix(&parsed.name, key);
-            free(key);
-            free(value);
-            if (status != SBSV_OK) {
-                sbsv_schema_free(&parsed);
-                sbsv_free_token_list(&tokens);
-                return status;
-            }
-            continue;
-        }
-        body_started = 1;
-
         free(key);
         free(value);
-
-        sbsv_split_token_schema(tokens.items[i], &key, &value);
-        if (key == NULL || value == NULL) {
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_ALLOC;
-        }
-
-        field.nullable = 0;
-        if (strlen(key) > 0 && key[strlen(key) - 1] == '?') {
-            key[strlen(key) - 1] = '\0';
-            field.nullable = 1;
-        }
-        if (!sbsv_validate_tagged_field_name(key)) {
-            sbsv_parser_set_error(parser, "Invalid schema field name '%s': use only [A-Za-z0-9_-] and optional $ tags", key);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        if (!sbsv_type_is_supported(parser->custom_types, parser->custom_type_count, value)) {
-            sbsv_parser_set_error(parser, "Unsupported type: %s", value);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        if (parsed.field_count == 0 && field.nullable) {
-            sbsv_parser_set_error(parser, "Invalid schema %s: first body field '%s' cannot be nullable", schema_expr, key);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        field.name_with_tag = sbsv_strdup_local(key);
-        field.type_name = sbsv_strdup_local(value);
-        if (field.name_with_tag == NULL || field.type_name == NULL) {
-            free(key);
-            free(value);
-            sbsv_schema_field_free(&field);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_ALLOC;
-        }
-
-        {
-            const char* dollar = strchr(field.name_with_tag, '$');
-            if (dollar != NULL) {
-                size_t base_len = (size_t)(dollar - field.name_with_tag);
-                field.name = (char*)malloc(base_len + 1);
-                if (field.name == NULL) {
-                    free(key);
-                    free(value);
-                    sbsv_schema_field_free(&field);
-                    sbsv_schema_free(&parsed);
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_ALLOC;
-                }
-                memcpy(field.name, field.name_with_tag, base_len);
-                field.name[base_len] = '\0';
-            } else {
-                field.name = sbsv_strdup_local(field.name_with_tag);
-                if (field.name == NULL) {
-                    free(key);
-                    free(value);
-                    sbsv_schema_field_free(&field);
-                    sbsv_schema_free(&parsed);
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-        }
-
-        free(key);
-        free(value);
-
-        status = sbsv_schema_add_field(&parsed, field);
         if (status != SBSV_OK) {
-            sbsv_schema_field_free(&field);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return status;
+            goto done;
+        }
+        ++i;
+    }
+    for (; i < tokens.count; ++i) {
+        status = sbsv_compile_field(parser, parsed, tokens.items[i], body_only);
+        if (status != SBSV_OK) {
+            break;
         }
     }
+done:
+    sbsv_free_token_list(&tokens);
+    return status;
+}
 
-    for (i = 0; i < parser->schema_count; ++i) {
-        if (sbsv_schema_names_conflict(parsed.name, parser->schemas[i].name)) {
-            sbsv_parser_set_error(parser, "Schema '%s' conflicts with existing schema '%s'", parsed.name, parser->schemas[i].name);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
+sbsv_status sbsv_parser_add_schema(sbsv_parser* parser, const char* schema_expr) {
+    sbsv_schema parsed = {0};
+    sbsv_status status;
+    if (parser == NULL || schema_expr == NULL) {
+        return SBSV_ERR_INVALID_ARG;
     }
-
-    status = sbsv_grow_array((void**)&parser->schemas, sizeof(sbsv_schema), &parser->schema_capacity, parser->schema_count + 1);
+    status = sbsv_compile_schema(parser, schema_expr, 0, &parsed);
+    if (status == SBSV_OK) {
+        status = sbsv_register_schema(parser, &parsed);
+    }
     if (status != SBSV_OK) {
         sbsv_schema_free(&parsed);
-        sbsv_free_token_list(&tokens);
-        return status;
     }
-
-    parser->schemas[parser->schema_count] = parsed;
-    parser->schema_count += 1;
-
-    sbsv_free_token_list(&tokens);
-    return SBSV_OK;
+    return status;
 }
 
 sbsv_status sbsv_parser_add_custom_type(
@@ -1272,12 +900,12 @@ sbsv_status sbsv_parser_add_custom_type(
         sbsv_parser_set_error(parser, "Invalid custom type name '%s': use only [A-Za-z0-9_-]", type_name);
         return SBSV_ERR_INVALID_ARG;
     }
-    if (sbsv_type_is_builtin(type_name)) {
+    if (sbsv_builtin_kind(type_name, strlen(type_name)) != FIELD_CUSTOM) {
         sbsv_parser_set_error(parser, "Cannot replace built-in type '%s'", type_name);
         return SBSV_ERR_INVALID_ARG;
     }
 
-    existing = sbsv_find_custom_type(parser, type_name);
+    existing = sbsv_find_custom_type_in_array(parser->custom_types, parser->custom_type_count, type_name);
     if (existing != NULL) {
         existing->converter = converter;
         existing->user_data = user_data;
@@ -1308,6 +936,7 @@ sbsv_status sbsv_parser_ignore_prefix(
     sbsv_ignore_prefix_token* parsed_tokens = NULL;
     size_t parsed_count = 0;
     size_t parsed_capacity = 0;
+    size_t saved_count = 0;
     size_t i;
     sbsv_status status;
 
@@ -1374,7 +1003,7 @@ sbsv_status sbsv_parser_ignore_prefix(
                     goto fail;
                 }
             }
-            if (!sbsv_type_is_supported(parser->custom_types, parser->custom_type_count, value)) {
+            if (!sbsv_compile_type(parser, value, &token.capture.type)) {
                 sbsv_parser_set_error(parser, "Unsupported type: %s", value);
                 free(key);
                 free(value);
@@ -1383,17 +1012,10 @@ sbsv_status sbsv_parser_ignore_prefix(
             }
 
             token.is_capture = 1;
-            token.capture.name_with_tag = sbsv_strdup_local(key);
-            token.capture.name = sbsv_strdup_local(key);
-            token.capture.type_name = sbsv_strdup_local(value);
-            token.capture.nullable = 0;
-            free(key);
-            free(value);
-            if (token.capture.name_with_tag == NULL || token.capture.name == NULL || token.capture.type_name == NULL) {
-                sbsv_ignore_prefix_token_free(&token);
-                status = SBSV_ERR_ALLOC;
-                goto fail;
-            }
+            token.capture.name_with_tag = key;
+            token.capture.name = key;
+            token.capture.type_name = value;
+            ++saved_count;
         }
 
         status = sbsv_grow_array((void**)&parsed_tokens, sizeof(sbsv_ignore_prefix_token), &parsed_capacity, parsed_count + 1);
@@ -1411,8 +1033,7 @@ sbsv_status sbsv_parser_ignore_prefix(
     free(parser->ignored_prefix);
     parser->ignored_prefix = parsed_tokens;
     parser->ignored_prefix_count = parsed_count;
-    parser->ignored_prefix_capacity = parsed_capacity;
-    parser->save_ignored_prefix = save_ignored ? 1 : 0;
+    parser->saved_field_count = save_ignored ? saved_count : 0;
     sbsv_free_token_list(&tokens);
     return SBSV_OK;
 
@@ -1430,26 +1051,15 @@ sbsv_body_parser* sbsv_body_parser_new(void) {
 }
 
 void sbsv_body_parser_free(sbsv_body_parser* parser) {
-    size_t i;
-
-    if (parser == NULL) {
-        return;
+    if (parser != NULL) {
+        sbsv_schema_free(&parser->schema);
+        sbsv_parser_destroy(&parser->common);
+        free(parser);
     }
-
-    sbsv_schema_free(&parser->schema);
-    for (i = 0; i < parser->custom_type_count; ++i) {
-        free(parser->custom_types[i].name);
-    }
-    free(parser->custom_types);
-    free(parser->last_error);
-    free(parser);
 }
 
 const char* sbsv_body_parser_last_error(const sbsv_body_parser* parser) {
-    if (parser == NULL) {
-        return "invalid parser";
-    }
-    return parser->last_error;
+    return parser == NULL ? "invalid parser" : parser->common.last_error;
 }
 
 sbsv_status sbsv_body_parser_add_custom_type(
@@ -1458,166 +1068,29 @@ sbsv_status sbsv_body_parser_add_custom_type(
     sbsv_custom_type_fn converter,
     void* user_data
 ) {
-    sbsv_custom_type* existing;
-    sbsv_status status;
-
-    if (parser == NULL || type_name == NULL || converter == NULL) {
+    if (parser == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-    if (parser->has_schema) {
-        sbsv_body_parser_set_error(parser, "add_custom_type() must be called before set_schema()");
+    if (parser->schema.name != NULL) {
+        sbsv_parser_set_error(&parser->common, "add_custom_type() must be called before set_schema()");
         return SBSV_ERR_INVALID_ARG;
     }
-    if (!sbsv_validate_name(type_name)) {
-        sbsv_body_parser_set_error(parser, "Invalid custom type name '%s': use only [A-Za-z0-9_-]", type_name);
-        return SBSV_ERR_INVALID_ARG;
-    }
-    if (sbsv_type_is_builtin(type_name)) {
-        sbsv_body_parser_set_error(parser, "Cannot replace built-in type '%s'", type_name);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    existing = sbsv_find_custom_type_in_array(parser->custom_types, parser->custom_type_count, type_name);
-    if (existing != NULL) {
-        existing->converter = converter;
-        existing->user_data = user_data;
-        return SBSV_OK;
-    }
-
-    status = sbsv_grow_array((void**)&parser->custom_types, sizeof(sbsv_custom_type), &parser->custom_type_capacity, parser->custom_type_count + 1);
-    if (status != SBSV_OK) {
-        return status;
-    }
-
-    parser->custom_types[parser->custom_type_count].name = sbsv_strdup_local(type_name);
-    if (parser->custom_types[parser->custom_type_count].name == NULL) {
-        return SBSV_ERR_ALLOC;
-    }
-    parser->custom_types[parser->custom_type_count].converter = converter;
-    parser->custom_types[parser->custom_type_count].user_data = user_data;
-    parser->custom_type_count += 1;
-    return SBSV_OK;
+    return sbsv_parser_add_custom_type(&parser->common, type_name, converter, user_data);
 }
 
 sbsv_status sbsv_body_parser_set_schema(sbsv_body_parser* parser, const char* schema_body) {
-    sbsv_token_list tokens;
-    sbsv_schema parsed;
-    size_t i;
+    sbsv_schema parsed = {0};
     sbsv_status status;
-
     if (parser == NULL || schema_body == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
-    memset(&tokens, 0, sizeof(tokens));
-    memset(&parsed, 0, sizeof(parsed));
-    parsed.name = sbsv_strdup_local("");
-    if (parsed.name == NULL) {
-        return SBSV_ERR_ALLOC;
-    }
-
-    status = sbsv_tokenize_line_strict(schema_body, &tokens);
+    status = sbsv_compile_schema(&parser->common, schema_body, 1, &parsed);
     if (status != SBSV_OK) {
         sbsv_schema_free(&parsed);
-        sbsv_body_parser_set_error(parser, "Invalid schema body: failed to tokenize");
         return status;
     }
-
-    for (i = 0; i < tokens.count; ++i) {
-        char* key = NULL;
-        char* value = NULL;
-        sbsv_schema_field field;
-
-        memset(&field, 0, sizeof(field));
-        if (strchr(tokens.items[i], ':') == NULL) {
-            sbsv_body_parser_set_error(parser, "Invalid schema token [%s]: missing type annotation", tokens.items[i]);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        sbsv_split_token_schema(tokens.items[i], &key, &value);
-        if (key == NULL || value == NULL) {
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_ALLOC;
-        }
-        if (strlen(key) > 0 && key[strlen(key) - 1] == '?') {
-            key[strlen(key) - 1] = '\0';
-            field.nullable = 1;
-        }
-        if (!sbsv_validate_tagged_field_name(key)) {
-            sbsv_body_parser_set_error(parser, "Invalid schema field name '%s': use only [A-Za-z0-9_-] and optional $ tags", key);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        if (!sbsv_type_is_supported(parser->custom_types, parser->custom_type_count, value)) {
-            sbsv_body_parser_set_error(parser, "Unsupported type: %s", value);
-            free(key);
-            free(value);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        field.name_with_tag = sbsv_strdup_local(key);
-        field.type_name = sbsv_strdup_local(value);
-        if (field.name_with_tag == NULL || field.type_name == NULL) {
-            free(key);
-            free(value);
-            sbsv_schema_field_free(&field);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_ALLOC;
-        }
-        {
-            const char* dollar = strchr(field.name_with_tag, '$');
-            if (dollar != NULL) {
-                size_t base_len = (size_t)(dollar - field.name_with_tag);
-                field.name = (char*)malloc(base_len + 1);
-                if (field.name == NULL) {
-                    free(key);
-                    free(value);
-                    sbsv_schema_field_free(&field);
-                    sbsv_schema_free(&parsed);
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_ALLOC;
-                }
-                memcpy(field.name, field.name_with_tag, base_len);
-                field.name[base_len] = '\0';
-            } else {
-                field.name = sbsv_strdup_local(field.name_with_tag);
-                if (field.name == NULL) {
-                    free(key);
-                    free(value);
-                    sbsv_schema_field_free(&field);
-                    sbsv_schema_free(&parsed);
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-        }
-        free(key);
-        free(value);
-
-        status = sbsv_schema_add_field(&parsed, field);
-        if (status != SBSV_OK) {
-            sbsv_schema_field_free(&field);
-            sbsv_schema_free(&parsed);
-            sbsv_free_token_list(&tokens);
-            return status;
-        }
-    }
-
     sbsv_schema_free(&parser->schema);
     parser->schema = parsed;
-    parser->has_schema = 1;
-    sbsv_free_token_list(&tokens);
     return SBSV_OK;
 }
 
@@ -1627,44 +1100,23 @@ sbsv_status sbsv_body_parser_parse(
     sbsv_row** out_row
 ) {
     sbsv_token_list tokens;
-    sbsv_parser fake_parser;
-    sbsv_row* row = NULL;
     sbsv_status status;
-
     if (parser == NULL || body == NULL || out_row == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
     *out_row = NULL;
-    if (!parser->has_schema) {
-        sbsv_body_parser_set_error(parser, "schema body is not set");
+    if (parser->schema.name == NULL) {
+        sbsv_parser_set_error(&parser->common, "schema body is not set");
         return SBSV_ERR_INVALID_ARG;
     }
-
-    memset(&tokens, 0, sizeof(tokens));
     status = sbsv_tokenize_line_strict(body, &tokens);
     if (status != SBSV_OK) {
-        sbsv_body_parser_set_error(parser, "Invalid body: failed to tokenize");
+        sbsv_parser_set_error(&parser->common, "Invalid body: failed to tokenize");
         return status;
     }
-
-    memset(&fake_parser, 0, sizeof(fake_parser));
-    fake_parser.ignore_unknown = 1;
-    fake_parser.custom_types = parser->custom_types;
-    fake_parser.custom_type_count = parser->custom_type_count;
-    status = sbsv_parse_row_for_schema(&fake_parser, &parser->schema, tokens.items, tokens.count, &row);
-    if (status != SBSV_OK) {
-        const char* detail = fake_parser.last_error ? fake_parser.last_error : "parse error";
-        sbsv_body_parser_set_error(parser, "%s", detail);
-        free(fake_parser.last_error);
-        sbsv_free_token_list(&tokens);
-        return status;
-    }
-    free(fake_parser.last_error);
+    status = sbsv_parse_row_for_schema(&parser->common, &parser->schema, tokens.items, tokens.count, 0, out_row);
     sbsv_free_token_list(&tokens);
-    row->id = (size_t)-1;
-    row->schema_name = parser->schema.name;
-    *out_row = row;
-    return SBSV_OK;
+    return status;
 }
 
 static int sbsv_schema_need_parsing(const char* schema_name) {
@@ -1683,11 +1135,6 @@ static sbsv_status sbsv_schema_name_from_expr(const char* schema_expr, char** ou
     sbsv_status status;
 
     *out_name = NULL;
-
-    if (!sbsv_schema_need_parsing(schema_expr)) {
-        *out_name = sbsv_strdup_local(schema_expr);
-        return (*out_name == NULL) ? SBSV_ERR_ALLOC : SBSV_OK;
-    }
 
     memset(&tokens, 0, sizeof(tokens));
     status = sbsv_tokenize_line_strict(schema_expr, &tokens);
@@ -1741,6 +1188,25 @@ static sbsv_status sbsv_schema_name_from_expr(const char* schema_expr, char** ou
     return SBSV_OK;
 }
 
+static sbsv_status sbsv_resolve_schema(
+    const sbsv_parser* parser, const char* expression, sbsv_schema** schema
+) {
+    char* name = NULL;
+    if (expression == NULL) {
+        return SBSV_ERR_INVALID_ARG;
+    }
+    if (sbsv_schema_need_parsing(expression)) {
+        sbsv_status status = sbsv_schema_name_from_expr(expression, &name);
+        if (status != SBSV_OK) {
+            return status;
+        }
+        expression = name;
+    }
+    *schema = sbsv_find_schema(parser, expression);
+    free(name);
+    return *schema == NULL ? SBSV_ERR_INVALID_ARG : SBSV_OK;
+}
+
 sbsv_status sbsv_parser_add_group(
     sbsv_parser* parser,
     const char* group_name,
@@ -1750,67 +1216,44 @@ sbsv_status sbsv_parser_add_group(
     sbsv_group group;
     sbsv_schema* start;
     sbsv_schema* end;
-    size_t start_index;
-    size_t end_index;
-    char* start_name = NULL;
-    char* end_name = NULL;
     sbsv_status status;
 
     if (parser == NULL || group_name == NULL || start_schema == NULL || end_schema == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
 
-    status = sbsv_schema_name_from_expr(start_schema, &start_name);
+    status = sbsv_resolve_schema(parser, start_schema, &start);
+    if (status == SBSV_OK) {
+        status = sbsv_resolve_schema(parser, end_schema, &end);
+    }
     if (status != SBSV_OK) {
+        sbsv_parser_set_error(parser, "Invalid group schema: start=%s end=%s", start_schema, end_schema);
         return status;
     }
-    status = sbsv_schema_name_from_expr(end_schema, &end_name);
-    if (status != SBSV_OK) {
-        free(start_name);
-        return status;
-    }
-
-    start = sbsv_find_schema(parser, start_name);
-    end = sbsv_find_schema(parser, end_name);
-    if (start == NULL || end == NULL) {
-        sbsv_parser_set_error(parser, "Invalid group schema: start=%s end=%s", start_name, end_name);
-        free(start_name);
-        free(end_name);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    start_index = (size_t)(start - parser->schemas);
-    end_index = (size_t)(end - parser->schemas);
-
     memset(&group, 0, sizeof(group));
     group.name = sbsv_strdup_local(group_name);
     if (group.name == NULL) {
-        free(start_name);
-        free(end_name);
         return SBSV_ERR_ALLOC;
     }
-    group.start_schema_index = start_index;
-    group.end_schema_index = end_index;
+    group.start_schema_index = start->index;
+    group.end_schema_index = end->index;
     group.start_index = -1;
 
     status = sbsv_grow_array((void**)&parser->groups, sizeof(sbsv_group), &parser->group_capacity, parser->group_count + 1);
     if (status != SBSV_OK) {
         free(group.name);
-        free(start_name);
-        free(end_name);
         return status;
     }
 
     parser->groups[parser->group_count] = group;
     parser->group_count += 1;
-    free(start_name);
-    free(end_name);
     return SBSV_OK;
 }
 
 static sbsv_status sbsv_parse_value(
     sbsv_parser* parser,
-    const char* type_name,
+    const sbsv_field_type* type,
+    size_t depth,
     const char* raw,
     sbsv_value* out_value
 );
@@ -1899,64 +1342,108 @@ static int sbsv_parse_bool(const char* value, int* out_bool) {
 
 static sbsv_status sbsv_parse_list_value(
     sbsv_parser* parser,
-    const char* type_name,
+    const sbsv_field_type* type,
+    size_t depth,
     const char* raw,
     sbsv_value* out_value
 ) {
-    sbsv_token_list list_tokens;
-    char* subtype;
-    size_t subtype_len;
+    sbsv_token_list tokens;
     size_t i;
-    sbsv_status status;
-
-    memset(&list_tokens, 0, sizeof(list_tokens));
-
-    subtype_len = strlen(type_name);
-    if (subtype_len < 7 || strncmp(type_name, "list[", 5) != 0 || type_name[subtype_len - 1] != ']') {
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    subtype = (char*)malloc(subtype_len - 5);
-    if (subtype == NULL) {
-        return SBSV_ERR_ALLOC;
-    }
-    memcpy(subtype, type_name + 5, subtype_len - 6);
-    subtype[subtype_len - 6] = '\0';
-
-    status = sbsv_tokenize_line_strict(raw, &list_tokens);
+    sbsv_status status = sbsv_tokenize_line_strict(raw, &tokens);
     if (status != SBSV_OK) {
-        free(subtype);
         return status;
     }
 
-    out_value->type = SBSV_VALUE_LIST;
-    out_value->data.list.count = list_tokens.count;
-    out_value->data.list.items = (sbsv_value*)calloc(list_tokens.count, sizeof(sbsv_value));
-    if (list_tokens.count > 0 && out_value->data.list.items == NULL) {
-        free(subtype);
-        sbsv_free_token_list(&list_tokens);
+    sbsv_value* items = (sbsv_value*)calloc(tokens.count, sizeof(sbsv_value));
+    if (tokens.count != 0 && items == NULL) {
+        sbsv_free_token_list(&tokens);
         return SBSV_ERR_ALLOC;
     }
-
-    for (i = 0; i < list_tokens.count; ++i) {
-        sbsv_value_init(&out_value->data.list.items[i]);
-        status = sbsv_parse_value(parser, subtype, list_tokens.items[i], &out_value->data.list.items[i]);
+    out_value->type = SBSV_VALUE_LIST;
+    out_value->data.list.count = tokens.count;
+    out_value->data.list.items = items;
+    for (i = 0; i < tokens.count; ++i) {
+        status = sbsv_parse_value(parser, type, depth - 1, tokens.items[i], &items[i]);
         if (status != SBSV_OK) {
-            free(subtype);
-            sbsv_free_token_list(&list_tokens);
             sbsv_value_clear(out_value);
-            return status;
+            break;
         }
     }
+    sbsv_free_token_list(&tokens);
+    return status;
+}
 
-    free(subtype);
-    sbsv_free_token_list(&list_tokens);
+/* Parse the magnitude as unsigned so LLONG_MIN and the full hex range fit.
+ * After overflow, keep validating digits before retaining the original text. */
+static sbsv_status sbsv_parse_integer(
+    sbsv_parser* parser, int hex, const char* value, sbsv_value* out
+) {
+    const char* p = value;
+    unsigned long long magnitude = 0;
+    int negative, overflow = 0;
+
+    while (sbsv_is_space_char(*p)) {
+        ++p;
+    }
+    negative = *p == '-';
+    if (negative || *p == '+') {
+        ++p;
+    }
+    if (hex && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    }
+    if (*p == '\0') {
+        goto invalid;
+    }
+    if (hex) {
+        for (; *p != '\0'; ++p) {
+            unsigned digit = (unsigned char)*p - '0';
+            if (digit > 9) {
+                digit = ((unsigned char)*p | 32u) - 'a';
+                if (digit > 5) {
+                    goto invalid;
+                }
+                digit += 10;
+            }
+            overflow |= magnitude > ULLONG_MAX / 16;
+            magnitude = magnitude * 16 + digit;
+        }
+    } else {
+        for (; *p != '\0'; ++p) {
+            unsigned digit = (unsigned char)*p - '0';
+            if (digit > 9) {
+                goto invalid;
+            }
+            overflow |= magnitude > ULLONG_MAX / 10
+                || (magnitude == ULLONG_MAX / 10 && digit > ULLONG_MAX % 10);
+            magnitude = magnitude * 10 + digit;
+        }
+    }
+    if (overflow || (negative && magnitude > (unsigned long long)LLONG_MAX + 1)
+        || (!negative && !hex && magnitude > LLONG_MAX)) {
+        out->type = hex ? SBSV_VALUE_BIG_HEX : SBSV_VALUE_BIG_INT;
+    } else if (!negative && magnitude > LLONG_MAX) {
+        out->type = SBSV_VALUE_UINT;
+        out->data.uint_value = magnitude;
+    } else {
+        out->type = SBSV_VALUE_INT;
+        if (magnitude > LLONG_MAX) {
+            out->data.int_value = LLONG_MIN;
+        } else {
+            out->data.int_value = negative ? -(long long)magnitude : (long long)magnitude;
+        }
+    }
     return SBSV_OK;
+
+invalid:
+    sbsv_parser_set_error(parser, "Invalid %s value: %s", hex ? "hex" : "int", value);
+    return SBSV_ERR_INVALID_ARG;
 }
 
 static sbsv_status sbsv_parse_value(
     sbsv_parser* parser,
-    const char* type_name,
+    const sbsv_field_type* type,
+    size_t depth,
     const char* raw,
     sbsv_value* out_value
 ) {
@@ -1966,8 +1453,8 @@ static sbsv_status sbsv_parse_value(
     const char* value = raw;
     int needs_unescape;
 
-    if (strncmp(type_name, "list[", 5) == 0) {
-        return sbsv_parse_list_value(parser, type_name, raw, out_value);
+    if (depth != 0) {
+        return sbsv_parse_list_value(parser, type, depth, raw, out_value);
     }
 
     needs_unescape = raw[0] == '"' || strchr(raw, '\\') != NULL;
@@ -1979,76 +1466,17 @@ static sbsv_status sbsv_parse_value(
         value = decoded;
     }
 
-    if (strcmp(type_name, "int") == 0) {
-        long long parsed;
-        errno = 0;
-        parsed = strtoll(value, &end_ptr, 10);
-        if (errno == ERANGE && *end_ptr == '\0') {
-            char* big_int = decoded;
-            if (big_int == NULL) {
-                big_int = sbsv_strdup_local(value);
-                if (big_int == NULL) {
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-            out_value->type = SBSV_VALUE_BIG_INT;
-            out_value->data.string_value = big_int;
-            return SBSV_OK;
+    if (type->kind == FIELD_INT || type->kind == FIELD_HEX) {
+        sbsv_status status = sbsv_parse_integer(parser, type->kind == FIELD_HEX, value, out_value);
+        if (status == SBSV_OK && (out_value->type == SBSV_VALUE_BIG_INT || out_value->type == SBSV_VALUE_BIG_HEX)) {
+            out_value->data.string_value = decoded != NULL ? decoded : sbsv_strdup_local(value);
+            return out_value->data.string_value == NULL ? SBSV_ERR_ALLOC : SBSV_OK;
         }
-        if (errno != 0 || *end_ptr != '\0') {
-            sbsv_parser_set_error(parser, "Invalid int value: %s", value);
-            free(decoded);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        out_value->type = SBSV_VALUE_INT;
-        out_value->data.int_value = parsed;
         free(decoded);
-        return SBSV_OK;
+        return status;
     }
 
-    if (strcmp(type_name, "hex") == 0) {
-        unsigned long long parsed;
-        errno = 0;
-        if (value[0] == '-') {
-            long long signed_parsed = strtoll(value, &end_ptr, 16);
-            if (errno == 0 && end_ptr != value && *end_ptr == '\0') {
-                out_value->type = SBSV_VALUE_INT;
-                out_value->data.int_value = signed_parsed;
-                free(decoded);
-                return SBSV_OK;
-            }
-        } else {
-            parsed = strtoull(value, &end_ptr, 16);
-            if (errno == 0 && end_ptr != value && *end_ptr == '\0') {
-                if (parsed <= (unsigned long long)LLONG_MAX) {
-                    out_value->type = SBSV_VALUE_INT;
-                    out_value->data.int_value = (long long)parsed;
-                } else {
-                    out_value->type = SBSV_VALUE_UINT;
-                    out_value->data.uint_value = parsed;
-                }
-                free(decoded);
-                return SBSV_OK;
-            }
-        }
-        if (errno == ERANGE && end_ptr != value && *end_ptr == '\0') {
-            char* big_hex = decoded;
-            if (big_hex == NULL) {
-                big_hex = sbsv_strdup_local(value);
-                if (big_hex == NULL) {
-                    return SBSV_ERR_ALLOC;
-                }
-            }
-            out_value->type = SBSV_VALUE_BIG_HEX;
-            out_value->data.string_value = big_hex;
-            return SBSV_OK;
-        }
-        sbsv_parser_set_error(parser, "Invalid hex value: %s", value);
-        free(decoded);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    if (strcmp(type_name, "float") == 0) {
+    if (type->kind == FIELD_FLOAT) {
         double parsed;
         if (!sbsv_float_syntax_supported(value)) {
             sbsv_parser_set_error(parser, "Invalid float value: %s", value);
@@ -2068,7 +1496,7 @@ static sbsv_status sbsv_parse_value(
         return SBSV_OK;
     }
 
-    if (strcmp(type_name, "str") == 0) {
+    if (type->kind == FIELD_STR) {
         if (decoded != NULL) {
             out_value->type = SBSV_VALUE_STRING;
             out_value->data.string_value = decoded;
@@ -2077,7 +1505,7 @@ static sbsv_status sbsv_parse_value(
         return sbsv_value_set_string(out_value, value);
     }
 
-    if (strcmp(type_name, "bool") == 0) {
+    if (type->kind == FIELD_BOOL) {
         int bool_value;
         if (!sbsv_parse_bool(value, &bool_value)) {
             sbsv_parser_set_error(parser, "Invalid boolean value: %s", value);
@@ -2090,20 +1518,8 @@ static sbsv_status sbsv_parse_value(
         return SBSV_OK;
     }
 
-    if (strcmp(type_name, "null") == 0) {
-        char lowered[8];
-        size_t len = strlen(value);
-        size_t i;
-        if (len >= sizeof(lowered)) {
-            sbsv_parser_set_error(parser, "Invalid null value: %s", value);
-            free(decoded);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        for (i = 0; i < len; ++i) {
-            lowered[i] = (char)tolower((unsigned char)value[i]);
-        }
-        lowered[len] = '\0';
-        if (strcmp(lowered, "null") != 0) {
+    if (type->kind == FIELD_NULL) {
+        if (!sbsv_ascii_equal_case(value, "null")) {
             sbsv_parser_set_error(parser, "Invalid null value: %s", value);
             free(decoded);
             return SBSV_ERR_INVALID_ARG;
@@ -2113,174 +1529,72 @@ static sbsv_status sbsv_parse_value(
         return SBSV_OK;
     }
 
-    custom = sbsv_find_custom_type(parser, type_name);
-    if (custom != NULL) {
-        sbsv_status status = custom->converter(value, out_value, custom->user_data);
-        free(decoded);
-        return status;
-    }
-
-    sbsv_parser_set_error(parser, "Unsupported type: %s", type_name);
+    custom = &parser->custom_types[type->custom_index];
+    sbsv_status status = custom->converter(value, out_value, custom->user_data);
     free(decoded);
-    return SBSV_ERR_INVALID_ARG;
+    return status;
 }
 
-static sbsv_status sbsv_preprocess_line(
-    sbsv_parser* parser,
-    const sbsv_schema* matched_schema,
-    const char* line,
-    sbsv_preprocessed_line* out_line
+/* Reject an unregistered root without copying or scanning its body. */
+static const sbsv_schema_entry* sbsv_lookup_root(
+    const sbsv_parser* parser, const char* line, size_t length
 ) {
-    size_t i;
-    size_t start_index = 0;
-    int may_have_sub_schema = 1;
-    sbsv_status status;
-
-    out_line->schema_name = NULL;
-    out_line->tokens.items = NULL;
-    out_line->tokens.count = 0;
-    out_line->tokens.allocation = NULL;
-    out_line->data_tokens = NULL;
-    out_line->data_count = 0;
-    out_line->data_capacity = 0;
-    out_line->data_tokens_borrowed = 0;
-    out_line->ignored_fields = NULL;
-    out_line->ignored_field_count = 0;
-    out_line->ignored_field_capacity = 0;
-
-#define tokens (out_line->tokens)
-    status = sbsv_tokenize_line_strict(line, &tokens);
-    if (status != SBSV_OK) {
-        return status;
+    const char* start = (const char*)memchr(line, '[', length);
+    const char* end;
+    if (start == NULL) {
+        return NULL;
     }
-
-    if (parser != NULL && parser->ignored_prefix_count > 0) {
-        if (tokens.count < parser->ignored_prefix_count) {
-            sbsv_parser_set_error(parser, "Invalid data: expected at least %zu ignored prefix fields, got %zu", parser->ignored_prefix_count, tokens.count);
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        for (i = 0; i < parser->ignored_prefix_count; ++i) {
-            sbsv_ignore_prefix_token* prefix_token = &parser->ignored_prefix[i];
-            if (!prefix_token->is_capture) {
-                if (strcmp(tokens.items[i], prefix_token->literal) != 0) {
-                    sbsv_parser_set_error(parser, "Invalid ignored prefix token [%s]: expected [%s]", tokens.items[i], prefix_token->literal);
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_INVALID_ARG;
-                }
-                continue;
-            }
-
-            if (parser->save_ignored_prefix) {
-                sbsv_field saved;
-                memset(&saved, 0, sizeof(saved));
-                saved.name_with_tag = prefix_token->capture.name_with_tag;
-                saved.name = prefix_token->capture.name;
-                sbsv_value_init(&saved.value);
-                status = sbsv_parse_value(parser, prefix_token->capture.type_name, tokens.items[i], &saved.value);
-                if (status != SBSV_OK) {
-                    sbsv_value_clear(&saved.value);
-                    sbsv_free_token_list(&tokens);
-                    return status;
-                }
-                status = sbsv_grow_array((void**)&out_line->ignored_fields, sizeof(sbsv_field), &out_line->ignored_field_capacity, out_line->ignored_field_count + 1);
-                if (status != SBSV_OK) {
-                    sbsv_value_clear(&saved.value);
-                    sbsv_free_token_list(&tokens);
-                    return status;
-                }
-                out_line->ignored_fields[out_line->ignored_field_count] = saved;
-                out_line->ignored_field_count += 1;
-            }
-        }
-        start_index = parser->ignored_prefix_count;
+    ++start;
+    end = (const char*)memchr(start, ']', (size_t)(line + length - start));
+    if (end == NULL) {
+        return NULL;
     }
-
-    if (matched_schema != NULL) {
-        size_t schema_token_count = 1;
-        const char* cursor;
-        for (cursor = matched_schema->name; *cursor != '\0'; ++cursor) {
-            if (*cursor == '$') {
-                schema_token_count += 1;
-            }
-        }
-        if (tokens.count < start_index + schema_token_count) {
-            sbsv_parser_set_error(
-                parser,
-                "Invalid data: expected %zu schema tokens, got %zu",
-                schema_token_count,
-                tokens.count - start_index
-            );
-            sbsv_free_token_list(&tokens);
-            return SBSV_ERR_INVALID_ARG;
-        }
-        start_index += schema_token_count;
-        out_line->data_tokens = tokens.items + start_index;
-        out_line->data_count = tokens.count - start_index;
-        out_line->data_tokens_borrowed = 1;
-        return SBSV_OK;
+    while (start < end && sbsv_is_space_char(*start)) {
+        ++start;
     }
-
-    for (i = start_index; i < tokens.count; ++i) {
-        const char* token = tokens.items[i];
-        size_t token_len = strlen(token);
-
-        if (
-            token_len > 0
-            && !sbsv_token_view_has_value(token, token_len)
-            && may_have_sub_schema
-        ) {
-            if (out_line->schema_name == NULL) {
-                out_line->schema_name = sbsv_strdup_local(token);
-                if (out_line->schema_name == NULL) {
-                    sbsv_free_token_list(&tokens);
-                    return SBSV_ERR_ALLOC;
-                }
-            } else {
-                sbsv_status append_status = sbsv_parser_add_schema_name_suffix(
-                    &out_line->schema_name,
-                    token
-                );
-                if (append_status != SBSV_OK) {
-                    sbsv_free_token_list(&tokens);
-                    return append_status;
-                }
-            }
-        } else {
-            sbsv_status grow_status;
-            may_have_sub_schema = 0;
-
-            grow_status = sbsv_grow_array((void**)&out_line->data_tokens, sizeof(char*), &out_line->data_capacity, out_line->data_count + 1);
-            if (grow_status != SBSV_OK) {
-                sbsv_free_token_list(&tokens);
-                return grow_status;
-            }
-
-            out_line->data_tokens[out_line->data_count] = tokens.items[i];
-            out_line->data_count += 1;
-        }
+    while (end > start && sbsv_is_space_char(end[-1])) {
+        --end;
     }
-
-    return SBSV_OK;
+    if (memchr(start, '$', (size_t)(end - start)) != NULL) {
+        return NULL;
+    }
+    return sbsv_lookup(parser, start, (size_t)(end - start));
 }
-#undef tokens
 
-static void sbsv_preprocessed_line_free(sbsv_preprocessed_line* pre) {
+/* Join only the leading, valueless tokens. A delimiter needs less space
+ * than the two brackets it replaces, so the result fits in the token buffer. */
+static const sbsv_schema_entry* sbsv_match_header(
+    const sbsv_parser* parser, const sbsv_token_buffer* tokens,
+    const sbsv_schema_entry* root, size_t* body, const char** name
+) {
+    size_t start = parser->ignored_prefix_count;
+    size_t length = 0;
+    char* joined = NULL;
     size_t i;
-    if (pre == NULL) {
-        return;
+
+    for (i = start; i < tokens->count; ++i) {
+        char* token = tokens->items[i];
+        size_t key_length = sbsv_key_length(token);
+        if (token[key_length] != '\0' || key_length == 0) {
+            break;
+        }
+        if (i == start) {
+            joined = token;
+        } else {
+            joined[length++] = '$';
+            memmove(joined + length, token, key_length + 1);
+        }
+        length += key_length;
     }
-    free(pre->schema_name);
-    sbsv_free_token_list(&pre->tokens);
-    if (!pre->data_tokens_borrowed) {
-        free(pre->data_tokens);
+    *body = i;
+    *name = joined;
+    if (joined == NULL) {
+        return NULL;
     }
-    for (i = 0; i < pre->ignored_field_count; ++i) {
-        sbsv_value_clear(&pre->ignored_fields[i].value);
+    if (root != NULL && i == start + 1) {
+        return root;
     }
-    free(pre->ignored_fields);
-    memset(pre, 0, sizeof(*pre));
+    return sbsv_lookup(parser, joined, length);
 }
 
 static sbsv_status sbsv_group_add_range(sbsv_group* group, sbsv_index_range range) {
@@ -2299,10 +1613,7 @@ static sbsv_status sbsv_parser_append_row(sbsv_parser* parser, sbsv_schema* sche
     size_t i;
     sbsv_status status;
 
-    if (schema < parser->schemas || schema >= parser->schemas + parser->schema_count) {
-        return SBSV_ERR_INVALID_ARG;
-    }
-    schema_index = (size_t)(schema - parser->schemas);
+    schema_index = schema->index;
 
     row->id = current_id;
     status = sbsv_schema_push_row(schema, row);
@@ -2333,6 +1644,8 @@ static sbsv_status sbsv_parser_append_row(sbsv_parser* parser, sbsv_schema* sche
             }
             status = sbsv_group_add_range(group, range);
             if (status != SBSV_OK) {
+                --parser->row_count;
+                --schema->row_count;
                 return status;
             }
             group->start_index = -1;
@@ -2349,329 +1662,236 @@ static sbsv_status sbsv_parser_append_row(sbsv_parser* parser, sbsv_schema* sche
     return SBSV_OK;
 }
 
-static void sbsv_split_token_view(
-    const char* token,
-    const char** out_key,
-    size_t* out_key_len,
-    const char** out_value
+/* The usual key is already in schema order. Only split and unescape a
+ * mismatching key if it might be an encoded spelling of the expected name. */
+static sbsv_status sbsv_match_field(
+    char* token, const sbsv_schema_field* field, const char** value
 ) {
-    const char* cursor = token;
-
-    while (*cursor != '\0' && !sbsv_is_space_char(*cursor)) {
-        cursor += 1;
+    size_t length = field->name_length;
+    if (strncmp(token, field->name, length) != 0
+        || (token[length] != '\0' && !sbsv_is_space_char(token[length]))) {
+        char* decoded = NULL;
+        char delimiter;
+        int matches;
+        sbsv_status status;
+        length = sbsv_key_length(token);
+        if (token[0] != '"' && memchr(token, '\\', length) == NULL) {
+            return SBSV_OK;
+        }
+        delimiter = token[length];
+        token[length] = '\0';
+        status = sbsv_unescape_str(token, &decoded);
+        token[length] = delimiter;
+        if (status != SBSV_OK) {
+            return status;
+        }
+        matches = strcmp(field->name, decoded) == 0;
+        free(decoded);
+        if (!matches) {
+            return SBSV_OK;
+        }
     }
-    *out_key = token;
-    *out_key_len = (size_t)(cursor - token);
-    while (*cursor != '\0' && sbsv_is_space_char(*cursor)) {
-        cursor += 1;
+    token += length;
+    while (sbsv_is_space_char(*token)) {
+        ++token;
     }
-    *out_value = cursor;
-}
-
-static int sbsv_token_key_matches(
-    const char* key,
-    size_t key_len,
-    const char* expected
-) {
-    char* encoded;
-    char* decoded = NULL;
-    int matches;
-
-    if (
-        (key_len == 0 || key[0] != '"')
-        && memchr(key, '\\', key_len) == NULL
-    ) {
-        return strlen(expected) == key_len && memcmp(expected, key, key_len) == 0;
-    }
-
-    encoded = (char*)malloc(key_len + 1);
-    if (encoded == NULL) {
-        return -1;
-    }
-    memcpy(encoded, key, key_len);
-    encoded[key_len] = '\0';
-    if (sbsv_unescape_str(encoded, &decoded) != SBSV_OK) {
-        free(encoded);
-        return -1;
-    }
-    matches = strcmp(expected, decoded) == 0;
-    free(decoded);
-    free(encoded);
-    return matches;
+    *value = token;
+    return SBSV_OK;
 }
 
 static sbsv_status sbsv_parse_row_for_schema(
     sbsv_parser* parser,
-    sbsv_schema* schema,
+    const sbsv_schema* schema,
     char** tokens,
     size_t token_count,
+    size_t start,
     sbsv_row** out_row
 ) {
+    sbsv_row_storage* storage;
     sbsv_row* row;
-    size_t field_index;
-    size_t queue_index = 0;
+    sbsv_field* dest;
+    size_t i;
+    size_t field_count = parser->saved_field_count + schema->field_count;
+    sbsv_status status = SBSV_OK;
 
-    if (token_count < schema->field_count) {
-        sbsv_parser_set_error(parser, "Invalid data: expected at least %zu fields, got %zu", schema->field_count, token_count);
+    if (token_count - start < schema->field_count) {
+        sbsv_parser_set_error(parser, "Invalid data: expected at least %zu fields, got %zu", schema->field_count, token_count - start);
         return SBSV_ERR_INVALID_ARG;
     }
-
-    row = (sbsv_row*)calloc(1, sizeof(sbsv_row));
-    if (row == NULL) {
+    if (field_count > (SIZE_MAX - sizeof(*storage)) / sizeof(sbsv_field)) {
         return SBSV_ERR_ALLOC;
     }
+    storage = (sbsv_row_storage*)calloc(1, sizeof(*storage) + field_count * sizeof(sbsv_field));
+    if (storage == NULL) {
+        return SBSV_ERR_ALLOC;
+    }
+    storage->schema_index = schema->index;
+    row = &storage->row;
+    row->id = (size_t)-1;
     row->schema_name = schema->name;
-    row->field_count = schema->field_count;
-    row->fields = (sbsv_field*)calloc(schema->field_count, sizeof(sbsv_field));
-    if (row->fields == NULL) {
-        free(row);
-        return SBSV_ERR_ALLOC;
+    row->field_count = field_count;
+    row->fields = storage->fields;
+    dest = row->fields;
+
+    for (i = 0; i < parser->ignored_prefix_count; ++i) {
+        const sbsv_ignore_prefix_token* prefix = &parser->ignored_prefix[i];
+        if (!prefix->is_capture) {
+            if (strcmp(tokens[i], prefix->literal) != 0) {
+                sbsv_parser_set_error(parser, "Invalid ignored prefix token [%s]: expected [%s]", tokens[i], prefix->literal);
+                status = SBSV_ERR_INVALID_ARG;
+                goto fail;
+            }
+        } else if (parser->saved_field_count != 0) {
+            dest->name = prefix->capture.name;
+            dest->name_with_tag = prefix->capture.name_with_tag;
+            const sbsv_field_type* type = &prefix->capture.type;
+            status = sbsv_parse_value(parser, type, type->list_depth, tokens[i], &dest->value);
+            if (status != SBSV_OK) {
+                goto fail;
+            }
+            ++dest;
+        }
     }
 
-    for (field_index = 0; field_index < schema->field_count; ++field_index) {
-        sbsv_schema_field* field = &schema->fields[field_index];
-        int matched = 0;
+    for (i = 0; i < schema->field_count; ++i, ++dest) {
+        const sbsv_schema_field* field = &schema->fields[i];
+        const char* value = NULL;
+        dest->name_with_tag = field->name_with_tag;
+        dest->name = field->name;
 
-        row->fields[field_index].name_with_tag = field->name_with_tag;
-        row->fields[field_index].name = field->name;
-        sbsv_value_init(&row->fields[field_index].value);
-
-        while (queue_index < token_count) {
-            const char* key;
-            const char* value;
-            size_t key_len;
-            int key_matches;
-            sbsv_status convert_status;
-
-            sbsv_split_token_view(
-                tokens[queue_index],
-                &key,
-                &key_len,
-                &value
-            );
-            queue_index += 1;
-
-            if (key_len == 0) {
-                sbsv_parser_set_error(parser, "Invalid data %s: empty name", tokens[queue_index - 1]);
-                sbsv_row_free(row);
-                return SBSV_ERR_INVALID_ARG;
+        while (start < token_count && value == NULL) {
+            char* token = tokens[start++];
+            if (*token == '\0') {
+                sbsv_parser_set_error(parser, "Invalid data: empty name");
+                status = SBSV_ERR_INVALID_ARG;
+                goto fail;
             }
-
-            key_matches = sbsv_token_key_matches(key, key_len, field->name);
-            if (key_matches < 0) {
-                sbsv_row_free(row);
-                return SBSV_ERR_ALLOC;
+            status = sbsv_match_field(token, field, &value);
+            if (status != SBSV_OK) {
+                sbsv_parser_set_error(parser, "Invalid field name in [%s]", token);
+                goto fail;
             }
-            if (!key_matches) {
-                continue;
-            }
-
-            if (*value == '\0' && field->nullable) {
-                row->fields[field_index].value.type = SBSV_VALUE_NULL;
-                matched = 1;
-                break;
-            }
-
-            if (*value == '\0' && !field->nullable) {
-                sbsv_parser_set_error(parser, "Invalid data token [%s]: empty value for non-nullable key '%s'", tokens[queue_index - 1], field->name);
-                sbsv_row_free(row);
-                return SBSV_ERR_INVALID_ARG;
-            }
-
-            convert_status = sbsv_parse_value(parser, field->type_name, value, &row->fields[field_index].value);
-            if (convert_status != SBSV_OK) {
-                const char* detail = parser->last_error ? parser->last_error : "conversion failed";
-                char* detail_copy = sbsv_strdup_local(detail);
-                if (detail_copy != NULL) {
-                    sbsv_parser_set_error(
-                        parser,
-                        "Invalid value for key '%s' as type '%s': '%s' (%s)",
-                        field->name,
-                        field->type_name,
-                        value,
-                        detail_copy
-                    );
-                    free(detail_copy);
-                }
-                sbsv_row_free(row);
-                return convert_status;
-            }
-            matched = 1;
-            break;
         }
-
-        if (!matched) {
+        if (value == NULL) {
             sbsv_parser_set_error(parser, "Invalid data: missing key '%s'", field->name);
-            sbsv_row_free(row);
+            status = SBSV_ERR_INVALID_ARG;
+            goto fail;
+        }
+        if (*value == '\0') {
+            if (field->nullable) {
+                continue; /* zero-initialized SBSV_VALUE_NULL */
+            }
+            sbsv_parser_set_error(parser, "Invalid data token [%s]: empty value for non-nullable key '%s'", tokens[start - 1], field->name);
+            status = SBSV_ERR_INVALID_ARG;
+            goto fail;
+        }
+        status = sbsv_parse_value(parser, &field->type, field->type.list_depth, value, &dest->value);
+        if (status != SBSV_OK) {
+            sbsv_parser_set_error(
+                parser, "Invalid value for key '%s' as type '%s': '%s' (%s)",
+                field->name, field->type_name, value,
+                parser->last_error ? parser->last_error : "conversion failed"
+            );
+            goto fail;
+        }
+    }
+    *out_row = row;
+    return SBSV_OK;
+
+fail:
+    sbsv_row_free(row);
+    return status;
+}
+
+sbsv_status sbsv_parse_line_buffer(
+    sbsv_parser* parser, const char* line, size_t length, size_t line_number,
+    sbsv_token_buffer* tokens, sbsv_row** detached
+) {
+    const sbsv_schema_entry* root = NULL;
+    const sbsv_schema_entry* entry;
+    const char* name;
+    sbsv_schema* schema;
+    sbsv_row* row;
+    size_t body;
+    int width;
+    sbsv_status status;
+
+    while (length != 0 && sbsv_is_space_char(*line)) {
+        ++line;
+        --length;
+    }
+    if (length == 0 || *line == '#') {
+        return SBSV_OK;
+    }
+    if (parser->ignore_unknown && parser->ignored_prefix_count == 0) {
+        root = sbsv_lookup_root(parser, line, length);
+        if (root == NULL) {
+            return SBSV_OK;
+        }
+    }
+
+    status = sbsv_scan_tokens(line, length, 1, tokens);
+    if (status == SBSV_ERR_ALLOC) {
+        return status;
+    }
+    entry = sbsv_match_header(parser, tokens, root, &body, &name);
+    width = length > INT_MAX ? INT_MAX : (int)length;
+    if (entry == NULL || entry->name[entry->length] != '\0') {
+        if (parser->ignore_unknown) {
+            /* A partial name after a registered prefix may be a broken
+             * known sub-schema. An unknown completed header is skippable. */
+            if (entry == NULL || body != tokens->count || tokens->partial == NULL) {
+                return SBSV_OK;
+            }
+            sbsv_trim_inplace(tokens->partial);
+            if (tokens->partial[sbsv_key_length(tokens->partial)] != '\0') {
+                return SBSV_OK;
+            }
+        } else if (status == SBSV_OK) {
+            const char* unknown = name ? name : "<missing>";
+            sbsv_parser_set_error(parser, "Parse error (line=%zu, schema=%s, input='%.*s'): Unknown schema '%s'", line_number, unknown, width, line, unknown);
             return SBSV_ERR_INVALID_ARG;
         }
     }
-
-    *out_row = row;
-    return SBSV_OK;
-}
-
-static sbsv_status sbsv_row_prepend_fields(sbsv_row* row, sbsv_preprocessed_line* pre) {
-    sbsv_field* merged;
-
-    if (row == NULL || pre == NULL || pre->ignored_field_count == 0) {
+    if (status != SBSV_OK) {
+        sbsv_parser_set_error(parser, "Parse error (line=%zu, input='%.*s'): invalid bracket or quote", line_number, width, line);
+        return status;
+    }
+    schema = &parser->schemas[entry->index];
+    status = sbsv_parse_row_for_schema(parser, schema, tokens->items, tokens->count, body, &row);
+    if (status != SBSV_OK) {
+        sbsv_parser_set_error(
+            parser, "Parse error (line=%zu, schema=%s, input='%.*s'): %s",
+            line_number, schema->name, width, line, parser->last_error ? parser->last_error : "parse error"
+        );
+        return status;
+    }
+    if (detached != NULL) {
+        *detached = row;
         return SBSV_OK;
     }
-
-    merged = (sbsv_field*)calloc(row->field_count + pre->ignored_field_count, sizeof(sbsv_field));
-    if (merged == NULL) {
-        return SBSV_ERR_ALLOC;
+    status = sbsv_parser_append_row(parser, schema, row);
+    if (status != SBSV_OK) {
+        sbsv_row_free(row);
     }
-
-    memcpy(merged, pre->ignored_fields, sizeof(sbsv_field) * pre->ignored_field_count);
-    memcpy(merged + pre->ignored_field_count, row->fields, sizeof(sbsv_field) * row->field_count);
-    free(row->fields);
-    row->fields = merged;
-    row->field_count += pre->ignored_field_count;
-    free(pre->ignored_fields);
-    pre->ignored_fields = NULL;
-    pre->ignored_field_count = 0;
-    pre->ignored_field_capacity = 0;
-    return SBSV_OK;
+    return status;
 }
 
-static sbsv_status sbsv_parser_parse_line_internal(sbsv_parser* parser, const char* line, size_t line_number, int append, sbsv_row** out_row) {
-    const char* content;
-    const char* stripped;
-    sbsv_preprocessed_line pre;
-    sbsv_schema* schema = NULL;
-    sbsv_row* row = NULL;
+static sbsv_status sbsv_parser_parse_line_internal(
+    sbsv_parser* parser, const char* line, size_t line_number, sbsv_row** detached
+) {
+    sbsv_token_buffer tokens = {0};
     sbsv_status status;
-
-    if (out_row != NULL) {
-        *out_row = NULL;
-    }
-
     if (parser == NULL || line == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
-    content = line;
-    while (sbsv_is_space_char(*content)) {
-        content += 1;
-    }
-    if (*content == '\0' || *content == '#') {
-        return SBSV_OK;
-    }
-    if (parser->ignore_unknown) {
-        sbsv_schema_prefix_scan scan;
-        if (!sbsv_schema_root_may_match(parser, content)) {
-            return SBSV_OK;
-        }
-        status = sbsv_scan_schema_name_prefix(parser, content, &scan);
-        if (status != SBSV_OK) {
-            return status;
-        }
-        schema = sbsv_find_schema(parser, scan.schema_name);
-        if (
-            schema == NULL
-            && !sbsv_schema_name_may_match(
-                parser,
-                scan.schema_name,
-                scan.ambiguous_sub_schema
-            )
-        ) {
-            sbsv_schema_prefix_scan_free(&scan);
-            return SBSV_OK;
-        }
-        sbsv_schema_prefix_scan_free(&scan);
-    }
-
-    stripped = content;
-    status = sbsv_preprocess_line(parser, schema, stripped, &pre);
-    if (status != SBSV_OK) {
-        if (parser->ignore_unknown) {
-            sbsv_schema_prefix_scan scan;
-            sbsv_status scan_status = sbsv_scan_schema_name_prefix(parser, stripped, &scan);
-            if (scan_status != SBSV_OK) {
-                sbsv_preprocessed_line_free(&pre);
-                return scan_status;
-            }
-            if (!sbsv_schema_name_may_match(parser, scan.schema_name, scan.ambiguous_sub_schema)) {
-                sbsv_schema_prefix_scan_free(&scan);
-                sbsv_preprocessed_line_free(&pre);
-                return SBSV_OK;
-            }
-            sbsv_schema_prefix_scan_free(&scan);
-        }
-        const char* detail = parser->last_error ? parser->last_error : "parse error";
-        char* detail_copy = sbsv_strdup_local(detail);
-        if (detail_copy != NULL) {
-            sbsv_parser_set_error(parser, "Parse error (line=%zu, input='%s'): %s", line_number, stripped, detail_copy);
-            free(detail_copy);
-        }
-        sbsv_preprocessed_line_free(&pre);
-        return status;
-    }
-
-    if (schema == NULL) {
-        if (pre.schema_name == NULL) {
-            if (parser->ignore_unknown) {
-                sbsv_preprocessed_line_free(&pre);
-                return SBSV_OK;
-            }
-            sbsv_parser_set_error(parser, "Parse error (line=%zu, schema=<missing>, input='%s'): Unknown schema '<missing>'", line_number, stripped);
-            sbsv_preprocessed_line_free(&pre);
-            return SBSV_ERR_INVALID_ARG;
-        }
-
-        schema = sbsv_find_schema(parser, pre.schema_name);
-        if (schema == NULL) {
-            if (parser->ignore_unknown) {
-                sbsv_preprocessed_line_free(&pre);
-                return SBSV_OK;
-            }
-            sbsv_parser_set_error(parser, "Parse error (line=%zu, schema=%s, input='%s'): Unknown schema '%s'", line_number, pre.schema_name, stripped, pre.schema_name);
-            sbsv_preprocessed_line_free(&pre);
-            return SBSV_ERR_INVALID_ARG;
-        }
-    }
-
-    status = sbsv_parse_row_for_schema(parser, schema, pre.data_tokens, pre.data_count, &row);
-    if (status != SBSV_OK) {
-        const char* detail = parser->last_error ? parser->last_error : "parse error";
-        char* detail_copy = sbsv_strdup_local(detail);
-        if (detail_copy != NULL) {
-            sbsv_parser_set_error(parser, "Parse error (line=%zu, schema=%s, input='%s'): %s", line_number, schema->name, stripped, detail_copy);
-            free(detail_copy);
-        } else {
-            sbsv_parser_set_error(parser, "Parse error (line=%zu, schema=%s, input='%s'): parse error", line_number, schema->name, stripped);
-        }
-        sbsv_preprocessed_line_free(&pre);
-        return status;
-    }
-
-    status = sbsv_row_prepend_fields(row, &pre);
-    if (status != SBSV_OK) {
-        sbsv_row_free(row);
-        sbsv_preprocessed_line_free(&pre);
-        return status;
-    }
-
-    if (append) {
-        status = sbsv_parser_append_row(parser, schema, row);
-        if (status != SBSV_OK) {
-            sbsv_row_free(row);
-        }
-    } else {
-        row->id = (size_t)-1;
-        row->schema_name = schema->name;
-        if (out_row != NULL) {
-            *out_row = row;
-        }
-    }
-
-    sbsv_preprocessed_line_free(&pre);
+    status = sbsv_parse_line_buffer(parser, line, strlen(line), line_number, &tokens, detached);
+    free(tokens.items);
     return status;
 }
 
 sbsv_status sbsv_parser_parse_line(sbsv_parser* parser, const char* line, size_t line_number) {
-    return sbsv_parser_parse_line_internal(parser, line, line_number, 1, NULL);
+    return sbsv_parser_parse_line_internal(parser, line, line_number, NULL);
 }
 
 sbsv_status sbsv_parser_parse_line_detached(
@@ -2683,7 +1903,8 @@ sbsv_status sbsv_parser_parse_line_detached(
     if (out_row == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-    return sbsv_parser_parse_line_internal(parser, line, line_number, 0, out_row);
+    *out_row = NULL;
+    return sbsv_parser_parse_line_internal(parser, line, line_number, out_row);
 }
 
 sbsv_status sbsv_parser_finish(sbsv_parser* parser) {
@@ -2708,131 +1929,94 @@ sbsv_status sbsv_parser_finish(sbsv_parser* parser) {
     return SBSV_OK;
 }
 
+static sbsv_status sbsv_read_line(sbsv_parser* parser, sbsv_reader* reader, sbsv_row** detached) {
+    const char* line = reader->cursor;
+    const char* end = strchr(line, '\n');
+    size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
+    reader->cursor = end == NULL ? line + length : end + 1;
+    return sbsv_parse_line_buffer(parser, line, length, ++reader->line_number, &reader->tokens, detached);
+}
+
+sbsv_status sbsv_read_batch(
+    sbsv_parser* parser, sbsv_reader* reader, sbsv_row_batch* batch, size_t limit
+) {
+    while (*reader->cursor != '\0' && batch->count < limit) {
+        sbsv_row* row = NULL;
+        sbsv_status status = sbsv_read_line(parser, reader, &row);
+        if (status != SBSV_OK) {
+            return status;
+        }
+        if (row != NULL) {
+            status = sbsv_grow_array((void**)&batch->rows, sizeof(*batch->rows), &batch->capacity, batch->count + 1);
+            if (status != SBSV_OK) {
+                sbsv_row_free(row);
+                return status;
+            }
+            batch->rows[batch->count++] = row;
+        }
+    }
+    return SBSV_OK;
+}
+
+void sbsv_clear_batch(sbsv_row_batch* batch) {
+    size_t i;
+    for (i = 0; i < batch->count; ++i) {
+        sbsv_row_free(batch->rows[i]);
+    }
+    batch->count = 0;
+}
+
 sbsv_status sbsv_parser_loads(sbsv_parser* parser, const char* content) {
-    const char* cursor;
-    const char* line_start;
-    size_t line_number = 1;
+    sbsv_reader reader = {0};
+    sbsv_status status = SBSV_OK;
 
     if (parser == NULL || content == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
-    cursor = content;
-    line_start = content;
-    size_t prev_line_len = 0;
-    char* line_buffer = NULL;
-    while (1) {
-        if (*cursor == '\n' || *cursor == '\0') {
-            size_t len = (size_t)(cursor - line_start);
-            if (line_buffer == NULL || len > prev_line_len) {
-                char* new_buffer = (char*)realloc(line_buffer, len + 1);
-                if (new_buffer == NULL) {
-                    free(line_buffer);
-                    return SBSV_ERR_ALLOC;
-                }
-                line_buffer = new_buffer;
-                prev_line_len = len;
-            }
-            sbsv_status status;
-            if (line_buffer == NULL) {
-                return SBSV_ERR_ALLOC;
-            }
-            memcpy(line_buffer, line_start, len);
-            line_buffer[len] = '\0';
-
-            status = sbsv_parser_parse_line(parser, line_buffer, line_number);
-            if (status != SBSV_OK) {
-                free(line_buffer);
-                return status;
-            }
-
-            line_number += 1;
-            if (*cursor == '\0') {
-                break;
-            }
-            line_start = cursor + 1;
-        }
-        cursor += 1;
+    reader.cursor = content;
+    while (*reader.cursor != '\0' && status == SBSV_OK) {
+        status = sbsv_read_line(parser, &reader, NULL);
     }
-    if (line_buffer != NULL) {
-        free(line_buffer);
-    }
-
-    return sbsv_parser_finish(parser);
+    free(reader.tokens.items);
+    return status == SBSV_OK ? sbsv_parser_finish(parser) : status;
 }
 
 sbsv_status sbsv_parser_load_file(sbsv_parser* parser, FILE* fp) {
-    char* line_buf;
-    size_t line_len;
-    size_t line_cap;
-    size_t line_number;
-    int ch;
+    sbsv_token_buffer tokens = {0};
+    char* line = NULL;
+    size_t used = 0, capacity = 0, line_number = 1;
+    sbsv_status status = SBSV_OK;
 
     if (parser == NULL || fp == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
-    line_buf = NULL;
-    line_len = 0;
-    line_cap = 0;
-    line_number = 1;
-
-    while ((ch = fgetc(fp)) != EOF) {
-        if (line_len + 1 >= line_cap) {
-            size_t new_cap = (line_cap == 0) ? 128 : (line_cap * 2);
-            char* new_buf = (char*)realloc(line_buf, new_cap);
-            if (new_buf == NULL) {
-                free(line_buf);
-                return SBSV_ERR_ALLOC;
-            }
-            line_buf = new_buf;
-            line_cap = new_cap;
-        }
-
-        if (ch == '\n') {
-            sbsv_status status;
-            line_buf[line_len] = '\0';
-            status = sbsv_parser_parse_line(parser, line_buf, line_number);
-            if (status != SBSV_OK) {
-                free(line_buf);
-                return status;
-            }
-            line_len = 0;
-            line_number += 1;
-            continue;
-        }
-
-        line_buf[line_len] = (char)ch;
-        line_len += 1;
-    }
-
-    if (ferror(fp)) {
-        free(line_buf);
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    if (line_len > 0 || line_number == 1) {
-        sbsv_status status;
-        if (line_len + 1 >= line_cap) {
-            size_t new_cap = (line_cap == 0) ? 2 : (line_cap + 1);
-            char* new_buf = (char*)realloc(line_buf, new_cap);
-            if (new_buf == NULL) {
-                free(line_buf);
-                return SBSV_ERR_ALLOC;
-            }
-            line_buf = new_buf;
-            line_cap = new_cap;
-        }
-        line_buf[line_len] = '\0';
-        status = sbsv_parser_parse_line(parser, line_buf, line_number);
+    for (;;) {
+        size_t available;
+        status = sbsv_grow_array((void**)&line, 1, &capacity, used + 4096);
         if (status != SBSV_OK) {
-            free(line_buf);
-            return status;
+            break;
+        }
+        available = capacity - used;
+        if (fgets(line + used, available > INT_MAX ? INT_MAX : (int)available, fp) == NULL) {
+            if (ferror(fp)) {
+                status = SBSV_ERR_INVALID_ARG;
+            } else if (used != 0) {
+                status = sbsv_parse_line_buffer(parser, line, used, line_number, &tokens, NULL);
+            }
+            break;
+        }
+        used += strlen(line + used);
+        if (used != 0 && line[used - 1] == '\n') {
+            status = sbsv_parse_line_buffer(parser, line, used - 1, line_number++, &tokens, NULL);
+            if (status != SBSV_OK) {
+                break;
+            }
+            used = 0;
         }
     }
-
-    free(line_buf);
-    return sbsv_parser_finish(parser);
+    free(line);
+    free(tokens.items);
+    return status == SBSV_OK ? sbsv_parser_finish(parser) : status;
 }
 
 size_t sbsv_parser_row_count(const sbsv_parser* parser) {
@@ -2850,16 +2034,39 @@ const sbsv_row* sbsv_parser_row_at(const sbsv_parser* parser, size_t index) {
 }
 
 static sbsv_status sbsv_copy_row_refs(sbsv_row* const* rows, size_t count, const sbsv_row*** out_rows) {
-    size_t i;
-    const sbsv_row** copied = (const sbsv_row**)malloc(sizeof(sbsv_row*) * count);
-    if (count > 0 && copied == NULL) {
+    const sbsv_row** copied;
+    *out_rows = NULL;
+    if (count == 0) {
+        return SBSV_OK;
+    }
+    copied = (const sbsv_row**)malloc(sizeof(*copied) * count);
+    if (copied == NULL) {
         return SBSV_ERR_ALLOC;
     }
-    for (i = 0; i < count; ++i) {
-        copied[i] = rows[i];
-    }
+    memcpy(copied, rows, sizeof(*copied) * count);
     *out_rows = copied;
     return SBSV_OK;
+}
+
+typedef struct {
+    sbsv_row* const* next;
+    size_t remaining;
+} sbsv_row_cursor;
+
+static void sbsv_sift_down(sbsv_row_cursor* heap, size_t count, size_t root) {
+    sbsv_row_cursor cursor = heap[root];
+    while (root < count / 2) {
+        size_t child = root * 2 + 1;
+        if (child + 1 < count && heap[child + 1].next[0]->id < heap[child].next[0]->id) {
+            ++child;
+        }
+        if (cursor.next[0]->id <= heap[child].next[0]->id) {
+            break;
+        }
+        heap[root] = heap[child];
+        root = child;
+    }
+    heap[root] = cursor;
 }
 
 sbsv_status sbsv_parser_get_rows_in_order(
@@ -2869,87 +2076,72 @@ sbsv_status sbsv_parser_get_rows_in_order(
     const sbsv_row*** out_rows,
     size_t* out_count
 ) {
-    size_t i;
+    sbsv_row_cursor* heap;
+    const sbsv_row** result;
+    size_t active = 0, total = 0, i;
 
     if (parser == NULL || out_rows == NULL || out_count == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
-
     *out_rows = NULL;
     *out_count = 0;
-
     if (schemas == NULL || schema_count == 0) {
         *out_count = parser->row_count;
         return sbsv_copy_row_refs(parser->rows, parser->row_count, out_rows);
     }
+    if (schema_count == 1) {
+        return sbsv_parser_get_rows(parser, schemas[0], out_rows, out_count);
+    }
 
-    {
-        const sbsv_schema** selected = (const sbsv_schema**)calloc(schema_count, sizeof(sbsv_schema*));
-        size_t* offsets = (size_t*)calloc(schema_count, sizeof(size_t));
-        const sbsv_row** result;
-        size_t result_count = 0;
-        size_t result_capacity = 0;
-        sbsv_status status = SBSV_OK;
-
-        if (selected == NULL || offsets == NULL) {
-            free(selected);
-            free(offsets);
+    /* Each selector has its own cursor, including repeated schema names. */
+    heap = (sbsv_row_cursor*)calloc(schema_count, sizeof(*heap));
+    if (heap == NULL) {
+        return SBSV_ERR_ALLOC;
+    }
+    for (i = 0; i < schema_count; ++i) {
+        sbsv_schema* schema;
+        sbsv_status status = sbsv_resolve_schema(parser, schemas[i], &schema);
+        if (status != SBSV_OK) {
+            free(heap);
+            return status;
+        }
+        if (schema->row_count == 0) {
+            continue;
+        }
+        if (schema->row_count > SIZE_MAX / sizeof(*result) - total) {
+            free(heap);
             return SBSV_ERR_ALLOC;
         }
-
-        for (i = 0; i < schema_count; ++i) {
-            char* schema_name = NULL;
-            status = sbsv_schema_name_from_expr(schemas[i], &schema_name);
-            if (status != SBSV_OK) {
-                free(selected);
-                free(offsets);
-                return status;
-            }
-            selected[i] = sbsv_find_schema_const(parser, schema_name);
-            free(schema_name);
-            if (selected[i] == NULL) {
-                free(selected);
-                free(offsets);
-                return SBSV_ERR_INVALID_ARG;
-            }
-        }
-
-        result = NULL;
-        while (1) {
-            size_t best_idx = (size_t)-1;
-            size_t best_id = 0;
-            for (i = 0; i < schema_count; ++i) {
-                if (offsets[i] >= selected[i]->row_count) {
-                    continue;
-                }
-                if (best_idx == (size_t)-1 || selected[i]->rows[offsets[i]]->id < best_id) {
-                    best_idx = i;
-                    best_id = selected[i]->rows[offsets[i]]->id;
-                }
-            }
-            if (best_idx == (size_t)-1) {
-                break;
-            }
-
-            status = sbsv_grow_array((void**)&result, sizeof(sbsv_row*), &result_capacity, result_count + 1);
-            if (status != SBSV_OK) {
-                free(result);
-                free(selected);
-                free(offsets);
-                return status;
-            }
-            result[result_count] = selected[best_idx]->rows[offsets[best_idx]];
-            result_count += 1;
-            offsets[best_idx] += 1;
-        }
-
-        free(selected);
-        free(offsets);
-
-        *out_rows = result;
-        *out_count = result_count;
+        heap[active].next = schema->rows;
+        heap[active].remaining = schema->row_count;
+        ++active;
+        total += schema->row_count;
+    }
+    if (active == 0) {
+        free(heap);
         return SBSV_OK;
     }
+    result = (const sbsv_row**)malloc(total * sizeof(*result));
+    if (result == NULL) {
+        free(heap);
+        return SBSV_ERR_ALLOC;
+    }
+    for (i = active / 2; i > 0; --i) {
+        sbsv_sift_down(heap, active, i - 1);
+    }
+    i = 0;
+    while (active > 1) {
+        result[i++] = *heap[0].next++;
+        if (--heap[0].remaining == 0) {
+            heap[0] = heap[--active];
+        }
+        sbsv_sift_down(heap, active, 0);
+    }
+    memcpy(result + i, heap[0].next, heap[0].remaining * sizeof(*result));
+    free(heap);
+    *out_rows = result;
+    *out_count = total;
+    return SBSV_OK;
 }
 
 sbsv_status sbsv_parser_get_rows_by_index(
@@ -2959,54 +2151,9 @@ sbsv_status sbsv_parser_get_rows_by_index(
     const sbsv_row*** out_rows,
     size_t* out_count
 ) {
-    const sbsv_schema* found;
-    const sbsv_row** result;
-    size_t i;
-    size_t count;
-
-    if (parser == NULL || schema == NULL || out_rows == NULL || out_count == NULL) {
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    {
-        char* schema_name = NULL;
-        sbsv_status status = sbsv_schema_name_from_expr(schema, &schema_name);
-        if (status != SBSV_OK) {
-            return status;
-        }
-        found = sbsv_find_schema_const(parser, schema_name);
-        free(schema_name);
-    }
-    if (found == NULL) {
-        return SBSV_ERR_INVALID_ARG;
-    }
-
-    result = (const sbsv_row**)malloc(sizeof(sbsv_row*) * found->row_count);
-    if (found->row_count > 0 && result == NULL) {
-        return SBSV_ERR_ALLOC;
-    }
-
-    count = 0;
-    for (i = 0; i < found->row_count; ++i) {
-        size_t id = found->rows[i]->id;
-        if (id >= range.start && id <= range.end) {
-            result[count] = found->rows[i];
-            count += 1;
-        }
-    }
-
-    *out_rows = result;
-    *out_count = count;
-    return SBSV_OK;
-}
-
-sbsv_status sbsv_parser_get_rows(
-    const sbsv_parser* parser,
-    const char* schema,
-    const sbsv_row*** out_rows,
-    size_t* out_count
-) {
-    const sbsv_schema* found;
+    sbsv_schema* found;
+    sbsv_status status;
+    size_t lo, hi, start;
 
     if (parser == NULL || schema == NULL || out_rows == NULL || out_count == NULL) {
         return SBSV_ERR_INVALID_ARG;
@@ -3015,17 +2162,61 @@ sbsv_status sbsv_parser_get_rows(
     *out_rows = NULL;
     *out_count = 0;
 
-    {
-        char* schema_name = NULL;
-        sbsv_status status = sbsv_schema_name_from_expr(schema, &schema_name);
-        if (status != SBSV_OK) {
-            return status;
-        }
-        found = sbsv_find_schema_const(parser, schema_name);
-        free(schema_name);
+    status = sbsv_resolve_schema(parser, schema, &found);
+    if (status != SBSV_OK) {
+        return status;
     }
-    if (found == NULL) {
+
+    if (range.start > range.end || found->row_count == 0) {
+        return SBSV_OK;
+    }
+
+    /* Find the first row at or after the inclusive start. */
+    lo = 0;
+    hi = found->row_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (found->rows[mid]->id < range.start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    start = lo;
+
+    /* Compare directly with the end to avoid overflow at SIZE_MAX. */
+    hi = found->row_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (found->rows[mid]->id <= range.end) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    *out_count = lo - start;
+    return sbsv_copy_row_refs(found->rows + start, *out_count, out_rows);
+}
+
+sbsv_status sbsv_parser_get_rows(
+    const sbsv_parser* parser,
+    const char* schema,
+    const sbsv_row*** out_rows,
+    size_t* out_count
+) {
+    sbsv_schema* found;
+    sbsv_status status;
+
+    if (parser == NULL || schema == NULL || out_rows == NULL || out_count == NULL) {
         return SBSV_ERR_INVALID_ARG;
+    }
+
+    *out_rows = NULL;
+    *out_count = 0;
+
+    status = sbsv_resolve_schema(parser, schema, &found);
+    if (status != SBSV_OK) {
+        return status;
     }
 
     *out_count = found->row_count;

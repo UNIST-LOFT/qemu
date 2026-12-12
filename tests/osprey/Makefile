@@ -447,6 +447,8 @@ $(MUTATION_ASAN_BIN): stage7_mutation_test.c stage7_mutation_reference.c \
 		$(FORKSERVER_SRC) $(E9_RANGES_SRC) \
 		$(OSPREY_ASAN_OBJS) $(SBSV_ASAN_OBJS) -lglib-2.0 -lpthread -lm
 
+$(SBSV_OBJS) $(SBSV_ASAN_OBJS): ../../linux-user/sbsv.h ../../linux-user/sbsv_internal.h
+
 $(WORK)/sbsv.asan.o: ../../linux-user/sbsv.c | $(WORK)
 	$(CC) $(ASAN_CFLAGS) -c -o $@ $<
 
