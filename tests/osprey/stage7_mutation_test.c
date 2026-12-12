@@ -128,37 +128,6 @@ int walk_memory_regions(void *priv, walk_memory_regions_fn fn) {
 }
 void rcu_disable_atfork(void) {}
 
-/* The focused runner never loads a cache manifest, but snapshot.c contains
- * that production path.  Keep its QAPI dependencies inert in this standalone
- * link rather than pulling the complete QEMU object graph into the unit. */
-void qobject_destroy(QObject *obj) { (void)obj; }
-bool qnum_get_try_uint(const QNum *qn, uint64_t *value) {
-    (void)qn; (void)value;
-    return false;
-}
-QObject *qobject_from_json_with_token_limit(const char *text,
-                                            uint64_t token_limit,
-                                            Error **errp) {
-    (void)text; (void)token_limit; (void)errp;
-    return NULL;
-}
-int64_t qdict_get_try_int(const QDict *dict, const char *key,
-                          int64_t fallback) {
-    (void)dict; (void)key;
-    return fallback;
-}
-const char *qdict_get_try_str(const QDict *dict, const char *key) {
-    (void)dict; (void)key;
-    return NULL;
-}
-QObject *qdict_get(const QDict *dict, const char *key) {
-    (void)dict; (void)key;
-    return NULL;
-}
-size_t qlist_size(const QList *list) { (void)list; return 0; }
-const char *error_get_pretty(const Error *err) { (void)err; return ""; }
-void error_free(Error *err) { (void)err; }
-
 /* No-op mutex stubs: the unit runner is single-threaded. */
 void qemu_mutex_init(QemuMutex *m) { memset(m, 0, sizeof(*m)); }
 void qemu_mutex_destroy(QemuMutex *m) { (void)m; }

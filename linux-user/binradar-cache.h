@@ -13,7 +13,9 @@
 #define BRCACHE_FLAG_HAS_OBS 8u
 #define BRCACHE_MAX_OBSERVATIONS 64u
 #define BRCACHE_MAX_CAPTURE_BYTES (64u * 1024u * 1024u)
-#define BRCACHE_MAX_MANIFEST_TOKENS (4ULL << 20)
+#define BRCACHE_MAX_MANIFEST_BYTES (64u * 1024u * 1024u)
+#define BRCACHE_MAX_MANIFEST_LINE 4224u /* includes LF */
+#define BRCACHE_MAX_MANIFEST_PREDICATES (1u << 20)
 #define BRCACHE_MAX_DESCRIPTOR 4095u
 #define BRCACHE_MAX_EXPR_DEPTH 256u
 /* Reserved baseline, evaluated candidate, and representative re-evaluation.

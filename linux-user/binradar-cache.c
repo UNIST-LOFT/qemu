@@ -3,12 +3,8 @@
 
 #include <fcntl.h>
 #include <inttypes.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include "qapi/error.h"
-#include "qapi/qmp/qdict.h"
-#include "qapi/qmp/qjson.h"
-#include "qapi/qmp/qlist.h"
-#include "qapi/qmp/qnum.h"
 
 static int binradar_cache_write_exact(int fd, const void *buf, size_t len)
 {
@@ -1080,41 +1076,80 @@ static bool binradar_observation_indexes(const BinradarCachePredicate *predicate
     return true;
 }
 
-static bool binradar_manifest_observation(BinradarManager *manager, QDict *dict)
+/* SBSV v3 has a fixed field order and no quoting or optional fields. Read
+ * one physical line, keeping the last value NUL-terminated in the buffer.
+ * A NUL in the input hides the LF from strlen and is always rejected. */
+static const char *binradar_manifest_line(FILE *file, char *line,
+                                          size_t *bytes, uint32_t number)
 {
-    QDict *obs = qobject_to(QDict, qdict_get(dict, "observation"));
-    uint64_t count, crc;
-    QNum *count_obj = obs ? qobject_to(QNum, qdict_get(obs, "count")) : NULL;
-    QNum *crc_obj = obs ? qobject_to(QNum, qdict_get(obs, "plan_crc32")) : NULL;
-    const char *sha = obs ? qdict_get_try_str(obs, "plan_sha256") : NULL;
-    if (!obs || qdict_get_try_int(obs, "schema_version", -1) != 1 ||
-        !count_obj || !crc_obj || !qnum_get_try_uint(count_obj, &count) ||
-        !qnum_get_try_uint(crc_obj, &crc) || count > BRCACHE_MAX_OBSERVATIONS ||
-        crc > UINT32_MAX || !sha || strlen(sha) != 64) return false;
-    for (size_t i = 0; i < 64; i++)
+    if (!fgets(line, BRCACHE_MAX_MANIFEST_LINE + 1u, file)) {
+        log_msg("[binradar] [cache-manifest] [error %s] [line %u]\n",
+                ferror(file) ? "read-failed" : "truncated", number);
+        return NULL;
+    }
+    size_t len = strlen(line);
+    if (len < 2 || line[len - 2] != ']' || line[len - 1] != '\n') {
+        log_msg("[binradar] [cache-manifest] [error invalid-line] [line %u]\n",
+                number);
+        return NULL;
+    }
+    *bytes += len;
+    if (*bytes > BRCACHE_MAX_MANIFEST_BYTES) {
+        log_msg("[binradar] [cache-manifest] [error file-size]\n");
+        return NULL;
+    }
+    line[len - 2] = '\0';
+    return line + len - 2;
+}
+
+static inline bool binradar_manifest_take(const char **cursor, const char *text)
+{
+    size_t len = strlen(text);
+    if (strncmp(*cursor, text, len) != 0) return false;
+    *cursor += len;
+    return true;
+}
+
+static bool binradar_manifest_u32(const char **cursor, uint32_t *value)
+{
+    const char *start = *cursor;
+    return binradar_parse_decimal_u32(cursor, value) &&
+           (*start != '0' || *cursor == start + 1);
+}
+
+static bool binradar_manifest_observation(BinradarManager *manager,
+                                           const char *cursor)
+{
+    uint32_t count, crc;
+    if (!binradar_manifest_take(&cursor, "[observation] [schema_version 1] [count ") ||
+        !binradar_manifest_u32(&cursor, &count) || count > BRCACHE_MAX_OBSERVATIONS ||
+        !binradar_manifest_take(&cursor, "] [plan_crc32 ") ||
+        !binradar_manifest_u32(&cursor, &crc) ||
+        !binradar_manifest_take(&cursor, "] [plan_sha256 ") || strlen(cursor) != 64) {
+        return false;
+    }
+    const char *sha = cursor;
+    bool nonzero = false;
+    for (size_t i = 0; i < 64; i++) {
         if (!((sha[i] >= '0' && sha[i] <= '9') ||
               (sha[i] >= 'a' && sha[i] <= 'f'))) return false;
+        nonzero |= sha[i] != '0';
+    }
+    const char *bound_sha = getenv("BINRADAR_BROBS_SHA256");
+    const char *bound_count = getenv("BINRADAR_BROBS_COUNT");
+    const char *bound_crc = getenv("BINRADAR_BROBS_CRC32");
     if (count == 0) {
-        if (crc != 0 || strspn(sha, "0") != 64) return false;
-        const char *bound_count = getenv("BINRADAR_BROBS_COUNT");
-        const char *bound_crc = getenv("BINRADAR_BROBS_CRC32");
-        const char *bound_sha = getenv("BINRADAR_BROBS_SHA256");
-        if ((bound_count && strcmp(bound_count, "0")) ||
+        if (crc || nonzero || (bound_count && strcmp(bound_count, "0")) ||
             (bound_crc && strcmp(bound_crc, "0")) ||
             (bound_sha && strcmp(bound_sha, sha))) return false;
     } else {
-        const char *bound_sha = getenv("BINRADAR_BROBS_SHA256");
-        const char *bound_count = getenv("BINRADAR_BROBS_COUNT");
-        const char *bound_crc = getenv("BINRADAR_BROBS_CRC32");
-        char *end;
-        if (!bound_sha || strcmp(sha, bound_sha) || !bound_count ||
-            !bound_crc || !getenv("BINRADAR_BROBS_PC")) return false;
-        errno = 0;
-        unsigned long long parsed = strtoull(bound_count, &end, 10);
-        if (errno || *end || !*bound_count || parsed != count) return false;
-        errno = 0;
-        parsed = strtoull(bound_crc, &end, 10);
-        if (errno || *end || !*bound_crc || parsed != crc) return false;
+        uint32_t parsed;
+        if (!nonzero || !bound_sha || strcmp(sha, bound_sha) ||
+            !getenv("BINRADAR_BROBS_PC") || !bound_count || !bound_crc ||
+            !binradar_parse_decimal_u32(&bound_count, &parsed) ||
+            *bound_count || parsed != count ||
+            !binradar_parse_decimal_u32(&bound_crc, &parsed) ||
+            *bound_crc || parsed != crc) return false;
     }
     manager->observation_count = count;
     manager->observation_crc32 = crc;
@@ -1122,142 +1157,128 @@ static bool binradar_manifest_observation(BinradarManager *manager, QDict *dict)
     return true;
 }
 
-static bool binradar_qnum_positive_u32(QObject *obj, uint32_t *value)
+static void binradar_manifest_free(BinradarCachePredicate *rows, uint32_t count)
 {
-    QNum *number = qobject_to(QNum, obj);
-    uint64_t parsed;
-    if (number == NULL || !qnum_get_try_uint(number, &parsed) ||
-        parsed == 0 || parsed > UINT32_MAX) return false;
-    *value = (uint32_t)parsed;
-    return true;
+    for (uint32_t id = 1; id <= count; id++) {
+        g_free(rows[id].descriptor);
+        if (rows[id].expr_nodes) g_array_free(rows[id].expr_nodes, TRUE);
+    }
+    g_free(rows);
 }
 
-bool binradar_cache_load_manifest(BinradarManager *manager,
-                                           const char *path)
+bool binradar_cache_load_manifest(BinradarManager *manager, const char *path)
 {
-    gchar *content = NULL;
-    gsize content_len = 0;
-    GError *file_error = NULL;
-    Error *json_error = NULL;
-    QObject *root = NULL;
-    bool ok = false;
+    char line[BRCACHE_MAX_MANIFEST_LINE + 1u];
+    const char *cursor = line;
+    const char *kind;
+    struct stat st;
+    size_t bytes = 0;
+    uint32_t count, started = 0;
+    BinradarCachePredicate *rows = NULL;
     /* Patch zero publishes p0 even when the manifest has no candidates. */
     size_t max_descriptor = sizeof("p0") - 1u;
-
-    if (!g_file_get_contents(path, &content, &content_len, &file_error)) {
-        log_msg("[binradar] [cache-manifest] [error %s]\n",
-                file_error != NULL ? file_error->message : "read failed");
-        goto out;
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        log_msg("[binradar] [cache-manifest] [error open] [file %s] [reason %s]\n",
+                path, strerror(errno));
+        return false;
     }
-    root = qobject_from_json_with_token_limit(
-        content, BRCACHE_MAX_MANIFEST_TOKENS, &json_error);
-    if (root == NULL) {
-        goto out;
+    /* Reject oversized files before allocating trees. The running byte
+     * count also covers streams and files that grow after fstat. */
+    if (fstat(fileno(file), &st) == 0 && st.st_size > BRCACHE_MAX_MANIFEST_BYTES) {
+        log_msg("[binradar] [cache-manifest] [error file-size]\n");
+        goto fail;
     }
-    QDict *dict = qobject_to(QDict, root);
-    if (dict == NULL || qdict_get_try_int(dict, "version", -1) != 2) {
+    if (!binradar_manifest_line(file, line, &bytes, 1)) goto fail;
+    if (!binradar_manifest_take(&cursor, "[manifest] [version 3] [kind ")) {
         log_msg("[binradar] [cache-manifest] [error invalid-version]\n");
-        goto out;
+        goto fail;
     }
-    if (!binradar_manifest_observation(manager, dict)) {
-        log_msg("[binradar] [cache-manifest] [error observation-binding]\n");
-        goto out;
-    }
-    const char *kind = qdict_get_try_str(dict, "kind");
-    if (kind != NULL && strcmp(kind, "generic-erm") == 0) {
+    if (binradar_manifest_take(&cursor, "generic-erm]")) {
+        kind = "generic-erm";
         manager->cache_family = BRCACHE_FAMILY_GENERIC;
-    } else if (kind != NULL && strcmp(kind, "CWE805-erm") == 0) {
+    } else if (binradar_manifest_take(&cursor, "CWE805-erm]")) {
+        kind = "CWE805-erm";
         manager->cache_family = BRCACHE_FAMILY_CWE805;
     } else {
         log_msg("[binradar] [cache-manifest] [error invalid-family]\n");
-        goto out;
+        goto fail;
     }
-    QList *rows = qobject_to(QList, qdict_get(dict, "predicates"));
-    if (rows == NULL || qlist_size(rows) > UINT32_MAX - 1u) {
+    if (!binradar_manifest_take(&cursor, " [count ") ||
+        !binradar_manifest_u32(&cursor, &count) || *cursor ||
+        count > BRCACHE_MAX_MANIFEST_PREDICATES) {
         log_msg("[binradar] [cache-manifest] [error invalid-predicates]\n");
-        goto out;
+        goto fail;
     }
-    manager->cache_predicate_count = (uint32_t)qlist_size(rows);
-    manager->cache_predicates = g_new0(BinradarCachePredicate,
-                                       MAX(manager->cache_predicate_count + 1u,
-                                           manager->replay_mode ? 3u : 1u));
-    const QListEntry *entry;
-    uint32_t expected_id = 1;
-    QLIST_FOREACH_ENTRY(rows, entry) {
-        QDict *row = qobject_to(QDict, qlist_entry_obj(entry));
+    if (!binradar_manifest_line(file, line, &bytes, 2)) goto fail;
+    if (!binradar_manifest_observation(manager, line)) {
+        log_msg("[binradar] [cache-manifest] [error observation-binding]\n");
+        goto fail;
+    }
+    rows = g_new0(BinradarCachePredicate,
+                  MAX(count + 1u, manager->replay_mode ? BINRADAR_REPLAY_SLOT_COUNT : 1u));
+    for (uint32_t expected = 1; expected <= count; expected++) {
+        const char *end = binradar_manifest_line(file, line, &bytes, expected + 2u);
+        if (!end) goto fail;
+        cursor = line;
         uint32_t id, source_line;
-        if (row == NULL ||
-            !binradar_qnum_positive_u32(qdict_get(row, "id"), &id) ||
-            id != expected_id ||
-            !binradar_qnum_positive_u32(qdict_get(row, "source_line"),
-                                        &source_line)) {
+        if (!binradar_manifest_take(&cursor, "[predicate] [id ") ||
+            !binradar_manifest_u32(&cursor, &id) || id != expected ||
+            !binradar_manifest_take(&cursor, "] [source_line ") ||
+            !binradar_manifest_u32(&cursor, &source_line) || !source_line ||
+            !binradar_manifest_take(&cursor, "] [descriptor ")) {
             log_msg("[binradar] [cache-manifest] [error invalid-row] "
-                    "[index %u]\n", expected_id);
-            goto out;
+                    "[index %u]\n", expected);
+            goto fail;
         }
-        const char *descriptor = qdict_get_try_str(row, "descriptor");
-        size_t descriptor_len = descriptor != NULL ? strlen(descriptor) : 0;
-        if (descriptor_len == 0 || descriptor_len > BRCACHE_MAX_DESCRIPTOR) {
+        size_t len = end - cursor;
+        if (!len || len > BRCACHE_MAX_DESCRIPTOR) {
             log_msg("[binradar] [cache-manifest] [error descriptor-size] "
                     "[id %u]\n", id);
-            goto out;
+            goto fail;
         }
-        BinradarCachePredicate *predicate = &manager->cache_predicates[id];
-        predicate->descriptor = g_strdup(descriptor);
+        /* Both closed grammars consume the entire descriptor and accept only
+         * ASCII operator tokens and decimal digits, never escapes or brackets. */
+        BinradarCachePredicate *predicate = &rows[id];
+        started = id;
         bool parsed = manager->cache_family == BRCACHE_FAMILY_GENERIC
-            ? binradar_parse_generic_predicate(predicate, descriptor)
-            : binradar_parse_cwe_predicate(predicate, descriptor);
-        if (!parsed || !binradar_observation_indexes(
-                predicate, manager->observation_count)) {
+            ? binradar_parse_generic_predicate(predicate, cursor)
+            : binradar_parse_cwe_predicate(predicate, cursor);
+        if (!parsed || !binradar_observation_indexes(predicate, manager->observation_count)) {
             log_msg("[binradar] [cache-manifest] [error descriptor-grammar] "
                     "[id %u]\n", id);
-            goto out;
+            goto fail;
         }
-        max_descriptor = MAX(max_descriptor, descriptor_len);
-        expected_id++;
+        predicate->descriptor = g_malloc(len + 1u);
+        memcpy(predicate->descriptor, cursor, len + 1u);
+        max_descriptor = MAX(max_descriptor, len);
+    }
+    if (fgetc(file) != EOF || ferror(file)) {
+        log_msg("[binradar] [cache-manifest] [error %s] [line %u]\n",
+                ferror(file) ? "read-failed" : "trailing-data", count + 3u);
+        goto fail;
     }
     for (uint32_t i = 0; i < manager->patch_cnt; i++) {
-        uint32_t id = manager->patch_list != NULL ? manager->patch_list[i]
-                                                  : i + 1u;
-        if (id == 0 || id > manager->cache_predicate_count ||
-            manager->cache_predicates[id].descriptor == NULL) {
+        uint32_t id = manager->patch_list ? manager->patch_list[i] : i + 1u;
+        if (!id || id > count) {
             log_msg("[binradar] [cache-manifest] [error missing-active-id] "
                     "[id %u]\n", id);
-            goto out;
+            goto fail;
         }
     }
+    fclose(file);
+    manager->cache_predicates = rows;
+    manager->cache_predicate_count = count;
     manager->selector_size = offsetof(BinradarPatchSelector, descriptor) +
         (manager->replay_mode ? BRCACHE_MAX_DESCRIPTOR : max_descriptor) + 1u;
-    if (manager->selector_size < sizeof(BinradarPatchSelector)) {
-        manager->selector_size = sizeof(BinradarPatchSelector);
-    }
-    ok = true;
     log_msg("[binradar] [cache-manifest] [loaded] [family %s] "
             "[predicates %u] [selector-size %zu]\n", kind,
-            manager->cache_predicate_count, manager->selector_size);
-out:
-    if (json_error != NULL) {
-        log_msg("[binradar] [cache-manifest] [json-error %s]\n",
-                error_get_pretty(json_error));
-        error_free(json_error);
-    }
-    if (!ok && manager->cache_predicates != NULL) {
-        uint32_t slots = MAX(manager->cache_predicate_count + 1u,
-                            manager->replay_mode ? 3u : 1u);
-        for (uint32_t i = 0; i < slots; i++) {
-            g_free(manager->cache_predicates[i].descriptor);
-            if (manager->cache_predicates[i].expr_nodes != NULL) {
-                g_array_free(manager->cache_predicates[i].expr_nodes, TRUE);
-            }
-        }
-        g_free(manager->cache_predicates);
-        manager->cache_predicates = NULL;
-        manager->cache_predicate_count = 0;
-    }
-    if (file_error != NULL) g_error_free(file_error);
-    qobject_unref(root);
-    g_free(content);
-    return ok;
+            count, manager->selector_size);
+    return true;
+fail:
+    fclose(file);
+    binradar_manifest_free(rows, started);
+    return false;
 }
 
 static void binradar_manager_install_filter(BinradarManager *manager,

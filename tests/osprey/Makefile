@@ -401,6 +401,12 @@ MUTATION_ADVISOR_SRC := ../../linux-user/snapshot-mutation-symbolic.c
 MUTATION_ADVISOR_HDRS := ../../linux-user/snapshot-mutation.h \
                          ../../linux-user/snapshot-mutation-symbolic.h
 
+# Exercise just the production manifest reader, without starting QEMU or a guest.
+.PHONY: cache-manifest
+cache-manifest: $(WORK)/cache_manifest
+$(WORK)/cache_manifest: cache_manifest_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) | $(WORK)
+	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< -lglib-2.0
+
 # GQueue frees links through GLib's slice allocator. Debug blocks makes an
 # allocator-family mismatch fail at the first queue pop instead of corrupting
 # the forkserver parent's heap after hundreds of mutation epochs.
