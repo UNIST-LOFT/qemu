@@ -165,10 +165,6 @@ static char* sbsv_strdup_local(const char* value) {
     return out;
 }
 
-static bool sbsv_is_space_char(char ch) {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
-}
-
 static int sbsv_validate_name_range(const char* name, size_t len) {
     size_t i;
 
@@ -217,31 +213,12 @@ static int sbsv_validate_tagged_field_name(const char* name) {
 }
 
 static void sbsv_trim_inplace(char* value) {
-    size_t len;
-    size_t start = 0;
-    size_t end;
-
-    if (value == NULL) {
-        return;
+    const char* start = value;
+    const char* end = value + strlen(value);
+    sbsv_trim_view(&start, &end);
+    if (start != value) {
+        memmove(value, start, (size_t)(end - start));
     }
-
-    len = strlen(value);
-    while (start < len && sbsv_is_space_char(value[start])) {
-        start += 1;
-    }
-
-    end = len;
-    while (end > start && sbsv_is_space_char(value[end - 1])) {
-        end -= 1;
-    }
-
-    if (start > 0 && end > start) {
-        memmove(value, value + start, end - start);
-    } else if (start > 0 && end == start) {
-        value[0] = '\0';
-        return;
-    }
-
     value[end - start] = '\0';
 }
 
@@ -655,7 +632,7 @@ static int sbsv_compile_type(const sbsv_parser* parser, const char* name, sbsv_f
 
 static size_t sbsv_key_length(const char* token) {
     const char* end = token;
-    while (*end != '\0' && !sbsv_is_space_char(*end)) {
+    while (*end != '\0' && !sbsv_space_width(end)) {
         ++end;
     }
     return (size_t)(end - token);
@@ -683,12 +660,10 @@ static void sbsv_split_token(const char* token, const char* delimiter, char** ke
         *key = encoded;
     }
 
-    if (*delimiter != '\0') {
+    if (*delimiter == ':') {
         ++delimiter;
     }
-    while (sbsv_is_space_char(*delimiter)) {
-        ++delimiter;
-    }
+    delimiter += sbsv_space_prefix(delimiter);
     *value = sbsv_strdup_local(delimiter);
 }
 
@@ -962,30 +937,20 @@ sbsv_status sbsv_parser_ignore_prefix(
         sbsv_ignore_prefix_token token;
 
         memset(&token, 0, sizeof(token));
-        sbsv_split_token_schema(tokens.items[i], &key, &value);
-        if (key == NULL || value == NULL) {
-            free(key);
-            free(value);
-            status = SBSV_ERR_ALLOC;
-            goto fail;
-        }
-        if (key[0] == '\0') {
-            sbsv_parser_set_error(parser, "Invalid ignore prefix token [%s]: empty name", tokens.items[i]);
-            free(key);
-            free(value);
-            status = SBSV_ERR_INVALID_ARG;
-            goto fail;
-        }
-
-        if (key[0] != '$') {
+        if (tokens.items[i][0] != '$') {
             token.literal = sbsv_strdup_local(tokens.items[i]);
-            free(key);
-            free(value);
             if (token.literal == NULL) {
                 status = SBSV_ERR_ALLOC;
                 goto fail;
             }
         } else {
+            sbsv_split_token_schema(tokens.items[i], &key, &value);
+            if (key == NULL || value == NULL) {
+                free(key);
+                free(value);
+                status = SBSV_ERR_ALLOC;
+                goto fail;
+            }
             const char* capture_name = key + 1;
             if (!sbsv_validate_name(capture_name)) {
                 sbsv_parser_set_error(parser, "Invalid ignored prefix name '%s': use only [A-Za-z0-9_-]", capture_name);
@@ -1272,6 +1237,36 @@ static int sbsv_ascii_equal_case(const char* value, const char* expected) {
     return *value == '\0' && *expected == '\0';
 }
 
+static int sbsv_number_digit(unsigned char c, int hex) {
+    return (c >= '0' && c <= '9')
+        || (hex && ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')));
+}
+
+/* Python allows single separators between digits and immediately after
+ * the hex prefix. Validate before removal so e.g. "1_e2" stays invalid. */
+static int sbsv_remove_separators(char* number, int hex) {
+    const char* digits = number;
+    char* read;
+    char* write = number;
+    if (*digits == '-' || *digits == '+') {
+        ++digits;
+    }
+    for (read = number; *read != '\0'; ++read) {
+        if (*read == '_') {
+            int after_prefix = hex && read - digits == 2 && digits[0] == '0'
+                && (digits[1] == 'x' || digits[1] == 'X');
+            if ((!after_prefix && (read == number || !sbsv_number_digit(read[-1], hex)))
+                || !sbsv_number_digit(read[1], hex)) {
+                return 0;
+            }
+        } else {
+            *write++ = *read;
+        }
+    }
+    *write = '\0';
+    return 1;
+}
+
 static int sbsv_float_syntax_supported(const char* value) {
     const char* cursor = value;
     int has_digit = 0;
@@ -1348,28 +1343,31 @@ static sbsv_status sbsv_parse_list_value(
     sbsv_value* out_value
 ) {
     sbsv_token_list tokens;
+    sbsv_value_list* list = &out_value->data.list;
     size_t i;
     sbsv_status status = sbsv_tokenize_line_strict(raw, &tokens);
     if (status != SBSV_OK) {
         return status;
     }
 
-    sbsv_value* items = (sbsv_value*)calloc(tokens.count, sizeof(sbsv_value));
-    if (tokens.count != 0 && items == NULL) {
+    out_value->type = SBSV_VALUE_LIST;
+    list->count = 0;
+    list->items = tokens.count ? (sbsv_value*)calloc(tokens.count, sizeof(*list->items)) : NULL;
+    if (tokens.count && list->items == NULL) {
         sbsv_free_token_list(&tokens);
         return SBSV_ERR_ALLOC;
     }
-    out_value->type = SBSV_VALUE_LIST;
-    out_value->data.list.count = tokens.count;
-    out_value->data.list.items = items;
     for (i = 0; i < tokens.count; ++i) {
-        status = sbsv_parse_value(parser, type, depth - 1, tokens.items[i], &items[i]);
+        ++list->count;
+        status = sbsv_parse_value(parser, type, depth - 1, tokens.items[i], &list->items[i]);
         if (status != SBSV_OK) {
-            sbsv_value_clear(out_value);
             break;
         }
     }
     sbsv_free_token_list(&tokens);
+    if (status != SBSV_OK) {
+        sbsv_value_clear(out_value);
+    }
     return status;
 }
 
@@ -1382,9 +1380,6 @@ static sbsv_status sbsv_parse_integer(
     unsigned long long magnitude = 0;
     int negative, overflow = 0;
 
-    while (sbsv_is_space_char(*p)) {
-        ++p;
-    }
     negative = *p == '-';
     if (negative || *p == '+') {
         ++p;
@@ -1451,6 +1446,7 @@ static sbsv_status sbsv_parse_value(
     sbsv_custom_type* custom;
     char* decoded = NULL;
     const char* value = raw;
+    int numeric = type->kind == FIELD_INT || type->kind == FIELD_HEX || type->kind == FIELD_FLOAT;
     int needs_unescape;
 
     if (depth != 0) {
@@ -1459,8 +1455,34 @@ static sbsv_status sbsv_parse_value(
 
     needs_unescape = raw[0] == '"' || strchr(raw, '\\') != NULL;
     if (needs_unescape) {
-        if (sbsv_unescape_str(raw, &decoded) != SBSV_OK) {
+        sbsv_status status = sbsv_unescape_str(raw, &decoded);
+        if (status != SBSV_OK) {
             sbsv_parser_set_error(parser, "Invalid string value: %s", raw);
+            return status;
+        }
+        /* These ASCII separators delimit tokens for str.split(), but are
+         * not permitted inside quoted numbers by Python int()/float(). */
+        if (numeric && strpbrk(decoded, "\x1c\x1d\x1e\x1f") != NULL) {
+            sbsv_parser_set_error(parser, "Invalid numeric whitespace in: %s", raw);
+            free(decoded);
+            return SBSV_ERR_INVALID_ARG;
+        }
+        if (type->kind != FIELD_STR && type->kind != FIELD_CUSTOM) {
+            sbsv_trim_inplace(decoded);
+        }
+        value = decoded;
+    }
+
+    if (numeric && strchr(value, '_') != NULL) {
+        if (decoded == NULL) {
+            decoded = sbsv_strdup_local(value);
+            if (decoded == NULL) {
+                return SBSV_ERR_ALLOC;
+            }
+        }
+        if (!sbsv_remove_separators(decoded, type->kind == FIELD_HEX)) {
+            sbsv_parser_set_error(parser, "Invalid numeric separator in: %s", raw);
+            free(decoded);
             return SBSV_ERR_INVALID_ARG;
         }
         value = decoded;
@@ -1485,7 +1507,8 @@ static sbsv_status sbsv_parse_value(
         }
         errno = 0;
         parsed = strtod(value, &end_ptr);
-        if (errno != 0 || *end_ptr != '\0') {
+        /* Python float() accepts overflow to infinity and gradual underflow. */
+        if ((errno != 0 && errno != ERANGE) || *end_ptr != '\0') {
             sbsv_parser_set_error(parser, "Invalid float value: %s", value);
             free(decoded);
             return SBSV_ERR_INVALID_ARG;
@@ -1549,12 +1572,7 @@ static const sbsv_schema_entry* sbsv_lookup_root(
     if (end == NULL) {
         return NULL;
     }
-    while (start < end && sbsv_is_space_char(*start)) {
-        ++start;
-    }
-    while (end > start && sbsv_is_space_char(end[-1])) {
-        --end;
-    }
+    sbsv_trim_view(&start, &end);
     if (memchr(start, '$', (size_t)(end - start)) != NULL) {
         return NULL;
     }
@@ -1575,7 +1593,18 @@ static const sbsv_schema_entry* sbsv_match_header(
     for (i = start; i < tokens->count; ++i) {
         char* token = tokens->items[i];
         size_t key_length = sbsv_key_length(token);
-        if (token[key_length] != '\0' || key_length == 0) {
+        if (token[key_length] != '\0') {
+            break;
+        }
+        if (key_length == 0) {
+            /* A gap cannot join two schema components. Blanks just before
+             * a valued field, on the other hand, are unused body tokens. */
+            while (i < tokens->count && tokens->items[i][0] == '\0') {
+                ++i;
+            }
+            if (i < tokens->count && tokens->items[i][sbsv_key_length(tokens->items[i])] == '\0') {
+                joined = NULL;
+            }
             break;
         }
         if (i == start) {
@@ -1669,7 +1698,7 @@ static sbsv_status sbsv_match_field(
 ) {
     size_t length = field->name_length;
     if (strncmp(token, field->name, length) != 0
-        || (token[length] != '\0' && !sbsv_is_space_char(token[length]))) {
+        || (token[length] != '\0' && !sbsv_space_width(token + length))) {
         char* decoded = NULL;
         char delimiter;
         int matches;
@@ -1685,6 +1714,10 @@ static sbsv_status sbsv_match_field(
         if (status != SBSV_OK) {
             return status;
         }
+        if (*decoded == '\0') {
+            free(decoded);
+            return SBSV_ERR_INVALID_ARG;
+        }
         matches = strcmp(field->name, decoded) == 0;
         free(decoded);
         if (!matches) {
@@ -1692,10 +1725,7 @@ static sbsv_status sbsv_match_field(
         }
     }
     token += length;
-    while (sbsv_is_space_char(*token)) {
-        ++token;
-    }
-    *value = token;
+    *value = token + sbsv_space_prefix(token);
     return SBSV_OK;
 }
 
@@ -1762,9 +1792,7 @@ static sbsv_status sbsv_parse_row_for_schema(
         while (start < token_count && value == NULL) {
             char* token = tokens[start++];
             if (*token == '\0') {
-                sbsv_parser_set_error(parser, "Invalid data: empty name");
-                status = SBSV_ERR_INVALID_ARG;
-                goto fail;
+                continue;
             }
             status = sbsv_match_field(token, field, &value);
             if (status != SBSV_OK) {
@@ -1815,10 +1843,11 @@ sbsv_status sbsv_parse_line_buffer(
     size_t body;
     int width;
     sbsv_status status;
+    size_t space;
 
-    while (length != 0 && sbsv_is_space_char(*line)) {
-        ++line;
-        --length;
+    while (length != 0 && (space = sbsv_space_width(line)) != 0) {
+        line += space;
+        length -= space;
     }
     if (length == 0 || *line == '#') {
         return SBSV_OK;
@@ -1830,7 +1859,11 @@ sbsv_status sbsv_parse_line_buffer(
         }
     }
 
-    status = sbsv_scan_tokens(line, length, 1, tokens);
+    if (memchr(line, '\0', length) != NULL) {
+        sbsv_parser_set_error(parser, "Parse error (line=%zu): embedded NUL character", line_number);
+        return SBSV_ERR_INVALID_ARG;
+    }
+    status = sbsv_scan_tokens(line, length, SBSV_SCAN_RECORD, tokens);
     if (status == SBSV_ERR_ALLOC) {
         return status;
     }
@@ -1930,17 +1963,18 @@ sbsv_status sbsv_parser_finish(sbsv_parser* parser) {
 }
 
 static sbsv_status sbsv_read_line(sbsv_parser* parser, sbsv_reader* reader, sbsv_row** detached) {
-    const char* line = reader->cursor;
-    const char* end = strchr(line, '\n');
-    size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
-    reader->cursor = end == NULL ? line + length : end + 1;
-    return sbsv_parse_line_buffer(parser, line, length, ++reader->line_number, &reader->tokens, detached);
+    const char* end = (const char*)memchr(reader->cursor, '\n', (size_t)(reader->end - reader->cursor));
+    reader->line = reader->cursor;
+    reader->length = (size_t)((end == NULL ? reader->end : end) - reader->line);
+    reader->cursor = end == NULL ? reader->end : end + 1;
+    return sbsv_parse_line_buffer(parser, reader->line, reader->length,
+        ++reader->line_number, &reader->tokens, detached);
 }
 
 sbsv_status sbsv_read_batch(
     sbsv_parser* parser, sbsv_reader* reader, sbsv_row_batch* batch, size_t limit
 ) {
-    while (*reader->cursor != '\0' && batch->count < limit) {
+    while (reader->cursor < reader->end && batch->count < limit) {
         sbsv_row* row = NULL;
         sbsv_status status = sbsv_read_line(parser, reader, &row);
         if (status != SBSV_OK) {
@@ -1974,7 +2008,8 @@ sbsv_status sbsv_parser_loads(sbsv_parser* parser, const char* content) {
         return SBSV_ERR_INVALID_ARG;
     }
     reader.cursor = content;
-    while (*reader.cursor != '\0' && status == SBSV_OK) {
+    reader.end = content + strlen(content);
+    while (reader.cursor < reader.end && status == SBSV_OK) {
         status = sbsv_read_line(parser, &reader, NULL);
     }
     free(reader.tokens.items);

@@ -5,7 +5,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool sbsv_is_space(char ch);
+size_t sbsv_utf8_space_width(const unsigned char* s) {
+    /* U+0085, U+00A0, U+1680, U+2000..200A, U+2028..2029,
+     * U+202F, U+205F, U+3000. Check each lead byte before reading on. */
+    if (s[0] == 0xc2 && (s[1] == 0x85 || s[1] == 0xa0)) {
+        return 2;
+    }
+    if ((s[0] == 0xe1 && s[1] == 0x9a && s[2] == 0x80)
+        || (s[0] == 0xe2 && s[1] == 0x80
+            && ((s[2] >= 0x80 && s[2] <= 0x8a) || s[2] == 0xa8 || s[2] == 0xa9 || s[2] == 0xaf))
+        || (s[0] == 0xe2 && s[1] == 0x81 && s[2] == 0x9f)
+        || (s[0] == 0xe3 && s[1] == 0x80 && s[2] == 0x80)) {
+        return 3;
+    }
+    return 0;
+}
 
 static char sbsv_escape_code(char ch) {
     switch (ch) {
@@ -54,19 +68,17 @@ static bool sbsv_unescape_char(char escaped, char* out_raw) {
 }
 
 static bool sbsv_can_start_quote(const char* start, const char* cursor) {
-    if (cursor != start && !sbsv_is_space(cursor[-1])) {
+    if (cursor > start && (unsigned char)cursor[-1] < 0x80 && !sbsv_space_width(cursor - 1)) {
         return false;
     }
-    while (start < cursor && sbsv_is_space(*start)) {
+    start += sbsv_space_prefix(start);
+    if (start == cursor) {
+        return true;
+    }
+    while (start < cursor && !sbsv_space_width(start)) {
         ++start;
     }
-    while (start < cursor && !sbsv_is_space(*start)) {
-        ++start;
-    }
-    while (start < cursor && sbsv_is_space(*start)) {
-        ++start;
-    }
-    return start == cursor;
+    return start < cursor && start + sbsv_space_prefix(start) == cursor;
 }
 
 const char* sbsv_status_str(sbsv_status status) {
@@ -79,20 +91,6 @@ const char* sbsv_status_str(sbsv_status status) {
             return "allocation failed";
         default:
             return "unknown status";
-    }
-}
-
-static bool sbsv_is_space(char ch) {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
-}
-
-static void sbsv_trim_view(const char** start, const char** end) {
-    while (*start < *end && sbsv_is_space(**start)) {
-        *start += 1;
-    }
-
-    while (*end > *start && sbsv_is_space(*(*end - 1))) {
-        *end -= 1;
     }
 }
 
@@ -234,7 +232,7 @@ sbsv_status sbsv_unescape_str(const char* input, char** output) {
 }
 
 sbsv_status sbsv_scan_tokens(
-    const char* line, size_t length, int strict, sbsv_token_buffer* buffer
+    const char* line, size_t length, sbsv_scan_mode mode, sbsv_token_buffer* buffer
 ) {
     size_t level = 0;
     bool quote = false;
@@ -289,19 +287,19 @@ sbsv_status sbsv_scan_tokens(
             }
         } else if (!quote && ch == ']') {
             if (level == 0) {
-                if (strict) {
+                if (mode != SBSV_SCAN_LENIENT) {
                     return SBSV_ERR_INVALID_ARG;
                 }
             } else if (--level == 0) {
-                while (start < cursor && sbsv_is_space(*start)) {
-                    ++start;
+                const char* first = start;
+                const char* end = cursor;
+                sbsv_trim_view(&first, &end);
+                /* Records need blank positions to detect broken schema paths.
+                 * List elements are filtered before unescaping, so [""] survives. */
+                if (first != end || mode == SBSV_SCAN_RECORD) {
+                    *(char*)end = '\0';
+                    buffer->items[buffer->count++] = (char*)first;
                 }
-                char* end = cursor;
-                while (end > start && sbsv_is_space(end[-1])) {
-                    --end;
-                }
-                *end = '\0';
-                buffer->items[buffer->count++] = start;
             }
         }
     }
@@ -312,14 +310,14 @@ sbsv_status sbsv_scan_tokens(
     return SBSV_OK;
 }
 
-static sbsv_status sbsv_tokenize_line_internal(const char* line, sbsv_token_list* out_tokens, int strict) {
+static sbsv_status sbsv_tokenize_line_internal(const char* line, sbsv_token_list* out_tokens, sbsv_scan_mode mode) {
     sbsv_token_buffer buffer = {0};
     sbsv_status status;
     if (line == NULL || out_tokens == NULL) {
         return SBSV_ERR_INVALID_ARG;
     }
     memset(out_tokens, 0, sizeof(*out_tokens));
-    status = sbsv_scan_tokens(line, strlen(line), strict, &buffer);
+    status = sbsv_scan_tokens(line, strlen(line), mode, &buffer);
     if (status != SBSV_OK || buffer.count == 0) {
         free(buffer.items);
         return status;
@@ -331,10 +329,10 @@ static sbsv_status sbsv_tokenize_line_internal(const char* line, sbsv_token_list
 }
 
 sbsv_status sbsv_tokenize_line(const char* line, sbsv_token_list* out_tokens) {
-    return sbsv_tokenize_line_internal(line, out_tokens, 0);
+    return sbsv_tokenize_line_internal(line, out_tokens, SBSV_SCAN_LENIENT);
 }
 sbsv_status sbsv_tokenize_line_strict(const char* line, sbsv_token_list* out_tokens) {
-    return sbsv_tokenize_line_internal(line, out_tokens, 1);
+    return sbsv_tokenize_line_internal(line, out_tokens, SBSV_SCAN_STRICT);
 }
 
 void sbsv_free_token_list(sbsv_token_list* tokens) {
