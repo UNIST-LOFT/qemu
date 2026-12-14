@@ -14,6 +14,7 @@
 #include "e9-ranges.h"
 #include "../tcg/symbolic/symbolic-struct.h"
 #include "sbsv.h"
+#include "qemu/path.h"
 #include "qemu/rcu.h"
 
 #include <fcntl.h>
@@ -197,6 +198,11 @@ static uint32_t *snapshot_replay_external;
 static bool snapshot_replay_boundary_unsupported;
 static bool snapshot_replay_mapped_input;
 static struct stat snapshot_replay_mapped_identity;
+typedef struct SnapshotReplayPath {
+    const char *name;
+    struct stat identity;
+} SnapshotReplayPath;
+static SnapshotReplayPath snapshot_replay_testcase, snapshot_replay_null;
 static bool snapshot_replay_active;
 static bool snapshot_replay_syscall_reported;
 /* Diagnostic negatives only: never captures, outcomes or vector equivalence.
@@ -2815,15 +2821,48 @@ static const char *snapshot_replay_shared_mapping(int fd, uintptr_t prot,
     return NULL;
 }
 
-static bool snapshot_replay_mapped_input_valid(void)
+static bool snapshot_replay_is_null(const struct stat *st)
 {
-    if (!snapshot_replay_mapped_input) return true;
-    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    return S_ISCHR(st->st_mode) && major(st->st_rdev) == 1 && minor(st->st_rdev) == 3;
+}
+
+/* Never canonicalize a guest alias into permission. Require an absolute,
+ * already canonical configured name, including all directory components. */
+static bool snapshot_replay_named_stat(const char *name, struct stat *st)
+{
+    char resolved[PATH_MAX];
+    return name != NULL && name[0] == '/' && realpath(name, resolved) != NULL &&
+        strcmp(name, resolved) == 0 && lstat(name, st) == 0;
+}
+
+static bool snapshot_replay_path_valid(const SnapshotReplayPath *binding)
+{
     struct stat now;
-    if (path != NULL && stat(path, &now) == 0 &&
-        snapshot_replay_same_stat(&snapshot_replay_mapped_identity, &now))
+    return snapshot_replay_named_stat(binding->name, &now) &&
+        snapshot_replay_same_stat(&binding->identity, &now);
+}
+
+/* The parent owns these bindings even when a child closes its last FD.
+ * A changed name permanently disqualifies reuse, including cache hits. */
+static bool snapshot_replay_paths_valid(void)
+{
+    const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
+    const char *reason;
+    struct stat now;
+    if (snapshot_replay_mapped_input &&
+        (name == NULL || stat(name, &now) != 0 ||
+         !snapshot_replay_same_stat(&snapshot_replay_mapped_identity, &now))) {
+        reason = "mapped-testcase-changed";
+    } else if (snapshot_replay_testcase.name &&
+               !snapshot_replay_path_valid(&snapshot_replay_testcase)) {
+        reason = "named-testcase-changed";
+    } else if (snapshot_replay_null.name &&
+               !snapshot_replay_path_valid(&snapshot_replay_null)) {
+        reason = "null-device-changed";
+    } else {
         return true;
-    log_msg("[replay] [restore-failed] [reason mapped-testcase-changed]\n");
+    }
+    log_msg("[replay] [restore-failed] [reason %s]\n", reason);
     snapshot_replay_boundary_unsupported = true;
     return false;
 }
@@ -2859,6 +2898,58 @@ void snapshot_replay_project_stat(int fd, struct stat *st)
     SnapshotReplayInput *input = snapshot_replay_input(fd);
     if (snapshot_replay_input_invalid(input, st) == NULL)
         *st = input->identity;
+    else
+        snapshot_replay_mark_external();
+}
+
+/* Audit only the real successful syscall, before any more guest execution.
+ * The single-threaded child keeps its own COW table, not a parent FD or
+ * shared open-file description. Reuse of an FD must earn a fresh binding. */
+static const char *snapshot_replay_open(abi_long result, int dirfd,
+                                        abi_ulong guest_name, uintptr_t flags)
+{
+    const SnapshotReplayPath *binding = NULL;
+    if (result < 0) return "open-failed";
+    if (dirfd != AT_FDCWD) return "openat-dirfd";
+    char *name = lock_user_string(guest_name);
+    if (name == NULL) return "open-name-unreadable";
+    if (g_strcmp0(name, snapshot_replay_testcase.name) == 0)
+        binding = &snapshot_replay_testcase;
+    else if (g_strcmp0(name, snapshot_replay_null.name) == 0)
+        binding = &snapshot_replay_null;
+    if (binding != NULL && strcmp(path(name), name) != 0) binding = NULL;
+    unlock_user(name, guest_name, 0);
+    if (binding == NULL) return "post-snapshot-path-lookup";
+
+    bool null_device = binding == &snapshot_replay_null;
+    uintptr_t mode = flags & ~(uintptr_t)(TARGET_O_LARGEFILE | TARGET_O_CLOEXEC);
+    /* Linux ignores truncation on the existing null character device. No
+     * create/truncate variant is admissible for an ordinary file. */
+    if (null_device && (mode == (TARGET_O_RDWR | TARGET_O_CREAT | TARGET_O_TRUNC) ||
+                        mode == (TARGET_O_WRONLY | TARGET_O_CREAT | TARGET_O_TRUNC)))
+        mode &= TARGET_O_ACCMODE;
+    if (mode != TARGET_O_RDONLY &&
+        !(null_device && (mode == TARGET_O_WRONLY || mode == TARGET_O_RDWR)))
+        return "open-flags";
+    if (!snapshot_replay_path_valid(binding)) return "open-path-changed";
+
+    SnapshotReplayInput input = {
+        .fd = (int)result,
+        /* Linux x86-64 forces the kernel LARGEFILE bit even when libc's
+         * O_LARGEFILE is zero. F_GETFD reports CLOEXEC separately. */
+        .flags = (int)mode | TARGET_O_LARGEFILE,
+        .fd_flags = (flags & TARGET_O_CLOEXEC) ? FD_CLOEXEC : 0,
+        .identity = binding->identity,
+        .null_device = null_device,
+    };
+    const char *reason = snapshot_replay_input_invalid(&input, NULL);
+    if (reason != NULL) return reason;
+    if (!null_device && lseek(input.fd, 0, SEEK_CUR) != 0)
+        return "open-offset-not-zero";
+    SnapshotReplayInput *slot = snapshot_replay_input(input.fd);
+    if (slot != NULL) *slot = input;
+    else g_array_append_val(snapshot_replay_inputs, input);
+    return NULL;
 }
 
 static void snapshot_replay_invalidate_fd(int fd)
@@ -2944,6 +3035,9 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 if (supported && (input->flags & O_ACCMODE) == O_WRONLY) {
                     supported = result == -TARGET_EBADF;
                     reason = "read-on-write-only-fd";
+                } else if (supported) {
+                    supported = input->null_device ? result == 0 : result >= 0;
+                    reason = "unexpected-read-result";
                 }
                 break;
             case TARGET_NR_write: case TARGET_NR_writev:
@@ -2952,16 +3046,16 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
             case TARGET_NR_pwritev:
 #endif
                 if (fd < 0 && result == -TARGET_EBADF) break;
-                /* Preserve the existing captured-channel write exception;
-                 * it does not confer metadata or input capabilities. */
-                if ((syscall_no == TARGET_NR_write ||
+                /* Captured streams without input capabilities retain the
+                 * write exception. A reopened or stale FD must not inherit it. */
+                input = snapshot_replay_input(fd);
+                if (input == NULL && (syscall_no == TARGET_NR_write ||
                      syscall_no == TARGET_NR_writev) &&
                     (fd == 1 || fd == 2 ||
                      (getenv("PATCH_FD") != NULL &&
                       fd == atoi(getenv("PATCH_FD"))) ||
                      (getenv("PATCH_CACHED_FD") != NULL &&
                       fd == atoi(getenv("PATCH_CACHED_FD"))))) break;
-                input = snapshot_replay_input(fd);
                 reason = snapshot_replay_input_invalid(input, NULL);
                 supported = reason == NULL;
                 if (supported && (input->flags & O_ACCMODE) == O_RDONLY) {
@@ -2970,6 +3064,9 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 } else if (supported && !input->null_device) {
                     supported = false;
                     reason = "write-to-mutable-fd";
+                } else if (supported) {
+                    supported = result >= 0;
+                    reason = "unexpected-write-result";
                 }
                 break;
             case TARGET_NR_fstat:
@@ -2987,7 +3084,8 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 if (fd < 0 && result == -TARGET_EBADF) break;
                 reason = snapshot_replay_input_invalid(
                     snapshot_replay_input(fd), NULL);
-                supported = reason == NULL;
+                supported = reason == NULL && result >= 0;
+                if (reason == NULL && result < 0) reason = "seek-failed";
                 break;
             case TARGET_NR_ioctl:
                 if (fd < 0 && result == -TARGET_EBADF) break;
@@ -3018,14 +3116,19 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 reason = "thread-directed-signal";
                 break;
             case TARGET_NR_openat: case TARGET_NR_open:
-                supported = false;
-                reason = "post-snapshot-path-lookup";
+                reason = syscall_no == TARGET_NR_open
+                    ? snapshot_replay_open(result, AT_FDCWD, syscall_arg0, syscall_arg1)
+                    : snapshot_replay_open(result, fd, syscall_arg1, syscall_arg2);
+                supported = reason == NULL;
                 break;
             /* Only fork-local operations are accepted below.  Clock, entropy
              * and process-identity queries deliberately fall through to the
              * unsupported default: an old branch vector cannot establish the
              * determinism of a child that has not executed yet. */
             case TARGET_NR_close:
+                supported = result == 0 || snapshot_replay_input(fd) == NULL;
+                reason = "close-failed";
+                break;
             case TARGET_NR_brk: case TARGET_NR_munmap: case TARGET_NR_mprotect:
             case TARGET_NR_mremap: case TARGET_NR_madvise:
             case TARGET_NR_rt_sigaction: case TARGET_NR_rt_sigprocmask:
@@ -5524,8 +5627,7 @@ static bool snapshot_replay_capture_input(int fd)
         fstat(fd, &input.identity) != 0) return false;
     /* Linux /dev/null is the immutable character device 1:3, not merely a
      * pathname (which could have been replaced or redirected). */
-    input.null_device = S_ISCHR(input.identity.st_mode) &&
-        major(input.identity.st_rdev) == 1 && minor(input.identity.st_rdev) == 3;
+    input.null_device = snapshot_replay_is_null(&input.identity);
     if (!input.null_device &&
         (!S_ISREG(input.identity.st_mode) ||
          (input.flags & O_ACCMODE) != O_RDONLY ||
@@ -5540,6 +5642,14 @@ static bool snapshot_replay_capture_input(int fd)
  * unsupported instead of promising a repeatable external state. */
 static void snapshot_replay_audit(void)
 {
+    const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
+    if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") == 0 &&
+        snapshot_replay_named_stat(name, &snapshot_replay_testcase.identity) &&
+        S_ISREG(snapshot_replay_testcase.identity.st_mode))
+        snapshot_replay_testcase.name = name;
+    if (snapshot_replay_named_stat("/dev/null", &snapshot_replay_null.identity) &&
+        snapshot_replay_is_null(&snapshot_replay_null.identity))
+        snapshot_replay_null.name = "/dev/null";
     snapshot_replay_plans = g_array_new(FALSE, FALSE, sizeof(SnapshotReplayPlan));
     snapshot_replay_inputs = g_array_new(FALSE, FALSE, sizeof(SnapshotReplayInput));
     snapshot_replay_external = mmap(NULL, sizeof(*snapshot_replay_external),
@@ -5574,7 +5684,7 @@ static void snapshot_replay_audit(void)
 static bool snapshot_replay_restore_inputs(void)
 {
     bool supported = !snapshot_replay_boundary_unsupported &&
-        snapshot_replay_mapped_input_valid();
+        snapshot_replay_paths_valid();
     for (guint i = 0; i < snapshot_replay_inputs->len; i++) {
         SnapshotReplayInput *input = &g_array_index(snapshot_replay_inputs,
                                                    SnapshotReplayInput, i);
@@ -5588,6 +5698,7 @@ static bool snapshot_replay_restore_inputs(void)
             supported = false;
         }
     }
+    if (!supported) snapshot_replay_boundary_unsupported = true;
     return supported;
 }
 
@@ -5928,7 +6039,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     driver->replay_case = false;
     if (waited < 0) exit_with_status(6);
     SnapshotExitInfo *outcome = snapshot_exit_info_ptr();
-    bool external = !snapshot_replay_mapped_input_valid() ||
+    bool external = !snapshot_replay_paths_valid() ||
         __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0;
     if (external) retained->external_unsupported = true;
     bool applied = __atomic_load_n(&shared_trace_data->mutation_plan_applied,
@@ -6234,10 +6345,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                  * Restore before every child, including the generation baseline.
                  * A failed audit does not discard useful diagnostic plans, but
                  * their observations must never become reusable results. */
-                if (!snapshot_replay_restore_inputs()) {
-                    snapshot_replay_boundary_unsupported = true;
-                    replay_reusable = false;
-                }
+                if (!snapshot_replay_restore_inputs()) replay_reusable = false;
                 __atomic_store_n(snapshot_replay_external, 0u, __ATOMIC_RELEASE);
                 snapshot_replay_active = true;
                 snapshot_replay_syscall_reported = false;
@@ -6276,7 +6384,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
             }
             if (driver.replay_mode) {
                 snapshot_replay_active = false;
-                if (!snapshot_replay_mapped_input_valid() ||
+                if (!snapshot_replay_paths_valid() ||
                     __atomic_load_n(snapshot_replay_external, __ATOMIC_ACQUIRE) != 0) {
                     replay_reusable = false;
                 }
