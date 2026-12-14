@@ -28,6 +28,8 @@
 #endif
 #include "qemu.h"
 #include "fd-trans.h"
+#include "signal-common.h"
+#include "snapshot.h"
 
 enum {
     QEMU_IFLA_BR_UNSPEC,
@@ -1328,6 +1330,7 @@ host_to_target_signalfd_siginfo(struct signalfd_siginfo *tinfo,
                                 const struct signalfd_siginfo *info)
 {
     int sig = host_to_target_signal(info->ssi_signo);
+    int code = guest_signal_code(info->ssi_signo, info->ssi_code);
 
     /* linux/signalfd.h defines a ssi_addr_lsb
      * not defined in sys/signalfd.h but used by some kernels
@@ -1345,8 +1348,8 @@ host_to_target_signalfd_siginfo(struct signalfd_siginfo *tinfo,
 
     tinfo->ssi_signo = tswap32(sig);
     tinfo->ssi_errno = tswap32(tinfo->ssi_errno);
-    tinfo->ssi_code = tswap32(info->ssi_code);
-    tinfo->ssi_pid = tswap32(info->ssi_pid);
+    tinfo->ssi_code = tswap32(code);
+    tinfo->ssi_pid = tswap32(snapshot_replay_sender_pid(info->ssi_pid));
     tinfo->ssi_uid = tswap32(info->ssi_uid);
     tinfo->ssi_fd = tswap32(info->ssi_fd);
     tinfo->ssi_tid = tswap32(info->ssi_tid);

@@ -16,6 +16,8 @@
 #include "sbsv.h"
 #include "qemu/path.h"
 #include "qemu/rcu.h"
+#include "exec/exec-all.h"
+#include <sys/syscall.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -183,9 +185,16 @@ typedef struct SnapshotReplayPlan {
     bool external_unsupported;
 } SnapshotReplayPlan;
 static GArray *snapshot_replay_plans;
+/* FD -> open-file description. A fresh open never inherits the old ID,
+ * even when it returns the same FD, flags and inode. */
 static GHashTable *snapshot_guest_fds;
+static uintptr_t snapshot_next_description;
+static GArray *snapshot_immutable_maps;
+static pid_t snapshot_vpid, snapshot_vtid;
+static bool snapshot_restart_entrypoint;
 typedef struct SnapshotReplayInput {
     int fd;
+    uintptr_t description;
     int flags;
     int fd_flags;
     off_t offset;
@@ -562,17 +571,24 @@ void snapshot_protect_mapping(target_ulong addr, target_ulong len) {
     binradar_protected_mappings = g_list_prepend(binradar_protected_mappings, map);
 }
 
-bool snapshot_addr_is_protected(target_ulong addr) {
-    for (GList *node = binradar_protected_mappings; node != NULL; node = node->next) {
-        SnapshotMapping *map = (SnapshotMapping *)node->data;
-        if (map == NULL) {
-            continue;
-        }
-        if (addr >= map->start && addr < map->start + map->len) {
-            return true;
-        }
+static bool snapshot_mapping_overlaps(const SnapshotMapping *map,
+                                      target_ulong addr, target_ulong len)
+{
+    return len && map->len && (addr < map->start ? map->start - addr < len
+                                                : addr - map->start < map->len);
+}
+
+static bool snapshot_range_is_protected(target_ulong addr, target_ulong len)
+{
+    for (GList *node = binradar_protected_mappings; node; node = node->next) {
+        if (snapshot_mapping_overlaps(node->data, addr, len)) return true;
     }
     return false;
+}
+
+bool snapshot_addr_is_protected(target_ulong addr)
+{
+    return snapshot_range_is_protected(addr, 1);
 }
 
 static void exit_with_status(int status) {
@@ -591,10 +607,9 @@ static void exit_with_status(int status) {
     if (!afl_fork_child && snapshot_replay_external != NULL)
         munmap(snapshot_replay_external, sizeof(*snapshot_replay_external));
     snapshot_modification_manager_reset(false);
-    /* Only the snapshot parent owns the feedback staging tree.  A forkserver
-     * child inherits the manager through fork() but must never unlink or
-     * rmdir the parent's staged pairs when it exits early - including the
-     * deliberate exit on a mutation-validation failure. */
+    if (!afl_fork_child && snapshot_immutable_maps != NULL)
+        g_array_free(snapshot_immutable_maps, TRUE);
+    /* Only the parent owns staged feedback and its publication. */
     if (binradar_manager != NULL && !afl_fork_child) {
         binradar_cache_feedback_release(binradar_manager);
     }
@@ -700,26 +715,6 @@ void snapshot_init_binradar_patch_shm(uintptr_t key) {
                 exit_with_status(1);
             }
             binradar_manager->feedback_dir = g_strdup(feedback_dir);
-            binradar_manager->feedback_staged_pairs =
-                g_ptr_array_new_with_free_func(g_free);
-            /* Remove a same-PID staging tree after PID reuse.  Other
-             * crash-left .staging-* directories are ignored by export. */
-            char *stale = g_strdup_printf("%s/.staging-%ld", feedback_dir,
-                                          (long)getpid());
-            if (g_file_test(stale, G_FILE_TEST_IS_DIR)) {
-                GDir *dir = g_dir_open(stale, 0, NULL);
-                const char *entry;
-                if (dir != NULL) {
-                    while ((entry = g_dir_read_name(dir)) != NULL) {
-                        char *path = g_build_filename(stale, entry, NULL);
-                        unlink(path);
-                        g_free(path);
-                    }
-                    g_dir_close(dir);
-                }
-                rmdir(stale);
-            }
-            g_free(stale);
             log_msg("[binradar] [feedback] [enabled] [dir %s]\n",
                     feedback_dir);
         }
@@ -845,6 +840,11 @@ static void snapshot_dump_query_window(Query* q, Expr *e) {
 }
 
 uint8_t snapshot_on_entrypoint_hit(target_ulong pc) {
+    if (snapshot_restart_entrypoint) {
+        /* Restarted the untouched instruction, not a second function call. */
+        snapshot_restart_entrypoint = false;
+        return 0;
+    }
     snapshot_load_binradar_env();
     binradar_entrypoint_hit_count += 1;
     /* This process has now entered the patch function.  A finding published
@@ -876,13 +876,21 @@ static int use_trace = -1;
 static int trace_fd = -1;
 static int use_log = -1;
 static int log_fd = -1;
+static int diagnostic_fd = -1;
+static bool direct_stderr;
+
+bool snapshot_diagnostic_fd(int fd)
+{
+    return fd > STDERR_FILENO &&
+        (fd == diagnostic_fd || fd == trace_fd || fd == log_fd);
+}
 
 static void trace_mem_init(void) {
     if (use_trace != -1) return;
     char* trace_file = getenv("BINRADAR_TRACE_FILE");
     if (trace_file == NULL) {
         use_trace = 1;
-        trace_fd = STDERR_FILENO;
+        trace_fd = fileno(stderr);
     } else if (strcmp(trace_file, "none") == 0) {
         use_trace = 0;
     } else {
@@ -901,7 +909,7 @@ static void log_msg_init(void) {
     char* log_file = getenv("BINRADAR_TRACER_LOG_FILE");
     if (log_file == NULL) {
         use_log = 1;
-        log_fd = STDERR_FILENO;
+        log_fd = fileno(stderr);
     } else if (strcmp(log_file, "none") == 0) {
         use_log = 0;
     } else {
@@ -1055,6 +1063,29 @@ CoverageEdge* coverage_edge_copy(const CoverageEdge* edge) {
 static SnapshotExitInfo *snapshot_exit_info_ptr(void) {
     if (shared_trace_data == NULL) return NULL;
     return &shared_trace_data->exit_info;
+}
+
+void snapshot_record_host_failure(int host_signal, uintptr_t host_fault_addr)
+{
+    if (shared_trace_data == NULL) return;
+    SnapshotExitInfo *info = &shared_trace_data->exit_info;
+    info->target_signal = 0;
+    info->host_signal = host_signal;
+    info->host_fault_addr = host_fault_addr;
+    __atomic_store_n(&info->valid, 0, __ATOMIC_RELEASE);
+}
+
+/* Guest fatal signals terminate via _exit. A host signal outside a driver
+ * deadline/cancellation always invalidates even a previously published exit. */
+static bool snapshot_host_failure(int waited, uint32_t status)
+{
+    if (waited != 0 || !WIFSIGNALED(status)) return false;
+    SnapshotExitInfo *info = snapshot_exit_info_ptr();
+    log_msg("[tracer] [host-fault] [signal %d] [host_fault_addr %lx] "
+            "[guest-evidence false]\n", WTERMSIG(status),
+            info ? info->host_fault_addr : 0ul);
+    if (info) __atomic_store_n(&info->valid, 0, __ATOMIC_RELEASE);
+    return true;
 }
 
 static void snapshot_exit_info_capture(SnapshotExitInfo *info, CPUArchState *env) {
@@ -1275,6 +1306,9 @@ static void snapshot_emit_crash_rows(const SnapshotExitInfo *info)
 {
     if (info == NULL) return;
     snapshot_emit_fault_reference(info);
+    log_msg("[snapshot] [fault-address] [guest_fault_addr %lx] "
+            "[host_fault_addr %lx] [guest_pc %lx]\n",
+            info->guest_fault_addr, info->host_fault_addr, info->guest_pc);
     log_msg("[snapshot] [exit] [crash] [entrypoint-hit %lu]\n",
              binradar_entrypoint_hit_count);
     snapshot_log_cursor_indices(info);
@@ -1329,6 +1363,10 @@ static void snapshot_record_guest_crash_with_reference(
     info->si_code = si_code;
     info->exit_code = (host_signal > 0) ? (128 + host_signal) : -target_signal;
     info->host_fault_addr = host_fault_addr;
+    /* For a signal the incoming address is si_addr, not an instruction
+     * identity. Keep it diagnostic-only before resolving the guest PC. */
+    info->guest_fault_addr = reference_source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL
+        ? reference_addr : 0;
     snapshot_exit_info_capture(info, cpu_env);
     ProvenanceFaultSite resolved_site = {0};
     if (reference_source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL) {
@@ -1418,12 +1456,11 @@ void snapshot_record_guest_crash(CPUArchState *cpu_env, int target_signal,
                                  uintptr_t host_fault_addr,
                                  const char *reason)
 {
-    (void)fault_addr;
     snapshot_record_guest_crash_with_reference(
         cpu_env, target_signal, host_signal, si_code, host_fault_addr, reason,
         target_signal > 0 ? SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL
                           : SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE,
-        0, NULL);
+        fault_addr, NULL);
 }
 
 static bool reserve_read_access_index(uint32_t *counter, uint32_t capacity,
@@ -2501,6 +2538,8 @@ bool snapshot_is_taken(void) {
 }
 
 void snapshot_init(void) {
+    diagnostic_fd = fileno(stderr);
+    direct_stderr = diagnostic_fd == STDERR_FILENO && fcntl(STDERR_FILENO, F_GETFD) >= 0;
     memset(&mr_manager, 0, sizeof(SnapshotMemRegionManager));
     next_dyn_frame_id = 1;
     init_mr_manager();
@@ -2624,6 +2663,8 @@ void snapshot_write_access(SnapshotMemAccess *mem_access) {
 SnapshotReadToken snapshot_read_access(CPUArchState *env, SnapshotMemAccess *mem_access) {
     SnapshotReadToken none = {0};
     if (!forkserver_installed || shared_trace_data == NULL) return none;
+    bool witness_only = mutation_analysis_started && afl_fork_child;
+    if (witness_only && !snapshot_child_read_witness_armed) return none;
     uintptr_t addr = mem_access->addr;
     uintptr_t size = mem_access->size;
     /* The successful child load supplies the physical bytes.  A caller that
@@ -2663,6 +2704,7 @@ SnapshotReadToken snapshot_read_access(CPUArchState *env, SnapshotMemAccess *mem
             lane, access_id, mem_access->pc, (target_ulong)addr,
             (uint32_t)size, shared_trace_data->run_epoch, observed);
     }
+    if (witness_only) return none;
 
     if (pointer_event) {
         SnapshotReadToken token = add_read_access_pointer(
@@ -2763,6 +2805,18 @@ void snapshot_replay_mark_external(void)
     }
 }
 
+pid_t snapshot_replay_identity(bool thread)
+{
+    return afl_fork_child && snapshot_replay_active
+        ? (thread ? snapshot_vtid : snapshot_vpid) : 0;
+}
+
+pid_t snapshot_replay_sender_pid(pid_t host_pid)
+{
+    pid_t pid = snapshot_replay_identity(false);
+    return pid && host_pid == getpid() ? pid : host_pid;
+}
+
 static SnapshotReplayInput *snapshot_replay_input(int fd)
 {
     if (snapshot_replay_inputs != NULL) {
@@ -2790,6 +2844,105 @@ static bool snapshot_replay_same_stat(const struct stat *a, const struct stat *b
         a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+/* Zero old_size is meaningful for mremap. Never confuse it with a wrapped
+ * alignment, or let the exclusive end of a tracked interval wrap. */
+static bool snapshot_page_span(target_ulong addr, target_ulong len, target_ulong *span)
+{
+    target_ulong rounded = TARGET_PAGE_ALIGN(len);
+    if (rounded < len || addr > (target_ulong)-1 - rounded) return false;
+    *span = rounded;
+    return true;
+}
+
+/* Mappings outlive their FDs. Private pages may become writable via COW;
+ * both kinds retain the execution and remap restrictions until replaced. */
+typedef struct {
+    SnapshotMapping pages;
+    bool shared;
+} SnapshotReplayMapping;
+
+static void snapshot_immutable_map(target_ulong addr, target_ulong span, bool shared)
+{
+    SnapshotReplayMapping map = { .pages = {addr, span}, .shared = shared };
+    if (!snapshot_immutable_maps)
+        snapshot_immutable_maps = g_array_new(FALSE, FALSE, sizeof(map));
+    g_array_append_val(snapshot_immutable_maps, map);
+}
+
+static bool snapshot_immutable_overlap(target_ulong addr, target_ulong len,
+                                       bool shared_only)
+{
+    if (!snapshot_immutable_maps) return false;
+    for (guint i = 0; i < snapshot_immutable_maps->len; ++i) {
+        SnapshotReplayMapping *map = &g_array_index(snapshot_immutable_maps,
+                                                     SnapshotReplayMapping, i);
+        if ((!shared_only || map->shared) &&
+            snapshot_mapping_overlaps(&map->pages, addr, len)) return true;
+    }
+    return false;
+}
+
+/* Forget only the pages actually unmapped. A middle hole must not revoke
+ * either surviving fragment's protection or taint future anonymous reuse. */
+static void snapshot_immutable_unmap(target_ulong start, target_ulong len)
+{
+    if (!snapshot_immutable_maps) return;
+    target_ulong end = start + len;
+    for (guint i = snapshot_immutable_maps->len; i-- > 0;) {
+        SnapshotReplayMapping *entry = &g_array_index(snapshot_immutable_maps,
+                                                       SnapshotReplayMapping, i);
+        SnapshotMapping *map = &entry->pages;
+        if (!snapshot_mapping_overlaps(map, start, len)) continue;
+        target_ulong old_end = map->start + map->len;
+        if (map->start < start) {
+            map->len = start - map->start;
+            if (old_end > end) snapshot_immutable_map(end, old_end - end, entry->shared);
+        } else if (old_end > end) {
+            map->start = end;
+            map->len = old_end - end;
+        } else {
+            g_array_remove_index_fast(snapshot_immutable_maps, i);
+        }
+    }
+}
+
+const char *snapshot_replay_mapping_refusal(int nr, abi_ulong addr, abi_ulong len,
+                                            abi_ulong arg3, abi_ulong flags,
+                                            abi_ulong new_addr)
+{
+    if (!snapshot_replay_identity(false)) return NULL;
+    if (nr == TARGET_NR_mmap && !(flags & TARGET_MAP_FIXED)) return NULL;
+    if (!snapshot_page_span(addr, len, &len)) return "mapping-range-overflow";
+    if (nr == TARGET_NR_mprotect) {
+        if ((arg3 & (PROT_WRITE | PROT_EXEC)) &&
+            snapshot_immutable_overlap(addr, len, !(arg3 & PROT_EXEC)))
+            return "immutable-map-permission";
+        return NULL;
+    }
+    if (nr == TARGET_NR_mremap) {
+        /* old_size == 0 can clone a shared mapping. */
+        if (snapshot_immutable_overlap(addr, len ?: TARGET_PAGE_SIZE, false))
+            return "immutable-map-remap";
+        if (!(flags & MREMAP_FIXED)) return NULL;
+        addr = new_addr;
+        if (!snapshot_page_span(addr, arg3, &len)) return "mapping-range-overflow";
+        if (snapshot_immutable_overlap(addr, len, false)) return "protected-fixed-mapping";
+    } else if (!(flags & TARGET_MAP_ANONYMOUS) || !(flags & TARGET_MAP_PRIVATE) ||
+               (flags & TARGET_MAP_SHARED)) {
+        return "child-file-or-shared-mapping";
+    }
+    if (snapshot_range_is_protected(addr, len)) return "protected-fixed-mapping";
+    return NULL;
+}
+
+/* These hints do not change the backing object, permissions or sharing.
+ * Keep unknown target bits visible even when QEMU drops them in translation. */
+static uintptr_t snapshot_file_map_type(uintptr_t flags)
+{
+    return flags & ~(uintptr_t)(TARGET_MAP_POPULATE | TARGET_MAP_NORESERVE |
+                                TARGET_MAP_DENYWRITE);
+}
+
 /* A Linux MAP_SHARED mapping opened O_RDONLY cannot acquire write access
  * via mprotect. Require the actual immutable FROM_FILE testcase, not just
  * any readable FD. Retain its identity even if the prefix closes the FD. */
@@ -2800,12 +2953,11 @@ static const char *snapshot_replay_shared_mapping(int fd, uintptr_t prot,
 {
     struct stat mapped, named;
     const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
-    if (flags != TARGET_MAP_SHARED || prot != PROT_READ)
+    if (snapshot_file_map_type(flags) != TARGET_MAP_SHARED || prot != PROT_READ)
         return "shared-map-not-read-only-file";
     if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY ||
         fstat(fd, &mapped) != 0 || !S_ISREG(mapped.st_mode) ||
-        mapped.st_size <= 0 || offset >= (uint64_t)mapped.st_size ||
-        length > (uint64_t)mapped.st_size - offset)
+        offset > INT64_MAX || length > INT64_MAX - offset)
         return "shared-map-fd-or-extent";
     if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") != 0 ||
         path == NULL || stat(path, &named) != 0 ||
@@ -2888,18 +3040,49 @@ static const char *snapshot_replay_input_invalid(SnapshotReplayInput *input,
     return reason;
 }
 
+static const char *snapshot_replay_mmap(abi_long result, uintptr_t len,
+                                        uintptr_t prot, uintptr_t flags,
+                                        int fd, uintptr_t offset)
+{
+    /* Dispatch refusals take precedence. An actual failure installs no pages. */
+    if (result < 0 || ((flags & TARGET_MAP_ANONYMOUS) && !(flags & TARGET_MAP_SHARED)))
+        return NULL;
+    uintptr_t type = snapshot_file_map_type(flags);
+    if (prot != PROT_READ || (type != TARGET_MAP_PRIVATE && type != TARGET_MAP_SHARED))
+        return "child-file-or-shared-mapping";
+    SnapshotReplayInput *input = snapshot_replay_input(fd);
+    const char *reason = snapshot_replay_input_invalid(input, NULL);
+    if (reason) return reason;
+    /* EOF is part of the immutable binding. The last partial page is zero
+     * padded and access to wholly unbacked pages raises guest SIGBUS. */
+    if (input->null_device || (input->flags & O_ACCMODE) != O_RDONLY ||
+        offset > INT64_MAX || len > INT64_MAX - offset)
+        return "child-map-fd-or-extent";
+    /* This permanent parent-owned binding, unlike any assignment made by
+     * the fork, survives close/munmap and is rechecked after wait and before
+     * cache lookup. A matching FD alone never binds a missing/alias name. */
+    if (!snapshot_replay_testcase.name ||
+        !snapshot_replay_same_stat(&input->identity, &snapshot_replay_testcase.identity) ||
+        !snapshot_replay_paths_valid())
+        return "child-map-not-immutable-testcase";
+    snapshot_immutable_map(result, len, type == TARGET_MAP_SHARED);
+    return NULL;
+}
+
 /* Explicit resident metadata snapshot, not a fabricated syscall result.  The
  * caller has already performed a real successful fstat.  Preserve the normal
  * target conversion, guest-pointer checks, return value and provenance path. */
-void snapshot_replay_project_stat(int fd, struct stat *st)
+const char *snapshot_replay_project_stat(int fd, struct stat *st)
 {
     if (!afl_fork_child || !snapshot_replay_active ||
-        snapshot_replay_external == NULL) return;
+        snapshot_replay_external == NULL) return NULL;
     SnapshotReplayInput *input = snapshot_replay_input(fd);
-    if (snapshot_replay_input_invalid(input, st) == NULL)
-        *st = input->identity;
-    else
-        snapshot_replay_mark_external();
+    /* The private observation pipe is not a replay input. Only the completed
+     * syscall has both the authenticated thunk and the guest copy-out result. */
+    if (!input) return NULL;
+    const char *reason = snapshot_replay_input_invalid(input, st);
+    if (!reason) *st = input->identity;
+    return reason;
 }
 
 /* Audit only the real successful syscall, before any more guest execution.
@@ -2922,12 +3105,12 @@ static const char *snapshot_replay_open(abi_long result, int dirfd,
     if (binding == NULL) return "post-snapshot-path-lookup";
 
     bool null_device = binding == &snapshot_replay_null;
-    uintptr_t mode = flags & ~(uintptr_t)(TARGET_O_LARGEFILE | TARGET_O_CLOEXEC);
-    /* Linux ignores truncation on the existing null character device. No
-     * create/truncate variant is admissible for an ordinary file. */
-    if (null_device && (mode == (TARGET_O_RDWR | TARGET_O_CREAT | TARGET_O_TRUNC) ||
-                        mode == (TARGET_O_WRONLY | TARGET_O_CREAT | TARGET_O_TRUNC)))
-        mode &= TARGET_O_ACCMODE;
+    uintptr_t mode = flags & ~(uintptr_t)(TARGET_O_LARGEFILE | TARGET_O_CLOEXEC |
+                                         TARGET_O_NOCTTY);
+    if (null_device)
+        mode &= ~(uintptr_t)(TARGET_O_CREAT | TARGET_O_TRUNC | TARGET_O_APPEND);
+    else
+        mode &= ~(uintptr_t)(TARGET_O_NONBLOCK | TARGET_O_NOFOLLOW);
     if (mode != TARGET_O_RDONLY &&
         !(null_device && (mode == TARGET_O_WRONLY || mode == TARGET_O_RDWR)))
         return "open-flags";
@@ -2937,7 +3120,11 @@ static const char *snapshot_replay_open(abi_long result, int dirfd,
         .fd = (int)result,
         /* Linux x86-64 forces the kernel LARGEFILE bit even when libc's
          * O_LARGEFILE is zero. F_GETFD reports CLOEXEC separately. */
-        .flags = (int)mode | TARGET_O_LARGEFILE,
+        .description = ++snapshot_next_description,
+        .flags = (int)mode | TARGET_O_LARGEFILE |
+            ((flags & TARGET_O_APPEND) ? O_APPEND : 0) |
+            ((flags & TARGET_O_NONBLOCK) ? O_NONBLOCK : 0) |
+            ((flags & TARGET_O_NOFOLLOW) ? O_NOFOLLOW : 0),
         .fd_flags = (flags & TARGET_O_CLOEXEC) ? FD_CLOEXEC : 0,
         .identity = binding->identity,
         .null_device = null_device,
@@ -2952,10 +3139,35 @@ static const char *snapshot_replay_open(abi_long result, int dirfd,
     return NULL;
 }
 
-static void snapshot_replay_invalidate_fd(int fd)
+static const char *snapshot_replay_duplicate(int fd, abi_long result, bool cloexec)
+{
+    if (result < 0) return "dup-failed";
+    SnapshotReplayInput *source = snapshot_replay_input(fd);
+    const char *reason = snapshot_replay_input_invalid(source, NULL);
+    /* dup2(fd, fd) preserves even the per-descriptor CLOEXEC bit. */
+    if (reason || fd == result) return reason;
+    SnapshotReplayInput copy = *source;
+    copy.fd = result;
+    copy.fd_flags = cloexec ? FD_CLOEXEC : 0;
+    reason = snapshot_replay_input_invalid(&copy, NULL);
+    if (reason) return reason;
+    SnapshotReplayInput *slot = snapshot_replay_input(copy.fd);
+    if (slot) *slot = copy;
+    else g_array_append_val(snapshot_replay_inputs, copy);
+    return NULL;
+}
+
+static void snapshot_replay_invalidate_fd(int fd, bool aliases)
 {
     SnapshotReplayInput *input = snapshot_replay_input(fd);
-    if (input != NULL) input->invalidated = true;
+    if (!input) return;
+    input->invalidated = true;
+    if (!aliases) return;
+    for (guint i = 0; i < snapshot_replay_inputs->len; ++i) {
+        SnapshotReplayInput *alias = &g_array_index(snapshot_replay_inputs,
+                                                     SnapshotReplayInput, i);
+        if (alias->description == input->description) alias->invalidated = true;
+    }
 }
 
 // Syscall Hook
@@ -2964,8 +3176,16 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                       uintptr_t syscall_arg0, uintptr_t syscall_arg1,
                       uintptr_t syscall_arg2, uintptr_t syscall_arg3,
                       uintptr_t syscall_arg4, uintptr_t syscall_arg5,
-                      uintptr_t syscall_arg6, uintptr_t ret_val) {
+                      uintptr_t syscall_arg6, uintptr_t ret_val,
+                      const char *replay_refusal) {
     bool bounded_effects = true;
+    if (!afl_fork_child && snapshot_is_binradar() && (abi_long)ret_val >= 0 &&
+        (syscall_no == TARGET_NR_mmap || syscall_no == TARGET_NR_munmap ||
+         syscall_no == TARGET_NR_mremap)) {
+        snapshot_elf_mapping(env, syscall_no, syscall_arg0, syscall_arg1,
+                             syscall_arg2, syscall_arg3, syscall_arg4,
+                             syscall_arg5, ret_val);
+    }
     bool observation_probe = snapshot_brobs_syscall(env, syscall_no,
         syscall_arg0, syscall_arg1, syscall_arg2, (abi_long)ret_val);
     if (g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0) {
@@ -2978,18 +3198,35 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
 #ifdef TARGET_NR_fcntl64
         fcntl_call |= syscall_no == TARGET_NR_fcntl64;
 #endif
+        target_ulong span = 0;
+        if (result >= 0 && (syscall_no == TARGET_NR_mmap || syscall_no == TARGET_NR_munmap)) {
+            target_ulong start = syscall_no == TARGET_NR_mmap ? result : syscall_arg0;
+            if (!snapshot_page_span(start, syscall_arg1, &span) || !span) {
+                replay_refusal = "mapping-range-overflow";
+                if (!afl_fork_child) snapshot_replay_boundary_unsupported = true;
+            } else if (syscall_no == TARGET_NR_munmap || (syscall_arg3 & TARGET_MAP_FIXED)) {
+                snapshot_immutable_unmap(start, span);
+            }
+        }
         if (!afl_fork_child && result >= 0 && !snapshot_replay_boundary_unsupported) {
             if (syscall_no == TARGET_NR_mmap && (syscall_arg3 & TARGET_MAP_SHARED)) {
                 int map_fd = (int32_t)(uint32_t)syscall_arg4;
                 const char *reason = snapshot_replay_shared_mapping(
-                    map_fd, syscall_arg2, syscall_arg3, syscall_arg1, syscall_arg5);
+                    map_fd, syscall_arg2, syscall_arg3, span, syscall_arg5);
                 if (reason != NULL) {
                     snapshot_replay_boundary_unsupported = true;
                     log_msg("[replay] [unsupported-boundary] [reason %s] "
                             "[fd %d] [prot %lx] [flags %lx] [length %lu] "
                             "[offset %lu]\n", reason, map_fd, syscall_arg2,
                             syscall_arg3, syscall_arg1, syscall_arg5);
+                } else {
+                    snapshot_immutable_map(result, span, true);
                 }
+            } else if (syscall_no == TARGET_NR_mremap &&
+                       (snapshot_immutable_overlap(syscall_arg0, syscall_arg1 ?: TARGET_PAGE_SIZE, false) ||
+                        snapshot_immutable_overlap(result, syscall_arg2, false))) {
+                snapshot_replay_boundary_unsupported = true;
+                log_msg("[replay] [unsupported-boundary] [reason immutable-map-remap]\n");
             } else if (syscall_no == TARGET_NR_clone || syscall_no == TARGET_NR_fork ||
                        syscall_no == TARGET_NR_vfork) {
                 snapshot_replay_boundary_unsupported = true;
@@ -2997,26 +3234,41 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                         "[nr %lu]\n", syscall_no);
             }
         }
-        if ((syscall_no == TARGET_NR_open || syscall_no == TARGET_NR_openat ||
-             syscall_no == TARGET_NR_dup || syscall_no == TARGET_NR_dup2 ||
-             syscall_no == TARGET_NR_dup3 ||
-             (fcntl_call && ((int)syscall_arg1 == TARGET_F_DUPFD ||
-                            (int)syscall_arg1 == TARGET_F_DUPFD_CLOEXEC))) &&
-            result >= 0) {
-            g_hash_table_add(snapshot_guest_fds, GINT_TO_POINTER((int)result));
-            /* Never grant an inherited capability to a replacement binding.
-             * dup2(fd, fd) is the one successful duplication with no rebind. */
-            if (syscall_no != TARGET_NR_dup2 || fd != (int)result)
-                snapshot_replay_invalidate_fd((int)result);
+        bool duplicate = syscall_no == TARGET_NR_dup || syscall_no == TARGET_NR_dup2 ||
+            syscall_no == TARGET_NR_dup3 ||
+            (fcntl_call && ((int)syscall_arg1 == TARGET_F_DUPFD ||
+                            (int)syscall_arg1 == TARGET_F_DUPFD_CLOEXEC));
+        /* A standalone diagnostic stream is output-only. Closing or replacing
+         * it, even in the prefix, must not authorize a later occupant of fd 2. */
+        if ((syscall_no == TARGET_NR_close && fd == STDERR_FILENO && result == 0) ||
+            (duplicate && result == STDERR_FILENO && fd != STDERR_FILENO))
+            direct_stderr = false;
+        if (result >= 0 && (duplicate || syscall_no == TARGET_NR_open ||
+                            syscall_no == TARGET_NR_openat)) {
+            if (!afl_fork_child) {
+                gpointer description = duplicate ? g_hash_table_lookup(
+                    snapshot_guest_fds, GINT_TO_POINTER(fd)) : NULL;
+                if (!description) {
+                    description = GSIZE_TO_POINTER(++snapshot_next_description);
+                    if (duplicate)
+                        g_hash_table_insert(snapshot_guest_fds, GINT_TO_POINTER(fd), description);
+                }
+                g_hash_table_insert(snapshot_guest_fds, GINT_TO_POINTER((int)result), description);
+            } else if (syscall_no != TARGET_NR_dup2 || fd != (int)result) {
+                /* Invalidate before checking the new source, even on refusal. */
+                snapshot_replay_invalidate_fd((int)result, false);
+            }
         }
         if (syscall_no == TARGET_NR_close && result == 0) {
-            g_hash_table_remove(snapshot_guest_fds, GINT_TO_POINTER(fd));
-            snapshot_replay_invalidate_fd(fd);
+            if (!afl_fork_child)
+                g_hash_table_remove(snapshot_guest_fds, GINT_TO_POINTER(fd));
+            else
+                snapshot_replay_invalidate_fd(fd, false);
         }
         if (fcntl_call && result >= 0 &&
             ((int)syscall_arg1 == TARGET_F_SETFL ||
              (int)syscall_arg1 == TARGET_F_SETFD))
-            snapshot_replay_invalidate_fd(fd);
+            snapshot_replay_invalidate_fd(fd, (int)syscall_arg1 == TARGET_F_SETFL);
         /* A replay child may only repeat work whose observable effect is
          * local to this fork.  Anything it cannot isolate marks the case
          * unavailable instead of returning an unrepeatable result. */
@@ -3025,7 +3277,16 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
             bool supported = true;
             const char *reason = "unsupported-syscall-family";
             SnapshotReplayInput *input;
-            if (!observation_probe) switch (syscall_no) {
+            if (replay_refusal) {
+                supported = false;
+                reason = replay_refusal;
+            } else if (duplicate) {
+                bool cloexec = (syscall_no == TARGET_NR_dup3 &&
+                                (syscall_arg2 & TARGET_O_CLOEXEC)) ||
+                    (fcntl_call && (int)syscall_arg1 == TARGET_F_DUPFD_CLOEXEC);
+                reason = snapshot_replay_duplicate(fd, result, cloexec);
+                supported = !reason;
+            } else if (!observation_probe) switch (syscall_no) {
             case TARGET_NR_read: case TARGET_NR_pread64:
             case TARGET_NR_readv: case TARGET_NR_preadv:
                 if (fd < 0 && result == -TARGET_EBADF) break;
@@ -3051,7 +3312,8 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 input = snapshot_replay_input(fd);
                 if (input == NULL && (syscall_no == TARGET_NR_write ||
                      syscall_no == TARGET_NR_writev) &&
-                    (fd == 1 || fd == 2 ||
+                    (fd == STDOUT_FILENO ||
+                     (fd == STDERR_FILENO && direct_stderr && result >= 0) ||
                      (getenv("PATCH_FD") != NULL &&
                       fd == atoi(getenv("PATCH_FD"))) ||
                      (getenv("PATCH_CACHED_FD") != NULL &&
@@ -3069,16 +3331,23 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                     reason = "unexpected-write-result";
                 }
                 break;
+            /* newfstatat was checked on the locked path before copy-out. */
+            case TARGET_NR_newfstatat:
             case TARGET_NR_fstat:
 #ifdef TARGET_NR_fstat64
             case TARGET_NR_fstat64:
 #endif
                 if (fd < 0 && result == -TARGET_EBADF) break;
-                reason = snapshot_replay_input_invalid(
-                    snapshot_replay_input(fd), NULL);
-                supported = reason == NULL && result == 0;
-                if (reason == NULL && result != 0)
-                    reason = "stat-result-not-success";
+                /* Projection checked the actual host result. Only an
+                 * authenticated probe may use an untracked descriptor. */
+                input = snapshot_replay_input(fd);
+                supported = input != NULL && result == 0;
+                reason = input ? "stat-result-not-success" : "unaudited-fd";
+                break;
+            case TARGET_NR_fcntl:
+                reason = snapshot_replay_input_invalid(snapshot_replay_input(fd), NULL);
+                supported = !reason && result >= 0 &&
+                    ((int)syscall_arg1 == TARGET_F_GETFD || (int)syscall_arg1 == TARGET_F_GETFL);
                 break;
             case TARGET_NR_lseek:
                 if (fd < 0 && result == -TARGET_EBADF) break;
@@ -3100,19 +3369,22 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                 }
                 break;
             case TARGET_NR_mmap:
-                supported = (syscall_arg3 & TARGET_MAP_ANONYMOUS) &&
-                    !(syscall_arg3 & TARGET_MAP_SHARED);
-                reason = "child-file-or-shared-mapping";
+                reason = snapshot_replay_mmap(result, span, syscall_arg2,
+                    syscall_arg3, (int)syscall_arg4, syscall_arg5);
+                supported = !reason;
                 break;
             case TARGET_NR_gettid: case TARGET_NR_getpid:
+                supported = result == snapshot_replay_identity(syscall_no == TARGET_NR_gettid);
+                reason = "process-or-thread-identity";
+                break;
             case TARGET_NR_set_tid_address:
-                /* Even an eventual self-abort does not prove the returned
-                 * identity was never consumed by guest control flow. */
                 supported = false;
                 reason = "process-or-thread-identity";
                 break;
-            case TARGET_NR_tgkill: case TARGET_NR_tkill:
-                supported = false;
+            case TARGET_NR_kill: case TARGET_NR_tgkill: case TARGET_NR_tkill:
+                /* Non-self requests were refused before any host send. */
+                supported = result == 0 || result == -TARGET_ERESTARTSYS ||
+                    result == -TARGET_EINVAL;
                 reason = "thread-directed-signal";
                 break;
             case TARGET_NR_openat: case TARGET_NR_open:
@@ -4629,7 +4901,7 @@ static void snapshot_mutation_baseline_fill_common(
     entry->size = size;
     entry->eligible = true;
     entry->typed_eligible = true;
-    entry->protected_addr = snapshot_addr_is_protected(entry->addr);
+    entry->protected_addr = snapshot_range_is_protected(entry->addr, size);
     entry->expr_index = expr_index;
     entry->query_index = query_index;
 }
@@ -5620,7 +5892,12 @@ static void snapshot_plan_attempt_log(
 static bool snapshot_replay_capture_input(int fd)
 {
     SnapshotReplayInput input = {.fd = fd};
+    if (snapshot_diagnostic_fd(fd)) return false;
     if (snapshot_replay_input(fd) != NULL) return true;
+    if (snapshot_guest_fds)
+        input.description = GPOINTER_TO_SIZE(g_hash_table_lookup(
+            snapshot_guest_fds, GINT_TO_POINTER(fd)));
+    if (!input.description) input.description = ++snapshot_next_description;
     input.flags = fcntl(fd, F_GETFL);
     input.fd_flags = fcntl(fd, F_GETFD);
     if (input.flags < 0 || input.fd_flags < 0 ||
@@ -5642,6 +5919,8 @@ static bool snapshot_replay_capture_input(int fd)
  * unsupported instead of promising a repeatable external state. */
 static void snapshot_replay_audit(void)
 {
+    snapshot_vpid = getpid();
+    snapshot_vtid = syscall(SYS_gettid);
     const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
     if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") == 0 &&
         snapshot_replay_named_stat(name, &snapshot_replay_testcase.identity) &&
@@ -5789,25 +6068,11 @@ static void snapshot_replay_release_plans(void)
     snapshot_replay_plans = NULL;
 }
 
-/* Retain one committed useful mutation.  The accepted plan is copied into
- * parent ownership before the generation queue advances, so queue exhaustion
- * can never free replay state.  Its committed patch-zero feedback capture is
- * the representative for the retained mutation. */
-static void snapshot_replay_commit_plan(
-    uint32_t attempt, const SnapshotPlanAttemptDiagnostic *diagnostic,
-    bool committed, bool reusable)
+/* Decide while the capture is still in memory. A useful but unsupported
+ * mutation must retain its diagnostic frame/pair, never reuse authority. */
+static bool snapshot_replay_useful(const SnapshotPlanAttemptDiagnostic *diagnostic)
 {
-    const char *feedback_dir = getenv("BINRADAR_FEEDBACK_DIR");
-    SnapshotMutationPlan *plan;
-    char *capture = NULL;
-    bool useful;
-    if (binradar_manager == NULL || mod_manager == NULL ||
-        mod_manager->current == NULL || diagnostic == NULL) {
-        return;
-    }
-    /* Existing committed-useful meaning: patch 0 applied, site observed, and
-     * the patch-0 exit normal or a validated target crash. */
-    useful = committed && diagnostic->patch0_applied_known &&
+    return mod_manager && mod_manager->current && diagnostic->patch0_applied_known &&
         diagnostic->patch0_applied && diagnostic->patch0_site_known &&
         diagnostic->patch0_site && diagnostic->patch0_exit_record_valid &&
         (!diagnostic->patch0_exit.crashed ||
@@ -5818,26 +6083,23 @@ static void snapshot_replay_commit_plan(
               &diagnostic->patch0_exit.fault_site,
               binradar_manager->poc_fault_addr,
               &binradar_manager->poc_fault_site)));
-    if (!useful) {
-        log_msg("[replay] [retain-skip] [mutation %u] [reason not-useful]\n",
-                attempt);
-        return;
-    }
+}
+
+/* Copy the committed plan and register its patch-zero capture before
+ * advancing the generation queue releases its original storage. */
+static void snapshot_replay_commit_plan(
+    uint32_t attempt, const SnapshotPlanAttemptDiagnostic *diagnostic,
+    bool reusable)
+{
+    const char *feedback_dir = binradar_manager->feedback_dir;
+    char *capture = NULL;
     if (feedback_dir != NULL && feedback_dir[0] == '/') {
         capture = g_strdup_printf("%s/iteration-%08u-patch-%08u.brch",
                                   feedback_dir, attempt, 0u);
     }
-    plan = mod_manager->current;
-    BinradarReplayOutcome outcome = !diagnostic->patch0_exit.crashed
-        ? BINRADAR_REPLAY_OUTCOME_NORMAL
-        : binradar_manager->poc_fault_valid && snapshot_fault_reference_equal(
-              diagnostic->patch0_exit.fault_addr,
-              &diagnostic->patch0_exit.fault_site,
-              binradar_manager->poc_fault_addr,
-              &binradar_manager->poc_fault_site)
-            ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH
-            : BINRADAR_REPLAY_OUTCOME_OTHER_CRASH;
-    if (!snapshot_replay_retain_plan(attempt, plan, capture, outcome,
+    BinradarReplayOutcome outcome = diagnostic->patch0_exit.crashed
+        ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH : BINRADAR_REPLAY_OUTCOME_NORMAL;
+    if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome,
                                      reusable)) {
         g_free(capture);
         log_msg("[replay] [retain-error] [mutation %u]\n", attempt);
@@ -6019,10 +6281,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     if (child < 0) exit_with_status(4);
     if (child == 0) {
         afl_fork_child = 1;
-        osprey_collect_enabled = 0;
-        /* Replay is observation only: no new symbolic or advisor work is
-         * recorded, but memcheck/provenance and allocator tracking stay on. */
-        symbolic_replay_observation_only();
+        /* Retained plans inherit the parent's post-baseline freeze. */
         snapshot_modify_memory(cpu_env);
         snapshot_mutation_read_witness_disarm();
         provenance_clear_pending_fault();
@@ -6044,7 +6303,8 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     if (external) retained->external_unsupported = true;
     bool applied = __atomic_load_n(&shared_trace_data->mutation_plan_applied,
                                     __ATOMIC_ACQUIRE) != 0;
-    bool reusable = waited == 0 && !external && applied;
+    bool host_failure = snapshot_host_failure(waited, status);
+    bool reusable = waited == 0 && !host_failure && !external && applied;
     if (reusable) binradar_cache_record_outcome(manager, 1, outcome);
     /* Complete authenticated br=2 evidence is a rejection even if no usable
      * exit/oracle exists, or a later audit/deadline made the child unobserved.
@@ -6058,8 +6318,9 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             result.reason, &result);
         g_free(result.capture);
     } else {
-        BinradarReplayReason reason = driver->cancel_requested
-            ? BINRADAR_REPLAY_REASON_CANCELLED
+        BinradarReplayReason reason = host_failure
+            ? BINRADAR_REPLAY_REASON_INCOMPLETE_OBSERVATION
+            : driver->cancel_requested ? BINRADAR_REPLAY_REASON_CANCELLED
             : waited > 0 ? BINRADAR_REPLAY_REASON_TIMEOUT
             : external ? BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE
             : BINRADAR_REPLAY_REASON_INCOMPLETE_OBSERVATION;
@@ -6144,12 +6405,25 @@ static void snapshot_replay_serve(BinradarForkserverDriver *driver,
     }
 }
 
+/* The parent is suspended inside an insn_start helper. The queued exclusive
+ * flush is inherited by each fork, but must only run outside cpu_exec, never
+ * while a return into the old JIT buffer is possible. */
+static void snapshot_resume_child(CPUState *cpu)
+{
+    if (snapshot_restart_entrypoint) {
+        cpu->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit(cpu);
+    }
+}
+
 void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
-                         const ArgumentInfo *arg_info, size_t num_arg_regs) {
+                         const ArgumentInfo *arg_info, size_t num_arg_regs,
+                         uintptr_t retaddr) {
     log_msg("[snapshot] [forkserver] [called %d]\n", forkserver_installed);
     if (forkserver_installed) return;
     forkserver_installed = true;
     rcu_disable_atfork();
+    if (snapshot_is_binradar()) snapshot_elf_protect_runtime(cpu_env);
     snapshot_save();
     BinradarForkserverDriver driver;
     if (!binradar_forkserver_driver_init(
@@ -6226,6 +6500,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                  * requests until an explicit shutdown. */
                 snapshot_replay_serve(&driver, cpu_env);
                 /* Only a disposable replay child returns here. */
+                snapshot_resume_child(cpu);
                 return;
             }
             if (command != BINRADAR_REPLAY_GENERATE || generation_finished) {
@@ -6335,7 +6610,9 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
             fflush(NULL);
             trace_mem_flush();
             log_msg_flush();
-            if (g_osprey_ctx != NULL && g_osprey_shared_run != NULL) {
+            bool collect_osprey = osprey_collect_enabled && g_osprey_ctx &&
+                g_osprey_shared_run;
+            if (collect_osprey) {
                 osprey_shared_run_prepare(g_osprey_ctx, g_osprey_shared_run,
                                           attempt);
             }
@@ -6366,11 +6643,10 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
 #endif
                 snapshot_modify_memory(cpu_env);
                 provenance_clear_pending_fault();
-                if (g_osprey_ctx != NULL && g_osprey_shared_run != NULL) {
-                    osprey_child_use_shared_run(g_osprey_ctx,
-                                                g_osprey_shared_run);
-                }
+                if (collect_osprey)
+                    osprey_child_use_shared_run(g_osprey_ctx, g_osprey_shared_run);
                 binradar_forkserver_child_close(&driver);
+                snapshot_resume_child(cpu);
                 return;
             }
 
@@ -6406,6 +6682,8 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 symbolic_advisor_child_uses++;
             }
 
+            if (binradar_mode)
+                engine_failure = snapshot_host_failure(wait_rc, child_status);
             SnapshotExitInfo *exit_info = snapshot_exit_info_ptr();
             bool exit_valid = exit_info != NULL &&
                 __atomic_load_n(&exit_info->valid, __ATOMIC_ACQUIRE) != 0;
@@ -6494,15 +6772,6 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                      * it cannot authorize evidence, feedback or replay reuse. */
                     deadline_kill = true;
                     attempt_result = BINRADAR_FORKSERVER_ATTEMPT_TIMEOUT;
-                    attempt_discarded = true;
-                } else if (WIFSIGNALED(child_status)) {
-                    /* The child died from a signal we never sent and never
-                     * translated into a guest exit record: the engine
-                     * itself broke.  Never fabricate a guest crash and
-                     * never fork into it again. */
-                    engine_failure = true;
-                    attempt_result =
-                        BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT;
                     attempt_discarded = true;
                 } else {
                     attempt_result =
@@ -6687,14 +6956,34 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                     if (!binradar_cache_commit(binradar_manager)) {
                         exit_with_status(1);
                     }
-                } else {
-                    if (!binradar_cache_commit(binradar_manager)) {
-                        exit_with_status(1);
+                    /* All baseline readers, including the symbolic advisor
+                     * and OSPREY merge, are done. Preserve symbolic_mode for
+                     * entry hits, allocator hooks, provenance and witnesses. */
+                    if (remaining_plans) {
+                        osprey_collect_enabled = 0;
+                        symbolic_replay_observation_only();
+                        if (binradar_manager->cache_enabled && !binradar_manager->patch_cnt) {
+                            if (!cpu_restore_state(cpu, retaddr, true)) {
+                                log_msg("[forkserver] [error entrypoint-restore]\n");
+                                exit_with_status(1);
+                            }
+                            snapshot_restart_entrypoint = true;
+                            tb_flush(cpu);
+                        }
                     }
-                    attempt_committed = true;
-                    if (binradar_manager->replay_mode)
-                        snapshot_replay_commit_plan(attempt, &attempt_diagnostic,
-                                                    true, replay_reusable);
+                } else {
+                    if (driver.replay_mode && !snapshot_replay_useful(&attempt_diagnostic)) {
+                        log_msg("[replay] [retain-skip] [mutation %u] [reason not-useful]\n",
+                                attempt);
+                        binradar_cache_feedback_drop(binradar_manager);
+                        binradar_cache_clear_iteration(binradar_manager);
+                    } else {
+                        if (!binradar_cache_commit(binradar_manager)) exit_with_status(1);
+                        attempt_committed = true;
+                        if (driver.replay_mode)
+                            snapshot_replay_commit_plan(attempt, &attempt_diagnostic,
+                                                        replay_reusable);
+                    }
                     remaining_plans = analyze_collected_data(
                         arg_info, num_arg_regs);
                 }

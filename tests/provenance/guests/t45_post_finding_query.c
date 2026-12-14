@@ -4,7 +4,7 @@
 #include <unistd.h>
 
 int main(void) {
-    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    const char *path = getenv("T45_INPUT");
     char input = 0;
     if (!path) return 90;
     int fd = open(path, O_RDONLY);

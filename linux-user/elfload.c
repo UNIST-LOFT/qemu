@@ -1660,6 +1660,185 @@ static bool elf_check_ehdr(struct elfhdr *ehdr)
             && (ehdr->e_type == ET_EXEC || ehdr->e_type == ET_DYN));
 }
 
+/* Mutation exclusions are not access permissions or memcheck trust.  Keep
+ * them in guest coordinates and freeze only still-owned ranges at snapshot.
+ * In particular a merged host anonymous VMA is not a TLS or BSS extent. */
+typedef enum {
+    STARTUP_BLOCK,
+    INTERP_DATA,
+    LIBC_DATA,
+    LIBC_PENDING_BSS,
+    INTERP_ANONYMOUS,
+    TLS_CANDIDATE,
+} StartupOwner;
+
+typedef struct {
+    target_ulong start, end;
+    StartupOwner owner;
+} StartupRange;
+
+static GArray *startup_ranges;
+static target_ulong interpreter_start, interpreter_end;
+
+static void startup_range(target_ulong start, target_ulong end,
+                          StartupOwner owner)
+{
+    StartupRange range = {start, end, owner};
+
+    if (start >= end) {
+        return;
+    }
+    if (!startup_ranges) {
+        startup_ranges = g_array_new(false, false, sizeof(StartupRange));
+    }
+    g_array_append_val(startup_ranges, range);
+}
+
+/* Drop precisely the bytes replaced by MAP_FIXED, munmap or mremap. */
+static void startup_forget(target_ulong start, target_ulong end)
+{
+    for (guint i = 0; startup_ranges && i < startup_ranges->len; ) {
+        StartupRange *r = &g_array_index(startup_ranges, StartupRange, i);
+        if (start >= r->end || end <= r->start) {
+            i++;
+        } else if (r->start < start) {
+            target_ulong old_end = r->end;
+            r->end = start;
+            if (end < old_end) {
+                startup_range(end, old_end, r->owner);
+            }
+            i++;
+        } else if (end < r->end) {
+            r->start = end;
+            i++;
+        } else {
+            g_array_remove_index_fast(startup_ranges, i);
+        }
+    }
+}
+
+/* The guest interpreter, not QEMU's ELF loader, maps libc. Match its
+ * writable file mapping to the corresponding PT_LOAD before accepting the
+ * anonymous zero-fill tail. Neither a pathname alone nor adjacency suffices. */
+static void startup_libc_mapping(int fd, uint64_t offset, target_ulong addr,
+                                 target_ulong end)
+{
+    char link[64], path[PATH_MAX + 1];
+    struct elfhdr header;
+    struct stat st;
+    ssize_t n;
+    const char *name;
+
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    n = readlink(link, path, sizeof(path));
+    if (n <= 0 || n >= sizeof(path)) {
+        return;
+    }
+    path[n] = '\0';
+    name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    if (!g_str_has_prefix(name, "libc.so.") &&
+        !(g_str_has_prefix(name, "libc-") && g_str_has_suffix(name, ".so"))) {
+        return;
+    }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
+        !elf_check_ident(&header)) {
+        return;
+    }
+    bswap_ehdr(&header);
+    if (!elf_check_ehdr(&header) || header.e_type != ET_DYN ||
+        header.e_phoff > st.st_size ||
+        header.e_phnum > (st.st_size - header.e_phoff) / sizeof(struct elf_phdr)) {
+        return;
+    }
+    for (int i = 0; i < header.e_phnum; i++) {
+        struct elf_phdr ph;
+        target_ulong delta, start, limit;
+        if (pread(fd, &ph, sizeof(ph), header.e_phoff + i * sizeof(ph)) !=
+            sizeof(ph)) {
+            return;
+        }
+        bswap_phdr(&ph, 1);
+        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_W) ||
+            (ph.p_offset & TARGET_PAGE_MASK) != offset ||
+            (ph.p_offset ^ ph.p_vaddr) & ~TARGET_PAGE_MASK ||
+            ph.p_offset > st.st_size || ph.p_filesz > st.st_size - ph.p_offset ||
+            ph.p_filesz > ph.p_memsz) {
+            continue;
+        }
+        delta = ph.p_offset - offset;
+        start = addr + delta;
+        if (ph.p_filesz > end - start ||
+            TARGET_PAGE_ALIGN(start + ph.p_filesz) != end ||
+            ph.p_memsz > (target_ulong)-1 - start) {
+            continue;
+        }
+        limit = start + ph.p_memsz;
+        startup_range(start, MIN(end, limit), LIBC_DATA);
+        startup_range(end, limit, LIBC_PENDING_BSS);
+        return;
+    }
+}
+
+void snapshot_elf_mapping(CPUArchState *env, uintptr_t nr, uintptr_t a0,
+                          uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                          uintptr_t a4, uintptr_t a5, uintptr_t result)
+{
+    target_ulong end;
+
+    if (nr == TARGET_NR_munmap || nr == TARGET_NR_mremap) {
+        startup_forget(a0, a0 + TARGET_PAGE_ALIGN(a1));
+        if (nr == TARGET_NR_mremap) {
+            startup_forget(result, result + TARGET_PAGE_ALIGN(a2));
+        }
+        return;
+    }
+    end = result + TARGET_PAGE_ALIGN(a1);
+    bool loader = env->eip >= interpreter_start && env->eip < interpreter_end;
+    bool writable = (a2 & PROT_WRITE) && (a3 & TARGET_MAP_PRIVATE);
+    bool anonymous = a3 & TARGET_MAP_ANONYMOUS;
+    if (loader && writable && anonymous && (a3 & TARGET_MAP_FIXED)) {
+        for (guint i = 0; startup_ranges && i < startup_ranges->len; i++) {
+            StartupRange *r = &g_array_index(startup_ranges, StartupRange, i);
+            if (r->owner == LIBC_PENDING_BSS && result == r->start &&
+                end == TARGET_PAGE_ALIGN(r->end)) {
+                r->owner = LIBC_DATA;
+                return;
+            }
+        }
+    }
+    startup_forget(result, end);
+    if (writable && loader && !anonymous) {
+        startup_libc_mapping((int)a4, a5, result, end);
+    } else if (writable && anonymous && (loader || !interpreter_end)) {
+        /* The loader can allocate bootstrap storage separately from the
+         * final thread-pointer allocation. Both are runtime-owned; retain
+         * each exact allocation, not a merged host VMA. For static guests,
+         * only the allocation containing FS is known to be TLS. */
+        startup_range(result, end, loader ? INTERP_ANONYMOUS : TLS_CANDIDATE);
+    }
+}
+
+void snapshot_elf_protect_runtime(CPUArchState *env)
+{
+    target_ulong fs = env->segs[R_FS].base;
+
+    if (!startup_ranges) {
+        return;
+    }
+    for (guint i = 0; i < startup_ranges->len; i++) {
+        const StartupRange *r = &g_array_index(startup_ranges, StartupRange, i);
+        if (r->owner == LIBC_PENDING_BSS ||
+            (r->owner == TLS_CANDIDATE && (fs < r->start || fs >= r->end))) {
+            continue;
+        }
+        snapshot_protect_mapping(r->start, r->end - r->start);
+    }
+    g_array_free(startup_ranges, true);
+    startup_ranges = NULL;
+}
+
 /*
  * 'copy_elf_strings()' copies argument/envelope strings from user
  * memory to free pages in kernel mem. These are in a format ready
@@ -2454,6 +2633,10 @@ static void load_elf_image(const char *image_name, int image_fd,
                 }
             }
             if (elf_prot & PROT_WRITE) {
+                if (!pinterp_name && snapshot_is_binradar()) {
+                    startup_range(vaddr & TARGET_PAGE_MASK,
+                                  TARGET_PAGE_ALIGN(vaddr_em), INTERP_DATA);
+                }
                 if (vaddr < info->start_data) {
                     info->start_data = vaddr;
                 }
@@ -2803,7 +2986,8 @@ int load_elf_binary(struct linux_binprm *bprm, struct image_info *info)
 
     /* Do this so that we can load the interpreter, if need be.  We will
        change some of these later */
-    bprm->p = setup_arg_pages(bprm, info);
+    abi_ulong stack_origin = setup_arg_pages(bprm, info);
+    bprm->p = stack_origin;
 
     scratch = g_new0(char, TARGET_PAGE_SIZE);
     if (STACK_GROWS_DOWN) {
@@ -2860,6 +3044,20 @@ int load_elf_binary(struct linux_binprm *bprm, struct image_info *info)
     bprm->p = create_elf_tables(bprm->p, bprm->argc, bprm->envc, &elf_ex,
                                 info, (elf_interpreter ? &interp_info : NULL));
     info->start_stack = bprm->p;
+    if (snapshot_is_binradar()) {
+        interpreter_start = interp_info.start_code;
+        interpreter_end = interp_info.end_code;
+        if (g_strcmp0(getenv("BINRADAR_PROTECT_STARTUP"), "0") != 0) {
+            /* argc, vectors, auxv, random bytes and backing strings, but no
+             * later stack frames. setup_arg_pages reserves one final word. */
+            if (STACK_GROWS_DOWN) {
+                startup_range(info->start_stack, stack_origin + sizeof(void *),
+                              STARTUP_BLOCK);
+            } else {
+                startup_range(stack_origin, info->start_stack, STARTUP_BLOCK);
+            }
+        }
+    }
 
     /* E9 replaces e_entry with an excluded initialization trampoline. The
      * host supplies the original ELF entry only after authenticating that

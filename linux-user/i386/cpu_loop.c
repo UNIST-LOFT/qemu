@@ -91,6 +91,8 @@ void cpu_loop(CPUX86State *env)
     abi_ulong pc;
     abi_ulong ret;
     target_siginfo_t info;
+    const bool trace_pc = !observation_analysis_enabled &&
+                          binradar_tracer_debug_enabled();
 
     for(;;) {
         cpu_exec_start(cs);
@@ -98,7 +100,7 @@ void cpu_loop(CPUX86State *env)
         cpu_exec_end(cs);
         process_queued_cpu_work(cs);
         pc = env->segs[R_CS].base + env->eip;
-        if (!observation_analysis_enabled) {
+        if (trace_pc) {
             fprintf(stderr, "[run] [pc %lx]\n", pc);
         }
 

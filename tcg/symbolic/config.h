@@ -35,11 +35,11 @@ typedef struct SymbolicConfig {
     int8_t      coverage_tracer_filter_lib;
     //
     int8_t      debug_fuzz_expr;
-    /* Runtime NO_EXTERNAL_SOLVER=1 mode: back the expr pool / query queue /
-     * bitmap with anonymous MAP_SHARED memory instead of SysV shm and skip the
-     * SHM_READY handshake, so the tracer runs without a solver attached.
-     * Child writes remain visible after fork; no fixed address is needed
-     * because an independent process never attaches to these mappings. */
+    /* NO_EXTERNAL_SOLVER=1 skips SysV and SHM_READY. Anonymous Expr/query
+     * arenas are private except while publishing a forkserver baseline or
+     * DIRECTED terminal. After BINRADAR analysis the parent discards the
+     * shared records and installs fresh COW arenas at the same addresses.
+     * The optional FUZZOLIC branch bitmap is private from the start. */
     int8_t      no_external_solver;
     uint64_t    debug_fuzz_expr_idx;
     uint64_t    debug_fuzz_expr_value;

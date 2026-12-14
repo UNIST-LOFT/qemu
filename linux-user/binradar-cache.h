@@ -159,9 +159,9 @@ typedef struct BinradarManager {
     BinradarPatchSelector *selector;
     size_t selector_size;
     char *feedback_dir;
-    /* One attempt's feedback pairs are staged here and renamed into
-     * ``feedback_dir`` only when the attempt commits, so a discarded attempt
-     * never appears as committed sweep evidence. */
+    /* One validated capture remains in memory through the retention decision.
+     * Multi-representative verification may privately spill earlier pairs. */
+    struct BinradarPendingFeedback *feedback_pending;
     char *feedback_staging_dir;
     GPtrArray *feedback_staged_pairs;
     bool replay_mode;
@@ -273,7 +273,10 @@ void binradar_cache_materialize(BinradarManager *manager, uint32_t patch_id,
 bool binradar_cache_commit(BinradarManager *manager);
 /* Publish or drop the feedback pairs staged for the current attempt.  A
  * discarded attempt calls the drop path so its pairs never look committed.
- * Publication returns false after rolling back any files already renamed. */
+ * Publication returns false after rolling back any files already installed.
+ * feedback_write takes a reference to the validated capture and serializes
+ * borrowed mutation/branch data before returning. The capture remains readable
+ * for inference; reset_child detaches before another child can overwrite it. */
 bool binradar_cache_feedback_publish(BinradarManager *manager);
 void binradar_cache_feedback_drop(BinradarManager *manager);
 void binradar_cache_feedback_release(BinradarManager *manager);

@@ -20,6 +20,7 @@
 #include "qemu/bitops.h"
 #include <sys/ucontext.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 
 #include "qemu.h"
 #include "trace.h"
@@ -29,6 +30,52 @@
 #include "observation-analysis.h"
 
 static struct target_sigaction sigact_table[TARGET_NSIG];
+
+/* Negative codes are accepted by rt_tgsigqueueinfo for self delivery. Keep
+ * kernel pending/ignore/sigwait semantics; expose only the original code. */
+#define GUEST_SELF_ABRT_USER  (-0x4252)
+#define GUEST_SELF_ABRT_TKILL (-0x4253)
+
+int guest_signal_code(int host_signal, int code)
+{
+    if (host_signal == SIGABRT) {
+        if (code == GUEST_SELF_ABRT_USER) return SI_USER;
+        if (code == GUEST_SELF_ABRT_TKILL) return SI_TKILL;
+    }
+    return code;
+}
+
+int guest_self_sigabrt(int si_code, pid_t pid)
+{
+    siginfo_t info = {0};
+    info.si_signo = SIGABRT;
+    info.si_code = si_code == SI_USER ? GUEST_SELF_ABRT_USER
+                                    : GUEST_SELF_ABRT_TKILL;
+    info.si_pid = pid;
+    info.si_uid = getuid();
+    if (si_code == SI_USER) {
+        return safe_syscall(SYS_rt_sigqueueinfo, getpid(), SIGABRT, &info);
+    }
+    return safe_syscall(SYS_rt_tgsigqueueinfo, getpid(),
+                        syscall(SYS_gettid), SIGABRT, &info);
+}
+
+static void QEMU_NORETURN terminate_host_fault(int sig, uintptr_t address)
+{
+    struct sigaction action = {0};
+    sigset_t unblocked;
+    snapshot_record_host_failure(sig, address);
+    /* Do not allocate, log, or invoke guest/provenance finalization from a
+     * host fault. The parent logs the genuine signalled child after reap. */
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    sigaction(sig, &action, NULL);
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, sig);
+    sigprocmask(SIG_UNBLOCK, &unblocked, NULL);
+    kill(getpid(), sig);
+    _exit(128 + sig);
+}
 
 static void host_signal_handler(int host_signum, siginfo_t *info,
                                 void *puc);
@@ -290,7 +337,7 @@ static inline void host_to_target_siginfo_noswap(target_siginfo_t *tinfo,
                                                  const siginfo_t *info)
 {
     int sig = host_to_target_signal(info->si_signo);
-    int si_code = info->si_code;
+    int si_code = guest_signal_code(info->si_signo, info->si_code);
     int si_type;
     tinfo->si_signo = sig;
     tinfo->si_errno = 0;
@@ -326,7 +373,7 @@ static inline void host_to_target_siginfo_noswap(target_siginfo_t *tinfo,
         /* Sent via kill(), tkill() or tgkill(), or direct from the kernel.
          * These are the only unspoofable si_code values.
          */
-        tinfo->_sifields._kill._pid = info->si_pid;
+        tinfo->_sifields._kill._pid = snapshot_replay_sender_pid(info->si_pid);
         tinfo->_sifields._kill._uid = info->si_uid;
         si_type = QEMU_SI_KILL;
         break;
@@ -584,7 +631,9 @@ static void QEMU_NORETURN dump_core_and_abort(int target_sig, const target_sigin
     trace_user_force_sig(env, target_sig, host_sig);
     gdb_signalled(env, target_sig);
 
-    target_ulong fault_addr = info ? info->_sifields._sigfault._addr : 0;
+    target_ulong fault_addr = info &&
+        extract32(info->si_code, 16, 16) == QEMU_SI_FAULT
+        ? info->_sifields._sigfault._addr : 0;
     int si_code = info ? info->si_code : 0;
     observation_analysis_signal(env, target_sig, fault_addr);
     /* Dual-record policy (§8): if a provenance finding is pending, emit
@@ -670,6 +719,15 @@ static inline void rewind_if_in_safe_syscall(void *puc)
 static void host_signal_handler(int host_signum, siginfo_t *info,
                                 void *puc)
 {
+    /* Guest self SIGABRT uses tagged kernel delivery, including ordinary
+     * (non-resident) execution. Untagged self abort is the engine itself. */
+    if ((host_signum == SIGABRT &&
+         (info->si_code == SI_TKILL || info->si_code == SI_USER) &&
+         info->si_pid == getpid()) || thread_cpu == NULL) {
+        terminate_host_fault(host_signum,
+            (host_signum == SIGSEGV || host_signum == SIGBUS) && info->si_code > 0
+            ? (uintptr_t)info->si_addr : 0);
+    }
     CPUArchState *env = thread_cpu->env_ptr;
     CPUState *cpu = env_cpu(env);
     TaskState *ts = cpu->opaque;
@@ -683,13 +741,9 @@ static void host_signal_handler(int host_signum, siginfo_t *info,
        we forward to it some signals */
     if ((host_signum == SIGSEGV || host_signum == SIGBUS)
         && info->si_code > 0) {
-        // if (snapshot_is_taken()) {
-        //     fprintf(stderr, "[snapshot] [restore] [exit %d]\n", host_signum);
-        //     snapshot_restore(env);
-        //     return;
-        // }
         if (cpu_signal_handler(host_signum, info, puc))
             return;
+        terminate_host_fault(host_signum, (uintptr_t)info->si_addr);
     }
 
     /* get target signal number */
@@ -720,7 +774,9 @@ static void host_signal_handler(int host_signum, siginfo_t *info,
      * We can't use sizeof(uc->uc_sigmask) either, because the libc
      * headers define the struct field with the wrong (too large) type.
      */
+    bool abort_blocked = sigismember(&uc->uc_sigmask, SIGABRT);
     memset(&uc->uc_sigmask, 0xff, SIGSET_T_SIZE);
+    if (!abort_blocked) sigdelset(&uc->uc_sigmask, SIGABRT);
     sigdelset(&uc->uc_sigmask, SIGSEGV);
     sigdelset(&uc->uc_sigmask, SIGBUS);
 

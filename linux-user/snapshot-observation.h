@@ -31,7 +31,8 @@ typedef struct SnapshotExitInfo {
     ProvenanceFaultSite fault_site;
     uint32_t fault_reference_valid;
     SnapshotFaultReferenceSource fault_reference_source;
-    /* Host/data address remains diagnostic and is never compared to POC PCs. */
+    /* Data addresses are diagnostic, never compared to the oracle PC. */
+    target_ulong guest_fault_addr;
     uintptr_t host_fault_addr;
     uint64_t guest_last_translation_block;
     int64_t query_cursor;

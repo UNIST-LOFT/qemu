@@ -47,7 +47,9 @@ typedef struct SnapshotSymbolicView {
 #define SNAPSHOT_SYMBOLIC_MAX_CANDIDATES_PER_SOURCE 3u
 
 /* Parse and validate the BinRadar-only advisor configuration.  Safe to call
- * before snapshot_init(); a parse failure disables the advisor. */
+ * before snapshot_init(); a parse failure disables the advisor. Work and
+ * memory bound the default analysis. A positive BINRADAR_SYMBOLIC_DEADLINE_MS
+ * opts into a load-dependent emergency cutoff; zero disables it. */
 void snapshot_symbolic_configure(void);
 
 SnapshotSymbolicMode snapshot_symbolic_mode(void);

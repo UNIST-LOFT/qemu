@@ -617,6 +617,90 @@ static int parse_args(int argc, char **argv)
     return optind;
 }
 
+/* Keep descriptor 2 as supplied by the launcher (/dev/null).  QEMU's FILE
+ * stream lives at a separate, close-on-exec descriptor; syscall dispatch
+ * reserves fileno(stderr) from the guest.  Install it before snapshot_init
+ * and QEMU's logging setup, both of which may cache the stream or its fd. */
+static void init_tracer_stderr(void)
+{
+    const char *text = getenv("BINRADAR_TRACER_STDERR_FD");
+    struct rlimit limit;
+    char *end;
+    long fd;
+    int diagnostic_fd;
+    FILE *stream;
+
+    if (!text) {
+        return;
+    }
+    errno = 0;
+    fd = strtol(text, &end, 10);
+    if (errno || !g_ascii_isdigit(*text) || *end || fd <= STDERR_FILENO ||
+        fd > INT_MAX || getrlimit(RLIMIT_NOFILE, &limit) < 0) {
+        fprintf(stderr, "qemu: invalid BINRADAR_TRACER_STDERR_FD\n");
+        exit(EXIT_FAILURE);
+    }
+    diagnostic_fd = fcntl(fd, F_DUPFD_CLOEXEC,
+                          (int)MAX(3, MIN(256, limit.rlim_cur / 2)));
+    if (diagnostic_fd < 0 || !(stream = fdopen(diagnostic_fd, "w"))) {
+        perror("qemu: BINRADAR_TRACER_STDERR_FD");
+        exit(EXIT_FAILURE);
+    }
+    close(fd);
+    setbuf(stream, NULL);
+    stderr = stream;
+}
+
+/* Only the target copy is filtered.  Host options, paths, IPC controls and
+ * transport keys must not perturb the guest's stack layout.  E9 still needs
+ * PATCH_ID, PATCH_FD, PATCH_CACHED_FD, BRCACHE_*, TAOSC_* and the selector
+ * key, whose hexadecimal value matches the tracer's base-16 SHM parser. */
+static void filter_target_environment(char **env)
+{
+    static const char *const host_options[] = {
+        "BINRADAR_", "SYMBOLIC_", "OSPREY_", "QEMU_", "E9_", "SOLVER_",
+        "COVERAGE_TRACER", "DEBUG_FUZZ_EXPR", "EXPR_POOL_SHM_KEY=",
+        "QUERY_SHM_KEY=", "BITMAP_SHM_KEY=", "MUTATION_REQ_SHM_KEY=",
+        "NO_EXTERNAL_SOLVER=", "PLT_INFO_FILE=",
+    };
+    static const char key[] = "BINRADAR_PATCH_SHM_KEY=";
+    bool binradar = snapshot_is_binradar();
+    char **keep = env;
+
+    for (; *env; env++) {
+        char *entry = *env;
+        if (g_str_has_prefix(entry, "BINRADAR_TRACER_STDERR_FD=")) {
+            g_free(entry);
+            continue;
+        }
+        if (binradar && g_str_has_prefix(entry, key)) {
+            const char *value = entry + sizeof(key) - 1;
+            char *end;
+            unsigned long long parsed = strtoull(value, &end, 16);
+            if (end == value || *end || parsed == 0 || parsed > UINT32_MAX) {
+                fprintf(stderr, "qemu: invalid BINRADAR_PATCH_SHM_KEY\n");
+                exit(EXIT_FAILURE);
+            }
+            if (strlen(value) != 10 || !g_str_has_prefix(value, "0x")) {
+                g_free(entry);
+                entry = g_strdup_printf("%s0x%08x", key, (unsigned)parsed);
+            }
+        } else if (binradar) {
+            for (size_t i = 0; i < G_N_ELEMENTS(host_options); i++) {
+                if (g_str_has_prefix(entry, host_options[i])) {
+                    g_free(entry);
+                    entry = NULL;
+                    break;
+                }
+            }
+        }
+        if (entry) {
+            *keep++ = entry;
+        }
+    }
+    *keep = NULL;
+}
+
 int main(int argc, char **argv, char **envp)
 {
     struct target_pt_regs regs1, *regs = &regs1;
@@ -632,6 +716,8 @@ int main(int argc, char **argv, char **envp)
     int i;
     int ret;
     int execfd;
+
+    init_tracer_stderr();
     snapshot_init();
 
     error_init(argv[0]);
@@ -720,12 +806,11 @@ int main(int argc, char **argv, char **envp)
         do_strace = 1;
     }
 
-    if (seed_optarg == NULL) {
-        seed_optarg = getenv("QEMU_RAND_SEED");
-    }
     {
         Error *err = NULL;
-        if (seed_optarg != NULL) {
+        /* parse_args already applied QEMU_RAND_SEED and any -seed override.
+         * Empty requests the unseeded crypto path, not numeric seed zero. */
+        if (seed_optarg && *seed_optarg) {
             qemu_guest_random_seed_main(seed_optarg, &err);
         } else {
             qcrypto_init(&err);
@@ -738,6 +823,7 @@ int main(int argc, char **argv, char **envp)
 
     target_environ = envlist_to_environ(envlist, NULL);
     envlist_free(envlist);
+    filter_target_environment(target_environ);
 
     /*
      * Now that page sizes are configured in tcg_exec_init() we can do

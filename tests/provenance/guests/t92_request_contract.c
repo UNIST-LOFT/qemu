@@ -90,7 +90,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(mode, "reset")) {
-        const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+        const char *path = getenv("T92_INPUT");
         char input;
         int fd = path ? open(path, O_RDONLY) : -1;
         if (fd < 0 || read(fd, &input, 1) != 1) return 24;

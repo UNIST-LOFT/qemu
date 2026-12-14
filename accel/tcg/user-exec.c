@@ -26,6 +26,9 @@
 #include "translate-all.h"
 #include "exec/helper-proto.h"
 #include "qemu/atomic128.h"
+#ifdef CONFIG_LINUX_USER
+#include "qemu.h"
+#endif
 
 #undef EAX
 #undef ECX
@@ -65,6 +68,21 @@ static inline int handle_cpu_signal(uintptr_t pc, siginfo_t *info,
     CPUClass *cc;
     unsigned long address = (unsigned long)info->si_addr;
     MMUAccessType access_type = is_write ? MMU_DATA_STORE : MMU_DATA_LOAD;
+
+    /* A saved helper return address authorizes only a bracketed guest
+     * memory access. Without one, the actual host PC must be JIT code.
+     * helper_retaddr == 1 brackets a translator instruction fetch; even
+     * SI_KERNEL can be a genuine noncanonical guest instruction address. */
+    if (!cpu || !cpu->running) {
+        return 0;
+    }
+    if (helper_retaddr != 1) {
+        uintptr_t access_pc = helper_retaddr ? helper_retaddr - GETPC_ADJ : pc;
+        uintptr_t offset = access_pc - (uintptr_t)tcg_init_ctx.code_gen_buffer;
+        if (offset >= tcg_init_ctx.code_gen_buffer_size) {
+            return 0;
+        }
+    }
 
     switch (helper_retaddr) {
     default:
@@ -114,19 +132,6 @@ static inline int handle_cpu_signal(uintptr_t pc, siginfo_t *info,
         access_type = MMU_INST_FETCH;
         mmap_unlock();
         break;
-    }
-
-    /* For synchronous signals we expect to be coming from the vCPU
-     * thread (so current_cpu should be valid) and either from running
-     * code or during translation which can fault as we cross pages.
-     *
-     * If neither is true then something has gone wrong and we should
-     * abort rather than try and restart the vCPU execution.
-     */
-    if (!cpu || !cpu->running) {
-        printf("qemu:%s received signal outside vCPU context @ pc=0x%"
-               PRIxPTR "\n",  __func__, pc);
-        abort();
     }
 
 #if defined(DEBUG_SIGNAL)
@@ -183,6 +188,20 @@ static inline int handle_cpu_signal(uintptr_t pc, siginfo_t *info,
     sigprocmask(SIG_SETMASK, old_set, NULL);
     clear_helper_retaddr();
 
+#ifdef CONFIG_LINUX_USER
+    /* A valid file mapping can fault on a page wholly past EOF. Routing
+     * BUS_ADRERR through the x86 page-fault path would invent SIGSEGV. */
+    if (info->si_signo == SIGBUS && info->si_code == BUS_ADRERR) {
+        target_siginfo_t fault = {
+            .si_signo = TARGET_SIGBUS,
+            .si_code = TARGET_BUS_ADRERR,
+        };
+        fault._sifields._sigfault._addr = address;
+        queue_signal(cpu->env_ptr, TARGET_SIGBUS, QEMU_SI_FAULT, &fault);
+        cpu->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit_restore(cpu, pc);
+    }
+#endif
     cc = CPU_GET_CLASS(cpu);
     cc->tlb_fill(cpu, address, 0, access_type, MMU_USER_IDX, false, pc);
     g_assert_not_reached();

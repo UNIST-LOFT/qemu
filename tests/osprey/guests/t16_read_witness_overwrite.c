@@ -12,7 +12,7 @@
  * branch outcome rather than from any mutable cell, so a child cannot report
  * the high side without genuinely taking it.
  *
- * The observation file is written through BINRADAR_SYMBOLIC_OBSERVATION_FILE;
+ * The observation file is written through T16_OBSERVATION_FILE;
  * unset means silent.  Each forked child appends its own line.
  */
 #include <fcntl.h>
@@ -44,7 +44,7 @@ __attribute__((noinline)) int t16_check(void)
 
 static void t16_report(const char *tag, uint32_t observed)
 {
-    const char *path = getenv("BINRADAR_SYMBOLIC_OBSERVATION_FILE");
+    const char *path = getenv("T16_OBSERVATION_FILE");
     char line[96];
     int fd;
     int length;
@@ -63,7 +63,7 @@ static void t16_report(const char *tag, uint32_t observed)
 
 static int t16_load_input(void)
 {
-    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    const char *path = getenv("T16_INPUT");
     ssize_t count;
     int fd;
 

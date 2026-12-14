@@ -5,10 +5,15 @@
 #include <sys/shm.h>
 #include <time.h>
 
-static void *symbolic_transport_local_mapping(size_t size)
+#define EXPR_BYTES (sizeof(Expr) * EXPR_POOL_CAPACITY)
+#define QUERY_BYTES (sizeof(Query) * EXPR_QUERY_CAPACITY)
+
+static void *symbolic_transport_local_mapping(void *replace, size_t size,
+                                              bool shared)
 {
-    void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS;
+    if (replace != NULL) flags |= MAP_FIXED;
+    void *mapping = mmap(replace, size, PROT_READ | PROT_WRITE, flags, -1, 0);
     return mapping == MAP_FAILED ? NULL : mapping;
 }
 
@@ -24,19 +29,20 @@ static int symbolic_transport_wait_shm(key_t key, size_t size)
 }
 
 bool symbolic_transport_open(SymbolicTransport *transport,
-                             const SymbolicConfig *config)
+                             const SymbolicConfig *config, bool forkserver)
 {
     if (transport == NULL || config == NULL) return false;
     memset(transport, 0, sizeof(*transport));
     transport->external_solver = !config->no_external_solver;
     if (!transport->external_solver) {
+        transport->shared_baseline = forkserver;
         transport->expression_pool = symbolic_transport_local_mapping(
-            sizeof(Expr) * EXPR_POOL_CAPACITY);
+            NULL, EXPR_BYTES, forkserver);
         transport->query_queue = symbolic_transport_local_mapping(
-            sizeof(Query) * EXPR_QUERY_CAPACITY);
+            NULL, QUERY_BYTES, forkserver);
 #if BRANCH_COVERAGE == FUZZOLIC
         transport->branch_bitmap = symbolic_transport_local_mapping(
-            sizeof(uint8_t) * BRANCH_BITMAP_SIZE);
+            NULL, BRANCH_BITMAP_SIZE, false);
 #endif
     } else {
         int expression_id = symbolic_transport_wait_shm(
@@ -68,12 +74,28 @@ bool symbolic_transport_open(SymbolicTransport *transport,
            ;
 }
 
+bool symbolic_transport_retire_baseline(SymbolicTransport *transport)
+{
+    if (!transport->shared_baseline) return true;
+    /* Replace only these two owned, page-aligned anonymous mappings. No
+     * copying or clearing of up to 280 MiB: the frozen plan owns its data. */
+    if (!symbolic_transport_local_mapping(transport->expression_pool,
+                                          EXPR_BYTES, false) ||
+        !symbolic_transport_local_mapping(transport->query_queue,
+                                          QUERY_BYTES, false)) {
+        return false;
+    }
+    transport->shared_baseline = false;
+    return true;
+}
+
 bool symbolic_transport_wait_ready(const SymbolicTransport *transport)
 {
     if (transport == NULL || transport->query_queue == NULL) return false;
     if (!transport->external_solver) return true;
     const struct timespec pause = {.tv_nsec = 50};
-    while (transport->query_queue[0].query != (void *)SHM_READY) {
+    while (__atomic_load_n(&transport->query_queue[0].query,
+                           __ATOMIC_ACQUIRE) != (void *)SHM_READY) {
         nanosleep(&pause, NULL);
     }
     return true;

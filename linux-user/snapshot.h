@@ -224,19 +224,43 @@ typedef enum {
 MemcheckResult snapshot_memcheck_access(target_ulong addr, target_ulong size);
 void snapshot_memcheck_helper(target_ulong addr, target_ulong size, target_ulong pc);
 
+/* Only the single-threaded resident generation/CASE child gets a nonzero
+ * snapshot identity. Sender conversion rewrites only its real host PID. */
+pid_t snapshot_replay_identity(bool thread);
+pid_t snapshot_replay_sender_pid(pid_t host_pid);
+/* Refuse protected replacements, file remaps, execute upgrades and shared
+ * file write upgrades before host dispatch. Private writes remain COW. */
+const char *snapshot_replay_mapping_refusal(int nr, abi_ulong addr, abi_ulong len,
+                                            abi_ulong arg3, abi_ulong flags,
+                                            abi_ulong new_addr);
+/* Host-only diagnostics are not guest file descriptors, even in the prefix. */
+bool snapshot_diagnostic_fd(int fd);
+/* Successful pre-snapshot mapping changes, then one-time installation of
+ * runtime ELF/TLS mutation exclusions at the actual snapshot boundary. */
+void snapshot_elf_mapping(CPUArchState *env, uintptr_t nr, uintptr_t a0,
+                          uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                          uintptr_t a4, uintptr_t a5, uintptr_t result);
+void snapshot_elf_protect_runtime(CPUArchState *env);
+/* Async-signal-safe: invalidate any child exit and record host diagnostics
+ * in existing shared memory. Never publishes guest evidence. */
+void snapshot_record_host_failure(int host_signal, uintptr_t host_fault_addr);
+
 /* Mark post-snapshot nondeterminism without changing guest execution. */
 void snapshot_replay_mark_external(void);
 /* Exact marked thunk plus live private pipe identity; never a generic fd exemption. */
 bool snapshot_observation_probe(CPUArchState *env, uintptr_t nr,
                                  uintptr_t fd, uintptr_t arg1, uintptr_t arg2);
-/* Only after a real successful fstat, before the existing target conversion. */
-void snapshot_replay_project_stat(int fd, struct stat *st);
+/* Project a successful stat of a tracked input before target conversion.
+ * Return a binding failure to the syscall audit; untracked FDs are classified
+ * there, after authentication of the observation channel. */
+const char *snapshot_replay_project_stat(int fd, struct stat *st);
 
 void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                       uintptr_t syscall_arg0, uintptr_t syscall_arg1,
                       uintptr_t syscall_arg2, uintptr_t syscall_arg3,
                       uintptr_t syscall_arg4, uintptr_t syscall_arg5,
-                      uintptr_t syscall_arg6, uintptr_t ret_val);
+                      uintptr_t syscall_arg6, uintptr_t ret_val,
+                      const char *replay_refusal);
 void snapshot_syscall_munmap(target_ulong addr, target_ulong len);
 int snapshot_is_unmap_allowed(target_ulong addr, target_ulong len);
 
@@ -245,7 +269,11 @@ SnapshotMemRegion *mr_manager_heap_search_pub(target_ulong addr);
 void snapshot_remove_mapping(target_ulong addr, target_ulong len);
 
 void snapshot_fork_setup(void);
-void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env, const ArgumentInfo *arg_info, size_t num_arg_regs);
+/* retaddr is GETPC() from the insn_start helper, for exact restart before
+ * executing the first guest instruction with observation-only translations. */
+void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
+                         const ArgumentInfo *arg_info, size_t num_arg_regs,
+                         uintptr_t retaddr);
 void snapshot_maybe_forkserver(CPUState *cpu, CPUArchState *cpu_env, target_ulong pc);
 
 uint8_t snapshot_on_entrypoint_hit(target_ulong pc);

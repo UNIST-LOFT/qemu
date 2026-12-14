@@ -119,6 +119,7 @@
 #include "qemu/guest-random.h"
 #include "qapi/error.h"
 #include "fd-trans.h"
+#include "signal-common.h"
 
 #ifndef CLONE_IO
 #define CLONE_IO                0x80000000      /* Clone io context */
@@ -7427,6 +7428,83 @@ static int host_to_target_cpu_mask(const unsigned long *host_mask,
     return 0;
 }
 
+/* Never dispatch guest operations on the private diagnostics stream, even
+ * before the snapshot. In particular, dup2/dup3 can replace its destination
+ * without a close syscall, and splice/sendfile can write without write(2). */
+static bool diagnostic_fd_operation(int nr, int fd, int arg2, int arg3,
+                                     abi_ulong flags, int map_fd)
+{
+    switch (nr) {
+    case TARGET_NR_dup2: case TARGET_NR_dup3:
+    case TARGET_NR_tee: case TARGET_NR_sendfile:
+        return snapshot_diagnostic_fd(fd) || snapshot_diagnostic_fd(arg2);
+    case TARGET_NR_splice:
+        return snapshot_diagnostic_fd(fd) || snapshot_diagnostic_fd(arg3);
+    case TARGET_NR_mmap:
+        return !(flags & TARGET_MAP_ANONYMOUS) && snapshot_diagnostic_fd(map_fd);
+    case TARGET_NR_read: case TARGET_NR_readv: case TARGET_NR_pread64:
+    case TARGET_NR_preadv: case TARGET_NR_write: case TARGET_NR_writev:
+    case TARGET_NR_pwrite64: case TARGET_NR_pwritev: case TARGET_NR_vmsplice:
+    case TARGET_NR_close: case TARGET_NR_dup: case TARGET_NR_fcntl:
+    case TARGET_NR_fstat: case TARGET_NR_newfstatat: case TARGET_NR_fstatfs:
+#ifdef TARGET_NR_statx
+    case TARGET_NR_statx:
+#endif
+    case TARGET_NR_lseek: case TARGET_NR_ioctl:
+    case TARGET_NR_ftruncate: case TARGET_NR_fchmod: case TARGET_NR_fchown:
+    case TARGET_NR_flock: case TARGET_NR_fallocate: case TARGET_NR_fsync:
+    case TARGET_NR_fdatasync: case TARGET_NR_sync_file_range:
+    case TARGET_NR_fsetxattr: case TARGET_NR_fremovexattr:
+    case TARGET_NR_fgetxattr: case TARGET_NR_flistxattr:
+        return snapshot_diagnostic_fd(fd);
+    default:
+        return false;
+    }
+}
+
+/* Classify the guest target before any host send. A group kill(0, sig) in
+ * replay means only this single-threaded child, never the tracer's group. */
+static abi_long guest_send_signal(int nr, abi_long a1, abi_long a2, abi_long a3,
+                                  const char **refusal)
+{
+    pid_t vpid = snapshot_replay_identity(false);
+    int sig = nr == TARGET_NR_tgkill ? a3 : a2;
+    pid_t pid = a1, tid = nr == TARGET_NR_tgkill ? a2 : a1;
+    if (vpid) {
+        if ((nr == TARGET_NR_kill && pid != 0 && pid != vpid) ||
+            (nr == TARGET_NR_tgkill && pid != vpid) ||
+            (nr != TARGET_NR_kill && tid != snapshot_replay_identity(true))) {
+            *refusal = "thread-directed-signal";
+            return -TARGET_EPERM;
+        }
+        /* SIGKILL cannot reach host_signal_handler. Force its uncatchable
+         * guest disposition here rather than killing the engine and losing
+         * the distinction from an external SIGKILL or a driver deadline. */
+        if (sig == TARGET_SIGKILL) {
+            target_siginfo_t info = {
+                .si_signo = sig,
+                .si_code = nr == TARGET_NR_kill ? SI_USER : SI_TKILL,
+            };
+            info._sifields._kill._pid = vpid;
+            info._sifields._kill._uid = getuid();
+            queue_signal(thread_cpu->env_ptr, sig, QEMU_SI_KILL, &info);
+            return 0;
+        }
+        if (nr != TARGET_NR_tkill) pid = getpid();
+        if (nr != TARGET_NR_kill) tid = sys_gettid();
+    }
+    if (sig == TARGET_SIGABRT &&
+        (nr == TARGET_NR_tkill || pid == getpid()) &&
+        (nr == TARGET_NR_kill || tid == sys_gettid())) {
+        return get_errno(guest_self_sigabrt(nr == TARGET_NR_kill ? SI_USER : SI_TKILL,
+                                            vpid ? vpid : getpid()));
+    }
+    int host_sig = target_to_host_signal(sig);
+    if (nr == TARGET_NR_kill) return get_errno(safe_kill(pid, host_sig));
+    if (nr == TARGET_NR_tkill) return get_errno(safe_tkill(tid, host_sig));
+    return get_errno(safe_tgkill(pid, tid, host_sig));
+}
+
 /* This is an internal helper for do_syscall so that it is easier
  * to have a single return point, so that actions, such as logging
  * of syscall results, can be performed.
@@ -7435,8 +7513,27 @@ static int host_to_target_cpu_mask(const unsigned long *host_mask,
 static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                             abi_long arg2, abi_long arg3, abi_long arg4,
                             abi_long arg5, abi_long arg6, abi_long arg7,
-                            abi_long arg8)
+                            abi_long arg8, const char **replay_refusal)
 {
+    if (diagnostic_fd_operation(num, arg1, arg2, arg3, arg4, arg5)) {
+        *replay_refusal = "host-diagnostic-fd";
+        return -TARGET_EBADF;
+    }
+    if (snapshot_replay_identity(false)) {
+        switch (num) {
+        case TARGET_NR_fork: case TARGET_NR_clone: case TARGET_NR_vfork:
+            *replay_refusal = "process-creation";
+            return -TARGET_EPERM;
+        case TARGET_NR_rt_sigqueueinfo: case TARGET_NR_rt_tgsigqueueinfo:
+            *replay_refusal = "thread-directed-signal";
+            return -TARGET_EPERM;
+        case TARGET_NR_mmap: case TARGET_NR_mremap:
+            *replay_refusal = snapshot_replay_mapping_refusal(
+                num, arg1, arg2, arg3, arg4, arg5);
+            if (*replay_refusal) return -TARGET_EACCES;
+            break;
+        }
+    }
     CPUState *cpu = env_cpu(cpu_env);
     CPUArchState *env = cpu_env;
     abi_long ret;
@@ -7806,7 +7903,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #endif
 #ifdef TARGET_NR_getpid
     case TARGET_NR_getpid:
-        return get_errno(getpid());
+        return snapshot_replay_identity(false) ?: get_errno(getpid());
 #endif
     case TARGET_NR_mount:
         {
@@ -7983,8 +8080,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_syncfs:
         return get_errno(syncfs(arg1));
 #endif
-    case TARGET_NR_kill:
-        return get_errno(safe_kill(arg1, target_to_host_signal(arg2)));
+    case TARGET_NR_kill: case TARGET_NR_tkill: case TARGET_NR_tgkill:
+        return guest_send_signal(num, arg1, arg2, arg3, replay_refusal);
 #ifdef TARGET_NR_rename
     case TARGET_NR_rename:
         {
@@ -8574,6 +8671,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             target_to_host_siginfo(&uinfo, p);
             unlock_user(p, arg3, 0);
+            if ((int)arg2 == TARGET_SIGABRT && (pid_t)arg1 == getpid() &&
+                (uinfo.si_code == SI_USER || uinfo.si_code == SI_TKILL))
+                return get_errno(guest_self_sigabrt(uinfo.si_code, getpid()));
             ret = get_errno(sys_rt_sigqueueinfo(arg1, arg2, &uinfo));
         }
         return ret;
@@ -8587,6 +8687,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             target_to_host_siginfo(&uinfo, p);
             unlock_user(p, arg4, 0);
+            if ((int)arg3 == TARGET_SIGABRT && (pid_t)arg1 == getpid() &&
+                (pid_t)arg2 == sys_gettid() &&
+                (uinfo.si_code == SI_USER || uinfo.si_code == SI_TKILL))
+                return get_errno(guest_self_sigabrt(uinfo.si_code, getpid()));
             ret = get_errno(sys_rt_tgsigqueueinfo(arg1, arg2, arg3, &uinfo));
         }
         return ret;
@@ -8973,6 +9077,11 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 arg1 = ts->info->stack_limit;
             }
         }
+        /* Check the effective range, including QEMU's GROWSDOWN rewrite,
+         * before even a partially successful host mprotect can modify it. */
+        *replay_refusal = snapshot_replay_mapping_refusal(num, arg1, arg2,
+                                                          arg3, 0, 0);
+        if (*replay_refusal) return -TARGET_EACCES;
         return get_errno(target_mprotect(arg1, arg2, arg3));
 #ifdef TARGET_NR_mremap
     case TARGET_NR_mremap:
@@ -9302,7 +9411,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = get_errno(fstat(arg1, &st));
 #ifdef SYMBOLIC_INSTRUMENTATION
             if (!is_error(ret))
-                snapshot_replay_project_stat((int)arg1, &st);
+                *replay_refusal = snapshot_replay_project_stat((int)arg1, &st);
 #endif
 #if defined(TARGET_NR_stat) || defined(TARGET_NR_lstat)
         do_stat:
@@ -10539,7 +10648,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         ret = get_errno(fstat(arg1, &st));
         if (!is_error(ret)) {
 #ifdef SYMBOLIC_INSTRUMENTATION
-            snapshot_replay_project_stat((int)arg1, &st);
+            *replay_refusal = snapshot_replay_project_stat((int)arg1, &st);
 #endif
             ret = host_to_target_stat64(cpu_env, arg2, &st);
         }
@@ -10555,7 +10664,13 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
+        /* The guest output may overlap its pathname. Decide on the locked
+         * input, not a post-copy re-read of possibly overwritten bytes. */
+        if (arg4 != AT_EMPTY_PATH || *(const char *)p != '\0' || (int)arg1 == AT_FDCWD)
+            *replay_refusal = "post-snapshot-path-lookup";
         ret = get_errno(fstatat(arg1, path(p), &st, arg4));
+        if (!*replay_refusal && !is_error(ret))
+            *replay_refusal = snapshot_replay_project_stat((int)arg1, &st);
         unlock_user(p, arg2, 0);
         if (!is_error(ret))
             ret = host_to_target_stat64(cpu_env, arg3, &st);
@@ -11234,7 +11349,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return TARGET_PAGE_SIZE;
 #endif
     case TARGET_NR_gettid:
-        return get_errno(sys_gettid());
+        return snapshot_replay_identity(true) ?: get_errno(sys_gettid());
 #ifdef TARGET_NR_readahead
     case TARGET_NR_readahead:
 #if TARGET_ABI_BITS == 32
@@ -11513,13 +11628,6 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_set_tid_address:
         return get_errno(set_tid_address((int *)g2h(arg1)));
 #endif
-
-    case TARGET_NR_tkill:
-        return get_errno(safe_tkill((int)arg1, target_to_host_signal(arg2)));
-
-    case TARGET_NR_tgkill:
-        return get_errno(safe_tgkill((int)arg1, (int)arg2,
-                         target_to_host_signal(arg3)));
 
 #ifdef TARGET_NR_set_robust_list
     case TARGET_NR_set_robust_list:
@@ -12257,6 +12365,10 @@ abi_long do_syscall(void *cpu_env, int num, abi_long arg1,
         case TARGET_NR_lseek:
             syscall_no = SYS_SEEK;
             break;
+        case TARGET_NR_fcntl:
+            syscall_no = (int)arg2 == TARGET_F_DUPFD || (int)arg2 == TARGET_F_DUPFD_CLOEXEC
+                ? SYS_DUP : SYS_NOT_INTERESTING;
+            break;
         case TARGET_NR_dup:
         case TARGET_NR_dup2:
         case TARGET_NR_dup3:
@@ -12290,7 +12402,8 @@ abi_long do_syscall(void *cpu_env, int num, abi_long arg1,
         // }
         qemu_syscall_helper(syscall_no, arg1, arg2, arg3, arg4, arg5, arg6, arg7, pthread_self());
     }
-    if (kSyscallDesc[num].nargs) {
+    if (symbolic_collection_active() && (unsigned)num < G_N_ELEMENTS(kSyscallDesc) &&
+        kSyscallDesc[num].nargs) {
         for (size_t i = 0; i < kSyscallDesc[num].nargs; i++) {
             if (kSyscallDesc[num].map_args[i] == 0) continue;
             uintptr_t addr = 0;
@@ -12341,19 +12454,17 @@ abi_long do_syscall(void *cpu_env, int num, abi_long arg1,
     trace_guest_user_syscall(cpu, num, arg1, arg2, arg3, arg4,
                              arg5, arg6, arg7, arg8);
 
-    if (unlikely(do_strace)) {
+    const char *replay_refusal = NULL;
+    if (unlikely(do_strace))
         print_syscall(num, arg1, arg2, arg3, arg4, arg5, arg6);
-        ret = do_syscall1(cpu_env, num, arg1, arg2, arg3, arg4,
-                          arg5, arg6, arg7, arg8);
-        print_syscall_ret(num, ret);
-    } else {
-        ret = do_syscall1(cpu_env, num, arg1, arg2, arg3, arg4,
-                          arg5, arg6, arg7, arg8);
-    }
+    ret = do_syscall1(cpu_env, num, arg1, arg2, arg3, arg4,
+                      arg5, arg6, arg7, arg8, &replay_refusal);
+    if (unlikely(do_strace)) print_syscall_ret(num, ret);
 
 #ifdef SYMBOLIC_INSTRUMENTATION
-    snapshot_syscall(env, num, arg1, arg2, arg3, arg4, arg5, arg6, arg7, ret);
-    if (syscall_no != SYS_NOT_INTERESTING) {
+    snapshot_syscall(env, num, arg1, arg2, arg3, arg4, arg5, arg6, arg7, ret,
+                     replay_refusal);
+    if (syscall_no != SYS_NOT_INTERESTING && (syscall_no != SYS_DUP || ret >= 0)) {
         qemu_syscall_helper(syscall_no, arg1, arg2, arg3, arg4, arg5, arg6, arg7, ret);
     }
 #endif

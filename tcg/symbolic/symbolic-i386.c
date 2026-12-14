@@ -569,7 +569,11 @@ void symbolic_clear_mem(uintptr_t addr, uintptr_t size)
     }
 }
 
-static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t dst, uintptr_t size)
+/* A paired guest load supplies its completed bytes, including when the
+ * shadow copy is split at a leaf boundary. Other copies have no JIT value. */
+static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
+                                  uintptr_t dst, uintptr_t size,
+                                  const uint8_t *loaded)
 {
     if (size == 0) {
         return;
@@ -585,13 +589,15 @@ static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t 
      * retain the fast leaf-wise path below. */
     if (dst > src && dst - src < size) {
         for (size_t i = size; i > 0; i--) {
-            qemu_memmove(cpu_env, src + i - 1, dst + i - 1, 1);
+            qemu_memmove_internal(cpu_env, src + i - 1, dst + i - 1, 1,
+                                  loaded ? loaded + i - 1 : NULL);
         }
         return;
     }
     if (src > dst && src - dst < size) {
         for (size_t i = 0; i < size; i++) {
-            qemu_memmove(cpu_env, src + i, dst + i, 1);
+            qemu_memmove_internal(cpu_env, src + i, dst + i, 1,
+                                  loaded ? loaded + i : NULL);
         }
         return;
     }
@@ -607,7 +613,8 @@ static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t 
         assert(overflow_n_bytes < size);
         size -= overflow_n_bytes;
         assert(size);
-        qemu_memmove(cpu_env, src + size, dst + size, overflow_n_bytes);
+        qemu_memmove_internal(cpu_env, src + size, dst + size, overflow_n_bytes,
+                              loaded ? loaded + size : NULL);
     }
     overflow_n_bytes = 0;
     Expr** dst_exprs =
@@ -620,7 +627,8 @@ static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t 
         assert(overflow_n_bytes < size);
         size -= overflow_n_bytes;
         assert(size);
-        qemu_memmove(cpu_env, src + size, dst + size, overflow_n_bytes);
+        qemu_memmove_internal(cpu_env, src + size, dst + size, overflow_n_bytes,
+                              loaded ? loaded + size : NULL);
     }
 
     // printf("Memmove from=%lx to=%lx size=%lu\n", src, dst, size);
@@ -633,26 +641,25 @@ static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t 
         .ptr = NULL,
         .size = size
     };
-    SnapshotReadToken read_token = {0};
     if (size <= 8) {
-        if (is_valid_address(src, false)) {
-            void *addr_h = g2h(src);
-            memcpy(mem_access.target, addr_h, size);
+        bool observe = is_valid_address(src, true);
+        if (loaded) {
+            memcpy(mem_access.target, loaded, size);
             mem_access.observed_valid = true;
+        } else if (observe) {
+            /* Model copies have no load result. A mapped page can still
+             * fault (e.g. beyond EOF); decline the observation on a short
+             * or failed kernel copy, leaving faults to the guest. */
+            struct iovec local = { mem_access.target, size };
+            struct iovec remote = { g2h(src), size };
+            mem_access.observed_valid = process_vm_readv(
+                getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
         }
-        if (is_valid_address(src, true)) {
-            read_token = snapshot_read_access(cpu_env, &mem_access);
+        if (observe && mem_access.observed_valid) {
+            /* Shadow copies have no scalar root or witness lane ID. */
+            (void)snapshot_read_access(cpu_env, &mem_access);
         }
     }
-    /* This path copies expressions without building the load's machine-width
-     * root, so there is no token finalizer here; the token exists only to keep
-     * the call contract explicit. */
-    (void)read_token;
-    // static char buf[4096];
-    // size_t len = 0;
-    // for (int i = 0; i < CPU_NB_REGS; i++) {
-    //     len += snprintf(buf + len, 4096 - len, "[r%d %lx] ", i, cpu_env->regs[i]);
-    // }
     target_ulong val = 0;
     bool is_ptr = false;
     if (size == sizeof(target_ulong)) {
@@ -693,6 +700,19 @@ static inline void qemu_memmove(CPUArchState *cpu_env, uintptr_t src, uintptr_t 
         }
 #endif
     }
+}
+
+static void qemu_memmove(CPUArchState *env, uintptr_t src, uintptr_t dst,
+                         uintptr_t size)
+{
+    qemu_memmove_internal(env, src, dst, size, NULL);
+}
+
+static void qemu_xmm_load(CPUArchState *env, uintptr_t src, uintptr_t offset,
+                          uint64_t loaded_value)
+{
+    qemu_memmove_internal(env, src, (uintptr_t)env + offset,
+                          sizeof(loaded_value), (const uint8_t *)&loaded_value);
 }
 
 static inline void qemu_memset(Expr* value, uintptr_t dst, uintptr_t size)

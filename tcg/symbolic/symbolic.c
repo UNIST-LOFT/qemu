@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -279,16 +280,39 @@ static size_t page_size            = 0;
 pthread_t     main_thread          = 0;
 
 typedef struct {
-    uint8_t shared_counter;
-    off_t  offset;
+    unsigned references;
+    off_t offset;
 } FileDescriptorStatus;
 
 int symbolic_mode = 0;
 
 #define FD_STDIN 0
 static Expr* input_exprs[MAX_INPUT_SIZE] = {0};
-#define MAX_FP 128
-static FileDescriptorStatus* input_fp[MAX_FP] = {0};
+/* Only symbolic input descriptors consume entries. Duplicates can be sparse
+ * and share one open-file-description offset, including after dup2 rebinding. */
+static GHashTable *input_fds;
+
+static void input_fd_release(gpointer value)
+{
+    FileDescriptorStatus *input = value;
+    if (--input->references == 0) g_free(input);
+}
+
+static void input_fd_open(int fd)
+{
+    if (!input_fds) {
+        input_fds = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+                                          input_fd_release);
+    }
+    FileDescriptorStatus *input = g_new0(FileDescriptorStatus, 1);
+    input->references = 1;
+    g_hash_table_replace(input_fds, GINT_TO_POINTER(fd), input);
+}
+
+static FileDescriptorStatus *input_fd_lookup(int fd)
+{
+    return input_fds ? g_hash_table_lookup(input_fds, GINT_TO_POINTER(fd)) : NULL;
+}
 
 #if SYMBOLIC_INPUT_ACCESS
 static uintptr_t input_start_addr = 0;
@@ -621,8 +645,18 @@ inline static void parse_plt_info(char* path)
     fclose(fp);
 }
 
+bool binradar_tracer_debug_enabled(void)
+{
+    static gsize setting;
+    if (g_once_init_enter(&setting)) {
+        const char *value = getenv("BINRADAR_TRACER_DEBUG");
+        g_once_init_leave(&setting, value && !strcmp(value, "1") ? 2 : 1);
+    }
+    return setting == 2;
+}
+
 static void print_query_loc(Query *query, uint64_t pc, const char *msg) {
-    if (!query) return;
+    if (!binradar_tracer_debug_enabled()) return;
     if (symbolic_start_code > 0 && pc >= symbolic_start_code && pc < symbolic_end_code) {
         printf("[query] [known] [idx %ld] [pc 0x%lx] [msg %s] [syms 0x%lx] [syme 0x%lx]\n", GET_QUERY_IDX(query), pc, msg, symbolic_start_code, symbolic_end_code);
     } else {
@@ -635,6 +669,11 @@ static SymbolicCollectionStopReason collection_stop_reason;
 
 void symbolic_replay_observation_only(void)
 {
+    if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
+    if (!symbolic_transport_retire_baseline(&symbolic_transport)) {
+        perror("retiring symbolic baseline");
+        exit(EXIT_FAILURE);
+    }
     collection_stop_reason = SYMBOLIC_COLLECTION_REPLAY_OBSERVATION;
     memset(s_temps, 0, sizeof(s_temps));
     last_expr = NULL;
@@ -735,14 +774,16 @@ static int64_t publish_model_query(Expr *expression, uintptr_t address,
     slot->query = expression;
     slot->address = address;
     slot->model = model;
-    if (symbolic_start_code > 0 && address >= symbolic_start_code) {
-        printf("[query] [mod-k] [idx %ld] [pc 0x%lx] [msg %s] "
-               "[syms 0x%lx] [syme 0x%lx]\n",
-               GET_QUERY_IDX(slot), address, message,
-               symbolic_start_code, symbolic_end_code);
-    } else {
-        printf("[query] [mod-u] [idx %ld] [pc 0x%lx] [msg %s]\n",
-               GET_QUERY_IDX(slot), address, message);
+    if (binradar_tracer_debug_enabled()) {
+        if (symbolic_start_code > 0 && address >= symbolic_start_code) {
+            printf("[query] [mod-k] [idx %ld] [pc 0x%lx] [msg %s] "
+                   "[syms 0x%lx] [syme 0x%lx]\n",
+                   GET_QUERY_IDX(slot), address, message,
+                   symbolic_start_code, symbolic_end_code);
+        } else {
+            printf("[query] [mod-u] [idx %ld] [pc 0x%lx] [msg %s]\n",
+                   GET_QUERY_IDX(slot), address, message);
+        }
     }
     return query_commit(slot, address, message, false);
 }
@@ -1071,7 +1112,11 @@ void init_symbolic_mode(void)
         return;
     }
 
-    if (!symbolic_transport_open(&symbolic_transport, &s_config)) {
+    /* Match snapshot_load_binradar_env: absent means enabled. DIRECTED
+     * also needs to inspect its child's capacity terminal and high water. */
+    const char *forkserver = getenv("BINRADAR_FORKSERVER_ENABLE");
+    if (!symbolic_transport_open(&symbolic_transport, &s_config,
+                                 !forkserver || atoi(forkserver) != 0)) {
         perror("symbolic transport initialization");
         exit(EXIT_FAILURE);
     }
@@ -1109,9 +1154,7 @@ void init_symbolic_mode(void)
 #endif
 
     if (s_config.symbolic_inject_input_mode == READ_FD_0) {
-        input_fp[FD_STDIN]         = malloc(sizeof(FileDescriptorStatus));
-        input_fp[FD_STDIN]->offset = 0;
-        input_fp[FD_STDIN]->shared_counter = 1;
+        input_fd_open(FD_STDIN);
     }
 
     main_thread = pthread_self();
@@ -1583,6 +1626,7 @@ static inline Expr* new_expr(void)
         return NULL;
     }
     last_expr = next_free_expr++;
+    memset(last_expr, 0, sizeof(*last_expr));
     return last_expr;
 }
 
@@ -1944,6 +1988,7 @@ static CallStack callstack = {.depth = 0};
 void helper_instrument_call(target_ulong call_pc, target_ulong ret_pc, target_ulong sp)
 {
     snapshot_trace_stack_call(sp, call_pc, ret_pc);
+    if (!symbolic_collection_active()) return;
 
     /* Coverage callstack remains keyed by return PC, independent of frames. */
     target_ulong hash_pc = (ret_pc >> 4) ^ (ret_pc << 8);
@@ -1959,6 +2004,7 @@ void helper_instrument_call(target_ulong call_pc, target_ulong ret_pc, target_ul
 void helper_instrument_ret(target_ulong pc, target_ulong sp)
 {
     snapshot_trace_stack_ret(sp, pc);
+    if (!symbolic_collection_active()) return;
 
     intptr_t initial_depth          = callstack.depth;
     uint16_t initial_callstack_hash = callstack.hash;
@@ -2018,8 +2064,8 @@ static inline void visitTB(uintptr_t cur_loc)
         }
     }
 #endif
-    // printf("visiting TB 0x%lx\n", cur_loc);
     current_tb_pc = cur_loc;
+    if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
 
 #if DEBUG_EXPR_CONSISTENCY
     current_tb_pc = cur_loc;
@@ -2141,7 +2187,26 @@ void snapshot_maybe_forkserver(CPUState *cpu, CPUArchState *env, target_ulong pc
     }
     printf("\n");
 
-    snapshot_forkserver(cpu, env, arg_info, NUM_ARG_REGS);
+    snapshot_forkserver(cpu, env, arg_info, NUM_ARG_REGS, GETPC());
+}
+
+/* The helper's return PC must resolve to this instruction, not the previous
+ * one if the entrypoint lies mid-TB. Emit immediately after insn_start and
+ * before any guest effects so an observation-only restart is exact. */
+static void emit_forkserver_entry(TCGOp *marker, uintptr_t pc,
+                                  TCGContext *tcg_ctx, CPUArchState *env)
+{
+    TCGTemp *state = new_non_conflicting_temp(TCG_TYPE_PTR);
+    TCGTemp *cpu_env = new_non_conflicting_temp(TCG_TYPE_PTR);
+    TCGTemp *entry = new_non_conflicting_temp(TCG_TYPE_PTR);
+    TCGOp *op = add_movi_after(state, (uintptr_t)env_cpu(env), marker, tcg_ctx);
+    op = add_movi_after(cpu_env, (uintptr_t)env, op, tcg_ctx);
+    op = add_movi_after(entry, pc, op, tcg_ctx);
+    add_void_call_3_after(snapshot_maybe_forkserver, state, cpu_env, entry,
+                          op, NULL, tcg_ctx);
+    tcg_temp_free_internal(state);
+    tcg_temp_free_internal(cpu_env);
+    tcg_temp_free_internal(entry);
 }
 
 // the string has to be statically allocated, otherwise it will crash!
@@ -2280,6 +2345,20 @@ static inline void allocate_new_expr_conditional(TCGTemp* t_out, TCGOp* op_in,
     if (label) {
         set_conditional_instrumentation_label(op, label->id);
     }
+
+    /* Every emitter defines op1 and op2 (including the IS_CONST case).
+     * Clear the optional operand, all flags and trailing padding together,
+     * strictly after both guards and inside the same conditional region. */
+    QEMU_BUILD_BUG_ON(sizeof(Expr) != offsetof(Expr, op3) + 2 * sizeof(uint64_t));
+    t_zero = new_non_conflicting_temp(TCG_TYPE_I64);
+    tcg_movi(t_zero, 0, 0, op_in, &op, tcg_ctx);
+    set_conditional_instrumentation_label(op, label->id);
+    tcg_store_n(t_out, t_zero, offsetof(Expr, op3), 0, 0, sizeof(uint64_t),
+                op_in, &op, tcg_ctx);
+    set_conditional_instrumentation_label(op, label->id);
+    tcg_store_n(t_out, t_zero, offsetof(Expr, opkind), 0, 1, sizeof(uint64_t),
+                op_in, &op, tcg_ctx);
+    set_conditional_instrumentation_label(op, label->id);
 
     TCGTemp* t_expr_size = new_non_conflicting_temp(TCG_TYPE_I64);
     tcg_movi(t_expr_size, sizeof(Expr), 0, op_in, &op, tcg_ctx);
@@ -2594,7 +2673,6 @@ static inline void move_temp(size_t from, size_t to, size_t size, TCGOp* op_in,
         tcg_brcond(label_a_concrete, t_from, t_zero, TCG_COND_EQ, 0, 0, op_in,
                    NULL, tcg_ctx);
 
-        // FixMe: we assume that Expr is zero-initialzed!
         allocate_new_expr_conditional(t_out, op_in, tcg_ctx, label_a_concrete);
 
         TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -2832,7 +2910,6 @@ static inline void qemu_binop(OPKIND opkind, TCGTemp* t_op_out, TCGTemp* t_op_a,
     tcg_brcond(label_both_concrete, t_a_or_b, t_zero, TCG_COND_EQ, 1, 0, op_in,
                NULL, tcg_ctx);
 
-    // FixMe: we assume that Expr is zero-initialzed!
     allocate_new_expr_conditional(t_out, op_in, tcg_ctx, label_both_concrete);
 
     TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -2979,7 +3056,6 @@ static inline void qemu_unop(OPKIND opkind, TCGTemp* t_op_out, TCGTemp* t_op_a,
     tcg_brcond(label_a_concrete, t_a, t_zero, TCG_COND_EQ, 0, 1, op_in, NULL,
                tcg_ctx);
 
-    // FixMe: we assume that Expr is zero-initialzed!
     allocate_new_expr_conditional(t_out, op_in, tcg_ctx, label_a_concrete);
 
     TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -3039,7 +3115,6 @@ static inline void qemu_pc_write(TCGTemp* t_op_a, TCGOp* op_in,
 
     TCGTemp* t_out = new_non_conflicting_temp(TCG_TYPE_I64);
 
-    // FixMe: we assume that Expr is zero-initialzed!
     allocate_new_expr(t_out, op_in, tcg_ctx, label_a_concrete);
 
     TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -3628,28 +3703,25 @@ static void add_consistency_check_load(Expr* e, uintptr_t addr, size_t size)
 #endif
 
 static inline void qemu_load_helper(CPUArchState *env, uintptr_t orig_addr,
-                                    uintptr_t mem_op_offset, uintptr_t addr_idx,
-                                    uintptr_t val_idx, uintptr_t base_val,
+                                    uintptr_t mem_op_offset, uintptr_t packed_idx,
+                                    uintptr_t load_pc, uintptr_t base_val,
                                     uintptr_t disp_pack,
                                     uintptr_t loaded_value)
 {
+    uintptr_t addr_idx = UNPACK_0(packed_idx);
+    uintptr_t val_idx = UNPACK_1(packed_idx);
     TCGMemOp  mem_op = get_mem_op(mem_op_offset);
     uintptr_t offset = get_mem_offset(mem_op_offset);
 
     // number of bytes to load
     size_t    size = get_mem_op_size(mem_op);
     uintptr_t addr = orig_addr + offset;
-    
-#if 0
-    if (GET_QUERY_IDX(next_query) >= 116753 && GET_QUERY_IDX(next_query) <= 116773) {
-        printf("[0x%lx] load addr=%lx size=%lu value=%lu\n", current_tb_pc, addr, size, *((uint64_t*)addr));
-        printf("\nValue at %lx is %lu\n", 0x40007ff378, *((uint64_t*)0x40007ff378));
-    }
-#endif
-#if 0
-    printf("Loading %lu bytes from %p at offset %lu\n", size, (void*)orig_addr, offset);
-#endif
-
+    /* Undo any load extension or byte swap for physical-byte observations.
+     * Never fetch the guest operand again while building expressions. */
+    uint64_t memory_value = (mem_op & MO_BSWAP)
+        ? bswap64(loaded_value) >> (64 - 8 * size)
+        : extract64(loaded_value, 0, 8 * size);
+    const uint8_t *concrete = (const uint8_t *)&memory_value;
 
     if (symbolic_collection_active() &&
         addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx]) {
@@ -3758,22 +3830,7 @@ static inline void qemu_load_helper(CPUArchState *env, uintptr_t orig_addr,
                 e->opkind = IS_SYMBOLIC;
                 e->op1    = EXPR_CONST_OP(symbolic_access_id);
                 e->op2    = EXPR_CONST_OP(size);
-                switch (size) {
-                    case 1:
-                        e->op3 = EXPR_CONST_OP(*((uint8_t*)addr));
-                        break;
-                    case 2:
-                        e->op3 = EXPR_CONST_OP(*((uint16_t*)addr));
-                        break;
-                    case 4:
-                        e->op3 = EXPR_CONST_OP(*((uint32_t*)addr));
-                        break;
-                    case 8:
-                        e->op3 = EXPR_CONST_OP(*((uint64_t*)addr));
-                        break;
-                    default:
-                        tcg_abort();
-                }
+                e->op3    = EXPR_CONST_OP(memory_value);
 
                 // printf("Generating new symbolic for slice access: %lu\n", symbolic_access_id);
 
@@ -3939,18 +3996,20 @@ load_observation:;
              * not. */
             .successful_load = true,
             .addr = addr,
-            .pc = current_tb_pc,
+            /* Instrumented and observation-only TBs may split differently. */
+            .pc = load_pc,
             .target = {0},
             .ptr = NULL,
             .size = size
         };
         if (is_valid_address(addr, false)) {
-            memcpy(mem_access.target, &loaded_value, size);
+            memcpy(mem_access.target, concrete, size);
             mem_access.observed_valid = true;
         }
         if (is_valid_address(addr, true)) {
             read_token = snapshot_read_access(env, &mem_access);
         }
+        if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
         if (size == sizeof(target_ulong)) {
             memcpy(&val, mem_access.target, size);
             is_ptr = is_valid_address(val, false);
@@ -4069,23 +4128,10 @@ load_observation:;
                     // allocate a new expr for the concrete value
                     e                  = new_expr();
                     if (e == NULL) return;
-                    e->opkind          = IS_CONST;
-                    uint8_t* byte_addr = ((uint8_t*)addr) + i;
-                    uint8_t  byte      = *byte_addr;
-                    e->op1             = (Expr*)((uintptr_t)byte);
-#if 0
-                    if (addr + i >= 0x40007ff378 && addr + i <= 0x40007ff378 + 8) {
-                        printf("\nLoading concrete %lu-byte (%x) from %lx\n", i, byte, addr + i);
-                    }
-# endif
+                    e->opkind = IS_CONST;
+                    e->op1 = EXPR_CONST_OP(concrete[i]);
                 } else {
                     e = exprs[i];
-#if 0
-                    if (addr + i >= 0x40007ff378 && addr + i <= 0x40007ff378 + 8) {
-                        printf("\nLoading %lu-byte (%x) from %lx\n", i, *(((uint8_t*)addr) + i), addr + i);
-                        print_expr(e);
-                    }
-#endif
                 }
             } else {
                 Expr* n_expr   = new_expr();
@@ -4095,24 +4141,10 @@ load_observation:;
                 n_expr->op1 = e;
 
                 if (exprs[i] == NULL) {
-                    // fetch the concrete value, embed it in the expr
-                    uint8_t* byte_addr   = ((uint8_t*)addr) + i;
-                    uint8_t  byte        = *byte_addr;
-                    n_expr->op2          = (Expr*)((uintptr_t)byte);
-                    n_expr->op2_is_const = 1;
-#if 0
-                    if (addr + i >= 0x40007ff200 && addr + i <= 0x40007ff200 + 8) {
-                        printf("\nLoading concrete %lu-byte (%x) from %lx\n", i, *(((uint8_t*)addr) + i), addr + i);
-                    }
-#endif
+                    SET_EXPR_CONST_OP(n_expr->op2, n_expr->op2_is_const,
+                                      concrete[i]);
                 } else {
                     n_expr->op2 = exprs[i];
-#if 0
-                    if (addr + i >= 0x40007ff200 && addr + i <= 0x40007ff200 + 8) {
-                        printf("\nLoading %lu-byte (%x) from %lx\n", i, *(((uint8_t*)addr) + i), addr + i);
-                        print_expr(n_expr->op2);
-                    }
-#endif
                 }
 
                 e = n_expr;
@@ -4175,10 +4207,8 @@ load_observation:;
         if (binradar_e == NULL) return;
         binradar_e->opkind = BINRADAR_CONCRETIZATION;
         binradar_e->op1 = e;
-        binradar_e->op2 = NULL;
-        uint8_t* concrete_bytes = (uint8_t*)&binradar_e->op2;
-        memcpy(concrete_bytes, (void*)g2h(addr), size);
-        binradar_e->op2_is_const = 1;
+        SET_EXPR_CONST_OP(binradar_e->op2, binradar_e->op2_is_const,
+                          memory_value);
         SET_EXPR_CONST_OP(binradar_e->op3, binradar_e->op3_is_const, size);
         int64_t query_index =
             publish_ordinary_query(binradar_e, addr, current_tb_pc, "BINRADAR_CONCRETIZATION");
@@ -4277,6 +4307,8 @@ static inline void qemu_load(TCGTemp* t_addr, TCGTemp* t_val, uintptr_t offset,
                        op_in, NULL, tcg_ctx);
 
             tcg_store_n(t_exprs[i], t_mem_value, offsetof(Expr, op1), 0, 1,
+                        sizeof(Expr*), op_in, NULL, tcg_ctx);
+            tcg_store_n(t_exprs[i], t_zero, offsetof(Expr, op2), 0, 0,
                         sizeof(Expr*), op_in, NULL, tcg_ctx);
 
             TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -4454,11 +4486,13 @@ static inline void qemu_store_helper(CPUArchState *env,
     size_t    size = get_mem_op_size(mem_op);
     uintptr_t addr = orig_addr + offset;
 
+    if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
+    Expr *value_expr = val_idx < TCG_MAX_TEMPS ? s_temps[val_idx] : NULL;
     bool is_ptr = false;
     if (size <= 8) {
         SnapshotMemAccess mem_access = {
             .symbolic_addr = (addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx] != NULL),
-            .symbolic_value = (addr_idx < TCG_MAX_TEMPS && s_temps[val_idx] != NULL),
+            .symbolic_value = value_expr != NULL,
             .addr = addr,
             .pc = current_tb_pc,
             .target = {0},
@@ -4537,7 +4571,7 @@ static inline void qemu_store_helper(CPUArchState *env,
     uintptr_t hash_addr = HASH_ADDR(norm_addr);
     uintptr_t idx       = hash_addr % CONST_MAP_SIZE;
     uint8_t   status    = const_mem_map[idx].status;
-    if (status == 0 && s_temps[val_idx]) {
+    if (status == 0 && value_expr) {
         const_mem_map[idx].status = 2;
         const_mem_map[idx].base   = norm_addr;
     } else if (status == 1) {
@@ -4557,14 +4591,15 @@ static inline void qemu_store_helper(CPUArchState *env,
     }
 #endif
 
-    if (s_temps[addr_idx]) {
+    if (addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx]) {
         store_concretization(s_temps[addr_idx], orig_addr);
+        if (!symbolic_collection_active()) return;
     }
 
     uintptr_t  l1_page_idx = addr >> (L1_PAGE_BITS + L2_PAGE_BITS);
     l2_page_t* l2_page     = s_memory.table.entries[l1_page_idx];
     if (l2_page == NULL) {
-        if (s_temps[val_idx] == NULL) // early exit
+        if (value_expr == NULL) // early exit
             return;
 
         l2_page                             = g_malloc0(sizeof(l2_page_t));
@@ -4574,7 +4609,7 @@ static inline void qemu_store_helper(CPUArchState *env,
     uintptr_t  l2_page_idx = (addr >> L2_PAGE_BITS) & 0xFFFF;
     l3_page_t* l3_page     = l2_page->entries[l2_page_idx];
     if (l3_page == NULL) {
-        if (s_temps[val_idx] == NULL) // early exit
+        if (value_expr == NULL) // early exit
             return;
 
         l3_page                       = g_malloc0(sizeof(l3_page_t));
@@ -4583,11 +4618,11 @@ static inline void qemu_store_helper(CPUArchState *env,
 
     uintptr_t l3_page_idx = addr & 0xFFFF;
     if (l3_page_idx + size > 1 << L3_PAGE_BITS) {
-        qemu_multi_page_store(l2_page, l2_page_idx, l3_page, l3_page_idx, size, s_temps[val_idx], 0);
+        qemu_multi_page_store(l2_page, l2_page_idx, l3_page, l3_page_idx, size, value_expr, 0);
         return;
     }
 
-    if (s_temps[val_idx] == NULL) {
+    if (value_expr == NULL) {
         for (size_t i = 0; i < size; i++) {
             l3_page->entries[l3_page_idx + i] = NULL;
 #if 0
@@ -4598,7 +4633,7 @@ static inline void qemu_store_helper(CPUArchState *env,
         }
     } else {
 
-        Expr* expr_a = s_temps[val_idx];
+        Expr* expr_a = value_expr;
 
         if (expr_a->opkind == DEPOSIT) {
             size_t deposit_len = CONST(expr_a->op3) >> 16;
@@ -4627,7 +4662,7 @@ static inline void qemu_store_helper(CPUArchState *env,
         if (!s_config.debug_fuzz_expr) {
             // printf("CONSISTENCY CHECK STORE for addr=%lx size=%lu\n", addr, size);
         }
-        add_consistency_check(s_temps[val_idx], concrete_val, size, SYMBOLIC_STORE);
+        add_consistency_check(value_expr, concrete_val, size, SYMBOLIC_STORE);
 #endif
 #if VISIT_LINEARIZATION
     if (prev_loc) {
@@ -4928,7 +4963,6 @@ static inline void extend(TCGTemp* t_op_to, TCGTemp* t_op_from,
 
     // create a ZEXT 32 expr
 
-    // FixMe: we assume that Expr is zero-initialzed!
     allocate_new_expr_conditional(t_out, op_in, tcg_ctx, label_op_is_const);
 
     tcg_store_n(t_out, t_from, offsetof(Expr, op1), 0, 1, sizeof(uintptr_t),
@@ -5585,20 +5619,31 @@ static inline void branch(TCGTemp* t_op_a, TCGTemp* t_op_b, TCGCond cond,
     CHECK_TEMPS_COUNT(tcg_ctx);
 }
 
+static Expr** get_expr_addr(uintptr_t addr, size_t size, uint8_t allocate,
+                            size_t* n_overflow_bytes);
+
 static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
 {
     if (size == 0 || !symbolic_collection_active()) return;
+
+    /* The external solver reserves IDs starting at MAX_INPUT_SIZE for
+     * symbolic accesses. Reject the entire span before publishing any byte;
+     * local collection needs only a representable next file offset. */
+    const intptr_t input_limit = s_config.no_external_solver ? INTPTR_MAX : MAX_INPUT_SIZE;
+    const uintptr_t shadow_limit = (uintptr_t)1 << (L1_PAGE_BITS + L2_PAGE_BITS + L3_PAGE_BITS);
+    if (offset < 0 || offset > input_limit || size > (size_t)(input_limit - offset) ||
+        addr >= shadow_limit || size > shadow_limit - addr) {
+        fprintf(stderr, "[symbolic] [input-range-error] [offset %ld] "
+                "[size %zu] [addr 0x%lx]\n", offset, size, addr);
+        exit(EXIT_FAILURE);
+    }
     if (symbolic_mode == 0) {
         symbolic_mode = 1;
     }
-
-    assert(offset >= 0 && "Invalid offset");
-    // printf("Offset=%ld size=%ld\n", offset, size);
-    assert((offset + size) < MAX_INPUT_SIZE && "Offset is too large");
-
-    printf(
-        "Reading %lu bytes from input at 0x%lx. Storing them at addr 0x%lx\n",
-        size, offset, addr);
+    if (binradar_tracer_debug_enabled()) {
+        printf("Reading %lu bytes from input at 0x%lx. Storing them at addr 0x%lx\n",
+               size, offset, addr);
+    }
 
 #if SYMBOLIC_INPUT_ACCESS
     input_start_addr = addr;
@@ -5607,44 +5652,28 @@ static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
     input_is_constant = 1;
 #endif
 
-    uintptr_t  l1_page_idx = addr >> (L1_PAGE_BITS + L2_PAGE_BITS);
-    l2_page_t* l2_page     = s_memory.table.entries[l1_page_idx];
-    if (l2_page == NULL) {
-        l2_page                             = g_malloc0(sizeof(l2_page_t));
-        s_memory.table.entries[l1_page_idx] = l2_page;
-    }
-
-    uintptr_t l2_page_idx = (addr >> L2_PAGE_BITS) & 0xFFFF;
-
     while (size > 0) {
-
-        l3_page_t* l3_page = l2_page->entries[l2_page_idx];
-        if (l3_page == NULL) {
-            l3_page                       = g_malloc0(sizeof(l3_page_t));
-            l2_page->entries[l2_page_idx] = l3_page;
-        }
-
-        uintptr_t l3_page_idx = addr & 0xFFFF;
-
-        size_t bytes_in_page = size;
-        if ((l3_page_idx + size) > (1 << L3_PAGE_BITS)) {
-            bytes_in_page = (1 << L3_PAGE_BITS) - l3_page_idx;
-        }
-        size -= bytes_in_page;
+        /* Resolve both upper indexes again even across a 4-GiB boundary. */
+        size_t remaining;
+        Expr** entries = get_expr_addr(addr, size, 1, &remaining);
+        size_t bytes_in_page = size - remaining;
+        size = remaining;
 
         for (size_t i = 0; i < bytes_in_page; i++) {
-            Expr* e_byte = input_exprs[offset];
+            /* Large files and nonzero mmap offsets may exceed the hot byte
+             * cache. The byte identity remains its actual file offset. */
+            Expr* e_byte = (uintptr_t)offset < MAX_INPUT_SIZE ? input_exprs[offset] : NULL;
             if (e_byte == NULL) {
                 e_byte              = new_expr();
                 if (e_byte == NULL) return;
                 e_byte->opkind      = IS_SYMBOLIC;
                 e_byte->op1         = (Expr*)(offset); // ID
                 e_byte->op2         = (Expr*)1;        // number of bytes
-                input_exprs[offset] = e_byte;
+                if ((uintptr_t)offset < MAX_INPUT_SIZE) input_exprs[offset] = e_byte;
 
                 // printf("Input byte %lu: %x\n", offset, *((uint8_t*)addr));
             }
-            l3_page->entries[l3_page_idx + i] = e_byte;
+            entries[i] = e_byte;
 
 #if SYMBOLIC_COSTANT_ACCESS
             uintptr_t norm_addr = (addr / SLICE_SIZE) * SLICE_SIZE;
@@ -5661,10 +5690,6 @@ static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
 
             addr += 1;
             offset += 1;
-        }
-
-        if (size > 0) {
-            l2_page_idx++;
         }
     }
 }
@@ -5955,27 +5980,21 @@ Expr* symbolic_rebuild_load_expr(uintptr_t addr, uint32_t size,
 
 static inline void clear_mem(uintptr_t addr, uintptr_t size)
 {
-    size_t overflow_n_bytes = 0;
-    // printf("A overflow_n_bytes: %lu\n", overflow_n_bytes);
-    Expr** exprs = get_expr_addr((uintptr_t)addr, size, 0, &overflow_n_bytes);
-    if (overflow_n_bytes > 0) {
-        if (overflow_n_bytes >= size) {
-            printf("B overflow_n_bytes: %lu size=%lu\n", overflow_n_bytes,
-                   size);
+    if (!symbolic_collection_active()) return;
+    /* Fixed mappings can replace large sparse intervals. Skip absent 4-GiB
+     * subtrees, but keep walking: a later leaf can still contain old tags. */
+    const uintptr_t subtree = (uintptr_t)1 << (L2_PAGE_BITS + L3_PAGE_BITS);
+    const uintptr_t leaf = (uintptr_t)1 << L3_PAGE_BITS;
+    while (size && addr / subtree < G_N_ELEMENTS(s_memory.table.entries)) {
+        l2_page_t *l2 = s_memory.table.entries[addr / subtree];
+        uintptr_t step = l2 ? leaf : subtree;
+        uintptr_t count = MIN(size, step - addr % step);
+        if (l2) {
+            Expr **exprs = get_expr_addr(addr, count, 0, NULL);
+            if (exprs) memset(exprs, 0, count * sizeof(*exprs));
         }
-        assert(overflow_n_bytes < size);
-        size -= overflow_n_bytes;
-        assert(size);
-        clear_mem(addr + size, overflow_n_bytes);
-    }
-
-    if (exprs == NULL) {
-        return;
-    }
-
-    for (size_t i = 0; i < size; i++) {
-        exprs[i] = NULL;
-        // printf("Clearing memory at %lx\n", addr + i);
+        addr += count;
+        size -= count;
     }
 }
 
@@ -5985,8 +6004,6 @@ static const uint8_t count_class_binary[256] = {
     [3] = 4,          [4 ... 7] = 8,     [8 ... 15] = 16,
     [16 ... 31] = 32, [32 ... 127] = 64, [128 ... 255] = 128};
 
-static int last_open_fp = -1;
-static char* last_open_file = NULL;
 static GHashTable *model_image_fds;
 
 /* This lane owns only loader metadata; it never touches symbolic input,
@@ -6006,10 +6023,18 @@ static void model_image_syscall(SyscallNo nr, uintptr_t a0, uintptr_t a1,
                              g_strdup(base ? base + 1 : name));
     } else if (nr == SYS_MMAP && (intptr_t)result >= 0 && (a2 & PROT_EXEC)) {
         char *name = model_image_fds ?
-            g_hash_table_lookup(model_image_fds, (gpointer)a4) : NULL;
+            g_hash_table_lookup(model_image_fds, GINT_TO_POINTER((int)a4)) : NULL;
         if (name) load_image(name, result);
+    } else if (nr == SYS_DUP && (intptr_t)result >= 0 &&
+               (int)a0 != (int)result && model_image_fds) {
+        const char *name = g_hash_table_lookup(model_image_fds, GINT_TO_POINTER((int)a0));
+        if (name) {
+            g_hash_table_replace(model_image_fds, (gpointer)result, g_strdup(name));
+        } else {
+            g_hash_table_remove(model_image_fds, (gpointer)result);
+        }
     } else if (nr == SYS_CLOSE && (intptr_t)result == 0 && model_image_fds) {
-        g_hash_table_remove(model_image_fds, (gpointer)a0);
+        g_hash_table_remove(model_image_fds, GINT_TO_POINTER((int)a0));
     }
 }
 
@@ -6023,7 +6048,7 @@ void qemu_syscall_helper(uintptr_t syscall_no, uintptr_t syscall_arg0,
         model_image_syscall((SyscallNo)syscall_no, syscall_arg0, syscall_arg1,
                              syscall_arg2, syscall_arg4, ret_val);
     }
-    if (!symbolic_mode) return;
+    if (!symbolic_mode || !symbolic_collection_active()) return;
     if (s_config.coverage_tracer) {
         if (syscall_no == SYS_EXIT && ret_val == main_thread) {
 
@@ -6055,125 +6080,71 @@ void qemu_syscall_helper(uintptr_t syscall_no, uintptr_t syscall_arg0,
         return;
     }
 
-    int       fp;
     SyscallNo nr = (SyscallNo)syscall_no;
+    int fd = (int)syscall_arg0;
+    FileDescriptorStatus *input;
     switch (nr) {
         case SYS_OPEN:
         case SYS_OPENAT:
-            fp = ((int)ret_val);
-            if (fp >= 0) {
-                const char* fname = nr == SYS_OPEN ? (const char*)syscall_arg0
-                                                   : (const char*)syscall_arg1;
-                last_open_file = basename(fname);
-                last_open_fp = fp;
-                printf("Opening file [%d]: %s, sym_mode: %d, sym_input: %s\n", fp, fname, s_config.symbolic_inject_input_mode, s_config.inputfile);
-                if (s_config.symbolic_inject_input_mode == FROM_FILE && strcmp(fname, s_config.inputfile) == 0) {
-
-                    if (input_fp[fp]) {
-                        if (input_fp[fp]->shared_counter == 1) {
-                            free(input_fp[fp]);
-                        } else {
-                            input_fp[fp]->shared_counter -= 1;
-                        }
-                        input_fp[fp] = NULL;
-                    }
-
-                    input_fp[fp]         = malloc(sizeof(FileDescriptorStatus));
-                    input_fp[fp]->offset = 0;
-                    input_fp[fp]->shared_counter = 1;
-                    printf("Opening input file: %s\n", fname);
+            if ((intptr_t)ret_val >= 0 &&
+                s_config.symbolic_inject_input_mode == FROM_FILE) {
+                const char *name = g2h(nr == SYS_OPEN ? syscall_arg0 : syscall_arg1);
+                if (strcmp(name, s_config.inputfile) == 0) {
+                    input_fd_open((int)ret_val);
                 }
             }
             break;
-        //
         case SYS_CLOSE:
-            fp = syscall_arg0;
-            if (last_open_fp == fp) {
-                last_open_fp = -1;
-                last_open_file = NULL;
-            }
-            if (fp >= 0 && ((int)ret_val) >= 0 && input_fp[fp]) {
-                if (input_fp[fp]->shared_counter == 1) {
-                    free(input_fp[fp]);
-                } else {
-                    input_fp[fp]->shared_counter -= 1;
-                }
-                input_fp[fp] = NULL;
+            if (ret_val == 0 && input_fds) {
+                g_hash_table_remove(input_fds, GINT_TO_POINTER(fd));
             }
             break;
-        //
         case SYS_SEEK:
-            fp = syscall_arg0;
-            if (fp >= 0 && ((int)ret_val) >= 0 && input_fp[fp]) {
-                off_t offset = syscall_arg1;
-                int   whence = syscall_arg2;
-                switch (whence) {
-                    case SEEK_CUR:
-                        input_fp[fp]->offset += offset;
-                        break;
-                    case SEEK_SET:
-                        input_fp[fp]->offset = offset;
-                        break;
-                    case SEEK_END:
-                        input_fp[fp]->offset = offset;
-                        break;
-                    default:
-                        tcg_abort();
-                }
-            }
+            input = input_fd_lookup(fd);
+            if ((intptr_t)ret_val >= 0 && input) input->offset = (off_t)ret_val;
             break;
-        //
         case SYS_READ:
-            fp = syscall_arg0;
-            printf("read from %d %s %lu bytes\n", fp, last_open_file, ret_val);
-            /* Failed/empty reads write no bytes.  In particular, a negative
-             * errno must never become an unsigned clear_mem length. */
-            if ((intptr_t)ret_val <= 0) {
-                break;
-            }
-            if (fp >= 0 && !input_fp[fp]) {
-                // debug: check if we are reading from stdin
-                if (s_config.symbolic_inject_input_mode == READ_FD_0 &&
-                    fp == FD_STDIN) {
-                    printf("Reading from stdin but fp has been previosly "
-                           "closed. What do we need to do?");
-                    tcg_abort();
+            /* Failed/empty reads write no bytes and do not move the offset. */
+            if ((intptr_t)ret_val <= 0) break;
+            input = input_fd_lookup(fd);
+            if (!input) {
+                if (binradar_tracer_debug_enabled()) {
+                    printf("Not registered file: %d\n", fd);
                 }
-                printf("Not registered file: %lx %d\n", (uintptr_t)input_fp[fp], (int)fp);
                 clear_mem(syscall_arg1, ret_val);
             } else {
-                printf("read_from_input\n");
-                read_from_input(input_fp[fp]->offset, syscall_arg1, ret_val);
-                input_fp[fp]->offset += ret_val;
+                read_from_input(input->offset, syscall_arg1, ret_val);
+                input->offset += ret_val;
             }
             break;
-        //
-        case SYS_DUP: {
-            int oldfp = syscall_arg0;
-            fp        = ((int)ret_val);
-            if (fp >= 0 && input_fp[oldfp]) {
-                input_fp[fp] = input_fp[oldfp];
-                input_fp[fp]->shared_counter += 1;
+        case SYS_DUP:
+            if ((intptr_t)ret_val < 0 || fd == (int)ret_val || !input_fds) break;
+            input = input_fd_lookup(fd);
+            if (input) {
+                ++input->references;
+                g_hash_table_replace(input_fds, GINT_TO_POINTER((int)ret_val), input);
+            } else {
+                g_hash_table_remove(input_fds, GINT_TO_POINTER((int)ret_val));
             }
             break;
-        }
-        //
-        case SYS_MMAP: {
-            if (ret_val != CONST(MAP_FAILED)) {
-                fp = syscall_arg4;
-                if (fp >= 0 && input_fp[fp]) {
-                    size_t length = syscall_arg1;
-                    int    flags  = (int)syscall_arg3;
-                    off_t offset = syscall_arg5;
-                    if (flags & MAP_SHARED) {
-                        printf("shared mapping is not yet implemented\n");
-                    }
-                    // printf("[MMAP] reading from mapped file from fp %d\n", fp);
-                    read_from_input(offset, ret_val, length);
+        case SYS_MMAP:
+            /* Linux returns -errno, not necessarily MAP_FAILED. Anonymous
+             * mappings ignore their fd even if it happens to name input. */
+            if ((intptr_t)ret_val < 0) break;
+            if (syscall_arg3 & MAP_FIXED) {
+                clear_mem(ret_val, TARGET_PAGE_ALIGN(syscall_arg1));
+            }
+            if (!(syscall_arg3 & MAP_ANONYMOUS) && input_fd_lookup((int)syscall_arg4)) {
+                /* EOF padding is concrete, not a source of testcase bytes. */
+                struct stat st;
+                size_t bytes = syscall_arg1;
+                if (fstat((int)syscall_arg4, &st) == 0 && S_ISREG(st.st_mode)) {
+                    bytes = syscall_arg5 < (uint64_t)st.st_size
+                        ? MIN(bytes, (uint64_t)st.st_size - syscall_arg5) : 0;
                 }
+                read_from_input((off_t)syscall_arg5, ret_val, bytes);
             }
             break;
-        }
         //
         case SYS_MUNMAP: {
             break;
@@ -6496,7 +6467,6 @@ static inline void qemu_extract(TCGTemp* t_op_out, TCGTemp* t_op_a,
     tcg_brcond(label_a_concrete, t_a, t_zero, TCG_COND_EQ, 0, 1, op_in, NULL,
                tcg_ctx);
 
-    // FixMe: we assume that Expr is zero-initialzed!
     allocate_new_expr_conditional(t_out, op_in, tcg_ctx, label_a_concrete);
 
     TCGTemp* t_opkind = new_non_conflicting_temp(TCG_TYPE_I64);
@@ -7498,18 +7468,7 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
             if (op->opc != INDEX_op_insn_start) {
                 continue;
             }
-            TCGTemp *t_cpu_state = new_non_conflicting_temp(TCG_TYPE_PTR);
-            TCGTemp *t_cpu_env = new_non_conflicting_temp(TCG_TYPE_PTR);
-            TCGTemp *t_pc_entry = new_non_conflicting_temp(TCG_TYPE_PTR);
-            tcg_movi(t_cpu_state, (uintptr_t)env_cpu(cpu_env), 0, op, NULL,
-                     tcg_ctx);
-            tcg_movi(t_cpu_env, (uintptr_t)cpu_env, 0, op, NULL, tcg_ctx);
-            tcg_movi(t_pc_entry, (uintptr_t)tb_pc, 0, op, NULL, tcg_ctx);
-            add_void_call_3(snapshot_maybe_forkserver, t_cpu_state, t_cpu_env,
-                            t_pc_entry, op, NULL, tcg_ctx);
-            tcg_temp_free_internal(t_cpu_state);
-            tcg_temp_free_internal(t_cpu_env);
-            tcg_temp_free_internal(t_pc_entry);
+            emit_forkserver_entry(op, tb_pc, tcg_ctx, cpu_env);
             break;
         }
     }
@@ -7548,7 +7507,17 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
         return 0;
     }
 
-    register_helpers();
+    /* Capacity freezes still collect baseline access lanes. Only after
+     * baseline analysis may we omit symbolic IR. Keep the original temp
+     * lifetime walk, entry/PC hooks and post-success scalar load witnesses;
+     * memcheck runs separately on this same TB. */
+    const bool observation_only =
+        collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION;
+    if (observation_only) {
+        instrument = 0;
+    } else {
+        register_helpers();
+    }
 
     TCGTempStaticState temp_static_state[TCG_MAX_TEMPS] = {0};
     TempAddrHint temp_addr_hint[TCG_MAX_TEMPS] = {0};
@@ -7559,7 +7528,9 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
 
     size_t    label_targets_size = 16;
     uintptr_t label_targets[label_targets_size];
-    collect_label_targets(tcg_ctx, label_targets, label_targets_size);
+    if (!observation_only) {
+        collect_label_targets(tcg_ctx, label_targets, label_targets_size);
+    }
 
 #if 0
     int ops_to_skip = -1;
@@ -7634,21 +7605,12 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                     add_void_call_1(update_last_translation_block, t_pc, op, NULL, tcg_ctx);
                     tcg_temp_free_internal(t_pc);
                     if (binradar_entrypoint == pc) {
-                        // printf("[snapshot] [instrument] [addr %lx]\n", pc);
-                        TCGTemp *t_cpu_state = new_non_conflicting_temp(TCG_TYPE_PTR);
-                        TCGTemp *t_cpu_env = new_non_conflicting_temp(TCG_TYPE_PTR);
-                        TCGTemp *t_pc_entry = new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_cpu_state, (uintptr_t)env_cpu(cpu_env), 0, op, NULL, tcg_ctx);
-                        tcg_movi(t_cpu_env, (uintptr_t)cpu_env, 0, op, NULL, tcg_ctx);
-                        tcg_movi(t_pc_entry, (uintptr_t)pc, 0, op, NULL, tcg_ctx);
-                        add_void_call_3(snapshot_maybe_forkserver, t_cpu_state, t_cpu_env, t_pc_entry, op, NULL, tcg_ctx);
-                        tcg_temp_free_internal(t_cpu_state);
-                        tcg_temp_free_internal(t_cpu_env);
-                        tcg_temp_free_internal(t_pc_entry);
+                        emit_forkserver_entry(op, pc, tcg_ctx, cpu_env);
                     }
                 }
 
 
+                if (observation_only) break;
                 if (instrument == 0 &&
                     (s_config.symbolic_exec_start_addr == 0x0 ||
                      pc == s_config.symbolic_exec_start_addr)) {
@@ -7925,47 +7887,42 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
             case INDEX_op_qemu_ld_i64:
                 mark_temp_as_in_use(arg_temp(op->args[0]));
                 mark_temp_as_in_use(arg_temp(op->args[1]));
-                if (instrument) {
+                if (instrument || observation_only) {
 
                     TCGOp* xmm_store =
                         find_next_temp_use(op, arg_temp(op->args[0]));
-                    if (get_mem_op_size(get_memop(op->args[2])) == 8 &&
-                        is_paired_xmm_store_of(xmm_store, op)) {
+                    bool xmm_load = get_mem_op_size(get_memop(op->args[2])) == 8 &&
+                                    is_paired_xmm_store_of(xmm_store, op);
+                    if (xmm_load && observation_only) break; /* not a scalar witness */
 
-                        TCGTemp* t_src = arg_temp(op->args[1]);
+                    TCGTemp* t_val = arg_temp(op->args[0]);
+                    TCGTemp* t_ptr = arg_temp(op->args[1]);
+                    TCGTemp* t_addr_copy = new_non_conflicting_temp(t_ptr->type);
+                    MARK_TEMP_AS_ALLOCATED(t_ptr);
+                    tcg_mov(t_addr_copy, t_ptr, 0, 0, op, NULL, tcg_ctx);
+                    MARK_TEMP_AS_NOT_ALLOCATED(t_ptr);
 
-                        TCGTemp* t_size =
-                            new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_size, (uintptr_t)8, 0, op, NULL, tcg_ctx);
-
-                        TCGTemp* t_dst = new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_dst, (uintptr_t)xmm_store->args[2], 0, op,
-                                 NULL, tcg_ctx);
-
-                        TCGTemp* t_env = arg_temp(xmm_store->args[1]);
+                    if (xmm_load) {
+                        /* The address may be overwritten by the load. Save it
+                         * above, but only observe and propagate a lane after
+                         * the JIT has loaded it without faulting. The paired
+                         * store guarantees an original successor. */
+                        TCGTemp *t_env = arg_temp(xmm_store->args[1]);
+                        TCGTemp *t_offset = new_non_conflicting_temp(TCG_TYPE_PTR);
+                        TCGTemp *t_loaded_value = new_non_conflicting_temp(TCG_TYPE_I64);
+                        MARK_TEMP_AS_ALLOCATED(t_val);
+                        TCGOp *post_op = add_loaded_value_after(
+                            t_loaded_value, t_val, op, tcg_ctx);
+                        MARK_TEMP_AS_NOT_ALLOCATED(t_val);
+                        add_movi_after(t_offset, xmm_store->args[2], post_op, tcg_ctx);
                         MARK_TEMP_AS_ALLOCATED(t_env);
-                        tcg_binop(t_dst, t_dst, t_env, 0, 0, 0, ADD, op, NULL,
-                                  tcg_ctx);
-                        TCGTemp *t_cpu_env = new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_cpu_env, (uintptr_t)cpu_env, 0, op, NULL, tcg_ctx);
+                        add_void_call_4(qemu_xmm_load, t_env, t_addr_copy, t_offset,
+                                        t_loaded_value, next_original_op, NULL, tcg_ctx);
                         MARK_TEMP_AS_NOT_ALLOCATED(t_env);
-
-                        MARK_TEMP_AS_ALLOCATED(t_src);
-                        add_void_call_4(qemu_memmove, t_cpu_env, t_src, t_dst, t_size, op,
-                                        NULL, tcg_ctx);
-                        MARK_TEMP_AS_NOT_ALLOCATED(t_src);
-                        tcg_temp_free_internal(t_dst);
-                        tcg_temp_free_internal(t_size);
-                        tcg_temp_free_internal(t_cpu_env);
-
+                        tcg_temp_free_internal(t_loaded_value);
+                        tcg_temp_free_internal(t_offset);
+                        tcg_temp_free_internal(t_addr_copy);
                     } else {
-                        TCGTemp* t_val = arg_temp(op->args[0]);
-                        TCGTemp* t_ptr = arg_temp(op->args[1]);
-                        TCGTemp* t_addr_copy =
-                            new_non_conflicting_temp(t_ptr->type);
-                        MARK_TEMP_AS_ALLOCATED(t_ptr);
-                        tcg_mov(t_addr_copy, t_ptr, 0, 0, op, NULL, tcg_ctx);
-                        MARK_TEMP_AS_NOT_ALLOCATED(t_ptr);
 #if 0
                         TCGMemOp  mem_op = get_memop(op->args[2]);
                         uintptr_t offset = (uintptr_t)get_mmuidx(op->args[2]);
@@ -7974,14 +7931,14 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
 #else
                         uintptr_t mem_op_value = make_mem_op_offset(
                             get_memop(op->args[2]), get_mmuidx(op->args[2]));
-                        uintptr_t ptr_idx_value = temp_idx(t_ptr);
-                        uintptr_t val_idx_value = temp_idx(t_val);
+                        uintptr_t packed_idx = PACK_0(0, temp_idx(t_ptr));
+                        packed_idx = PACK_1(packed_idx, temp_idx(t_val));
                         uintptr_t disp_pack_value = 0;
                         TCGTemp* t_mem_op =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
-                        TCGTemp* t_ptr_idx =
+                        TCGTemp* t_packed_idx =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
-                        TCGTemp* t_val_idx =
+                        TCGTemp* t_load_pc =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
                         TCGTemp* t_base_val =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
@@ -8012,9 +7969,8 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                         post_op = add_movi_after(
                             t_mem_op, mem_op_value, post_op, tcg_ctx);
                         post_op = add_movi_after(
-                            t_ptr_idx, ptr_idx_value, post_op, tcg_ctx);
-                        post_op = add_movi_after(
-                            t_val_idx, val_idx_value, post_op, tcg_ctx);
+                            t_packed_idx, packed_idx, post_op, tcg_ctx);
+                        post_op = add_movi_after(t_load_pc, pc, post_op, tcg_ctx);
                         if (!base_value_copied) {
                             post_op = add_movi_after(
                                 t_base_val, 0, post_op, tcg_ctx);
@@ -8023,14 +7979,14 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                             t_disp_pack, disp_pack_value, post_op, tcg_ctx);
                         add_void_call_8_after(
                             qemu_load_helper, t_cpu_env, t_addr_copy, t_mem_op,
-                            t_ptr_idx, t_val_idx, t_base_val, t_disp_pack,
+                            t_packed_idx, t_load_pc, t_base_val, t_disp_pack,
                             t_loaded_value, post_op, NULL, tcg_ctx);
                         MARK_TEMP_AS_NOT_ALLOCATED(t_val);
                         tcg_temp_free_internal(t_loaded_value);
                         tcg_temp_free_internal(t_addr_copy);
                         tcg_temp_free_internal(t_mem_op);
-                        tcg_temp_free_internal(t_ptr_idx);
-                        tcg_temp_free_internal(t_val_idx);
+                        tcg_temp_free_internal(t_packed_idx);
+                        tcg_temp_free_internal(t_load_pc);
                         tcg_temp_free_internal(t_base_val);
                         tcg_temp_free_internal(t_disp_pack);
                         tcg_temp_free_internal(t_cpu_env);
@@ -8206,9 +8162,9 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                             MARK_TEMP_AS_NOT_ALLOCATED(t_ptr);
                             TCGTemp* t_mem_op =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
-                            TCGTemp* t_ptr_idx =
+                            TCGTemp* t_packed_idx =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
-                            TCGTemp* t_val_idx =
+                            TCGTemp* t_load_pc =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
                             TCGTemp* t_base_val =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
@@ -8230,26 +8186,24 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                                 make_mem_op_offset(mem_op_kind, offset),
                                 post_op, tcg_ctx);
                             post_op = add_movi_after(
-                                t_ptr_idx, (uintptr_t)TCG_MAX_TEMPS + 1,
+                                t_packed_idx, PACK_1(TCG_MAX_TEMPS + 1, temp_idx(t_val)),
                                 post_op, tcg_ctx);
-                            post_op = add_movi_after(
-                                t_val_idx, (uintptr_t)temp_idx(t_val),
-                                post_op, tcg_ctx);
+                            post_op = add_movi_after(t_load_pc, pc, post_op, tcg_ctx);
                             post_op = add_movi_after(
                                 t_base_val, 0, post_op, tcg_ctx);
                             post_op = add_movi_after(
                                 t_disp_pack, 0, post_op, tcg_ctx);
                             add_void_call_8_after(
                                 qemu_load_helper, t_cpu_env, t_addr_copy,
-                                t_mem_op, t_ptr_idx, t_val_idx, t_base_val,
+                                t_mem_op, t_packed_idx, t_load_pc, t_base_val,
                                 t_disp_pack, t_loaded_value, post_op, NULL,
                                 tcg_ctx);
                             MARK_TEMP_AS_NOT_ALLOCATED(t_val);
                             tcg_temp_free_internal(t_loaded_value);
                             tcg_temp_free_internal(t_addr_copy);
                             tcg_temp_free_internal(t_mem_op);
-                            tcg_temp_free_internal(t_ptr_idx);
-                            tcg_temp_free_internal(t_val_idx);
+                            tcg_temp_free_internal(t_packed_idx);
+                            tcg_temp_free_internal(t_load_pc);
                             tcg_temp_free_internal(t_base_val);
                             tcg_temp_free_internal(t_disp_pack);
                             tcg_temp_free_internal(t_cpu_env);
@@ -10100,7 +10054,7 @@ static void model_allocator_clear(CPUArchState *env, target_ulong base,
 {
     if (size == 0) return;
     sem_mem_allocator_reset(env, base, size);
-    if (symbolic_mode) {
+    if (symbolic_mode && symbolic_collection_active()) {
         /* Avoid recursive whole-allocation clearing across 64-KiB leaves. */
         while (size != 0) {
             target_ulong part = MIN(size, 0x10000 - (base & 0xffff));
@@ -10221,7 +10175,7 @@ static void model_memory_copy_commit(CPUArchState *env, target_ulong src,
                                      target_ulong dst, target_ulong size)
 {
     if (size == 0) return;
-    if (symbolic_mode) qemu_memmove(env, (uintptr_t)src, (uintptr_t)dst, size);
+    if (symbolic_mode && symbolic_collection_active()) qemu_memmove(env, (uintptr_t)src, (uintptr_t)dst, size);
     model_write = (ModelWrite){MEMCPY, src, dst, size, size};
 }
 
@@ -10229,7 +10183,7 @@ static void model_memory_fill_commit(CPUArchState *env, Expr *value,
                                      target_ulong dst, target_ulong size)
 {
     if (size == 0) return;
-    if (symbolic_mode) qemu_memset(value, (uintptr_t)dst, size);
+    if (symbolic_mode && symbolic_collection_active()) qemu_memset(value, (uintptr_t)dst, size);
     model_write = (ModelWrite){MEMSET, 0, dst, 0, size};
 }
 
@@ -10237,7 +10191,7 @@ static void model_memory_strncpy_commit(CPUArchState *env, target_ulong src,
                                         target_ulong dst, target_ulong copied,
                                         target_ulong size)
 {
-    if (symbolic_mode) {
+    if (symbolic_mode && symbolic_collection_active()) {
         qemu_memmove(env, (uintptr_t)src, (uintptr_t)dst, copied);
         qemu_memset(NULL, (uintptr_t)(dst + copied), size - copied);
     }
@@ -10274,6 +10228,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
 
     // printf("Lookup PC %lx\n", pc);
 
+    const bool collecting = symbolic_mode && symbolic_collection_active();
     CPUX86State* env = (CPUX86State*) cpu;
     LIB_MODEL model = (LIB_MODEL) g_hash_table_lookup(plt_addrs, (gpointer) pc);
     target_ulong rsp = env->regs[R_ESP];
@@ -10300,7 +10255,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         if (!observation_analysis_enabled &&
             (model_is_stdio_input(model) || model == STDIO_OUTPUT ||
              model == FTELL || model == FSEEK)) return 0;
-        if (!symbolic_mode && !observation_analysis_enabled &&
+        if (!collecting && !observation_analysis_enabled &&
             model != MALLOC && model != FREE &&
             model != REALLOC && model != CALLOC && model != STRCMP &&
             model != STRNCMP && model != STRLEN && model != STRNLEN &&
@@ -10365,7 +10320,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                 clear_xmm_regs(env);
             }
         } else if (model == MALLOC) {
-            if (symbolic_mode) {
+            if (collecting) {
                 model_alloc(env, model_caller_addr, R_EDI,
                             env->regs[R_EDI]);
                 clear_call_args_temps();
@@ -10395,7 +10350,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                     old_gen = old_obj->generation;
                 }
             }
-            if (symbolic_mode) {
+            if (collecting) {
                 model_alloc(env, model_caller_addr, R_ESI,
                             env->regs[R_ESI]);
                 clear_call_args_temps();
@@ -10424,7 +10379,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                 shadow->pending.old_object_id = obj->object_id;
                 shadow->pending.old_generation = obj->generation;
             }
-            if (symbolic_mode) {
+            if (collecting) {
                 clear_call_args_temps();
                 clear_xmm_regs(env);
             }
@@ -10438,7 +10393,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             target_ulong total = 0;
             bool overflowed = __builtin_mul_overflow(count, element_size,
                                                      &total);
-            if (symbolic_mode) {
+            if (collecting) {
                 trace_mem("[calloc] [size %lx] [pc %lx]\n]", count,
                           model_caller_addr);
                 model_alloc(env, model_caller_addr, R_EDI,
@@ -10514,7 +10469,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             target_ulong len = (target_ulong)env->regs[R_EDX];
             target_ulong dst = (target_ulong)env->regs[R_EDI];
             if (model_memory_fill_preflight(dst, len)) {
-                Expr* value = !symbolic_mode || len == 0 ? NULL : s_temps[temp_idx(
+                Expr* value = !collecting || len == 0 ? NULL : s_temps[temp_idx(
                     tcg_find_temp_arch_reg(tcg_ctx, "rsi"))];
                 model_memory_fill_commit(env, value, dst, len);
                 /* memcheck-only: validate the full fill interval (see
@@ -10691,7 +10646,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         observation_analysis_model(model_frames->len != 0,
                                    model_observation_supported(frame.kind));
         // printf("Switch mode back\n");
-        if (symbolic_mode) {
+        if (collecting) {
             Expr* ret_expr = take_pending_model_return_expr();
             if (ret_expr != NULL) {
                 s_temps[temp_idx(tcg_find_temp_arch_reg(tcg_ctx, "rax"))] =
@@ -10747,12 +10702,12 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             if (pend.kind == PROV_OP_FREE) {
                 if (pend.arg_ptr != 0) {
                     snapshot_trace_free(pend.arg_ptr, pend.call_pc);
-                    if (pend.old_object_id != 0) {
+                    if (osprey_collect_enabled && pend.old_object_id != 0) {
                         osprey_on_free_identity(env, pend.old_object_id,
                                                 pend.old_generation, pend.call_pc);
                     }
                     provenance_retire_object(pend.arg_ptr);
-                    if (symbolic_mode) symbolic_trace_free(pend.arg_ptr);
+                    if (collecting) symbolic_trace_free(pend.arg_ptr);
                 }
                 provenance_clear_pending(env);
             } else if (pend.kind == PROV_OP_REALLOC) {
@@ -10762,13 +10717,13 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                      * only if the guest libc returned a non-NULL pointer. */
                     if (pend.arg_ptr != 0) {
                         snapshot_trace_free(pend.arg_ptr, pend.call_pc);
-                        if (pend.old_object_id != 0) {
+                        if (osprey_collect_enabled && pend.old_object_id != 0) {
                             osprey_on_free_identity(
                                 env, pend.old_object_id,
                                 pend.old_generation, pend.call_pc);
                         }
                         provenance_retire_object(pend.arg_ptr);
-                        if (symbolic_mode) {
+                        if (collecting) {
                             symbolic_trace_free(pend.arg_ptr);
                         }
                     }
@@ -10786,10 +10741,12 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                             .element_size = 0,
                             .overflowed = false,
                         };
-                        osprey_on_alloc_success(env, &obs, base,
-                                                tag.object_id,
-                                                tag.generation);
-                        if (symbolic_mode) {
+                        if (osprey_collect_enabled) {
+                            osprey_on_alloc_success(env, &obs, base,
+                                                    tag.object_id,
+                                                    tag.generation);
+                        }
+                        if (collecting) {
                             SymbolicPendingAlloc sym_alloc =
                                 symbolic_trace_get_pending_alloc(pc);
                             if (sym_alloc.size_expr != NULL) {
@@ -10808,13 +10765,13 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                      * when the numeric address is unchanged. */
                     if (pend.arg_ptr != 0) {
                         snapshot_trace_free(pend.arg_ptr, pend.call_pc);
-                        if (pend.old_object_id != 0) {
+                        if (osprey_collect_enabled && pend.old_object_id != 0) {
                             osprey_on_free_identity(
                                 env, pend.old_object_id,
                                 pend.old_generation, pend.call_pc);
                         }
                         provenance_retire_object(pend.arg_ptr);
-                        if (symbolic_mode) {
+                        if (collecting) {
                             symbolic_trace_free(pend.arg_ptr);
                         }
                     }
@@ -10831,10 +10788,12 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                         .element_size = 0,
                         .overflowed = false,
                     };
-                    osprey_on_alloc_success(env, &obs, base,
-                                            tag.object_id,
-                                            tag.generation);
-                    if (symbolic_mode) {
+                    if (osprey_collect_enabled) {
+                        osprey_on_alloc_success(env, &obs, base,
+                                                tag.object_id,
+                                                tag.generation);
+                    }
+                    if (collecting) {
                         SymbolicPendingAlloc sym_alloc =
                             symbolic_trace_get_pending_alloc(pc);
                         if (sym_alloc.size_expr != NULL) {
@@ -10846,7 +10805,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                 } else {
                     /* Failed realloc: the old object stays LIVE and the
                      * old pointer remains usable.  RAX is NULL → UNKNOWN. */
-                    if (symbolic_mode) {
+                    if (collecting) {
                         symbolic_trace_get_pending_alloc(pc);
                     }
                     provenance_invalidate_reg(env, R_EAX, pc);
@@ -10859,13 +10818,15 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                         .element_size = 0,
                         .overflowed = false,
                     };
-                    osprey_on_alloc_failure(&obs);
+                    if (osprey_collect_enabled) {
+                        osprey_on_alloc_failure(&obs);
+                    }
                 }
             } else if (pend.overflowed || base == 0) {
                 /* Failed malloc/calloc, or calloc overflow: no object
                  * (a NULL return creates nothing, and a wrapped size must
                  * never produce a wrapped-size object). */
-                if (symbolic_mode) {
+                if (collecting) {
                     symbolic_trace_get_pending_alloc(pc);
                 }
                 provenance_invalidate_reg(env, R_EAX, pc);
@@ -10883,7 +10844,9 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                             ? pend.calloc_element_size : 0,
                         .overflowed = pend.overflowed,
                     };
-                    osprey_on_alloc_failure(&obs);
+                    if (osprey_collect_enabled) {
+                        osprey_on_alloc_failure(&obs);
+                    }
                 }
             } else {
                 /* Successful malloc/calloc (size may be 0). */
@@ -10906,11 +10869,13 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
                             ? pend.calloc_element_size : 0,
                         .overflowed = false,
                     };
-                    osprey_on_alloc_success(env, &obs, base,
-                                            tag.object_id,
-                                            tag.generation);
+                    if (osprey_collect_enabled) {
+                        osprey_on_alloc_success(env, &obs, base,
+                                                tag.object_id,
+                                                tag.generation);
+                    }
                 }
-                if (symbolic_mode) {
+                if (collecting) {
                     SymbolicPendingAlloc sym_alloc =
                         symbolic_trace_get_pending_alloc(pc);
                     if (sym_alloc.size_expr != NULL) {
@@ -10923,7 +10888,7 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         } else if (alloc.valid && base != 0) {
             /* No provenance pending (legacy path): record the region only. */
             snapshot_trace_alloc(base, alloc.size, alloc.pc);
-            if (symbolic_mode) {
+            if (collecting) {
                 SymbolicPendingAlloc sym_alloc =
                     symbolic_trace_get_pending_alloc(pc);
                 if (sym_alloc.size_expr != NULL) {

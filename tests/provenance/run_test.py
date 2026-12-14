@@ -289,6 +289,7 @@ TESTS: list[dict[str, Any]] = [
     dict(name="t44_simd_overlap", mode="mem", rc=(0,),
          verdict="normal", finding=None),
     dict(name="t45_post_finding_query", mode="sym", rc=(0,),
+         guest_input_env="T45_INPUT",
          verdict="crash", final_queries=1, final_expr_min=1,
          finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                       fields={"obj_id": 1, "gen": 1, "size": 8,
@@ -297,6 +298,7 @@ TESTS: list[dict[str, Any]] = [
          note="post-finding branch query survives and advances the exit "
               "cursors strictly past the finding-time cursors"),
     dict(name="t45_compact_fault_reference", guest="t45_post_finding_query",
+         guest_input_env="T45_INPUT",
          mode="fors", rc=(2,), verdict="crash", fs_binradar=True,
          fs_patch_cnt=1, compact_fault_reference=True, allow_findings=True,
          fs_max_attempts=2, timeout=120, fs_compaction_only=True,
@@ -724,6 +726,7 @@ TESTS.append(dict(name="t92_request_prefix_only", guest="t92_request_contract",
 # Commit request-origin evidence in real fork children and authenticate its
 # compact source independently of the normalized text source.
 TESTS.append(dict(name="t92_request_compact_reset", guest="t92_request_contract",
+                 guest_input_env="T92_INPUT",
                  args=["reset"], mode="fors", rc=(2,), verdict="crash",
                  production_models=True, production_model_symbols=("malloc",),
                  fs_binradar=True, fs_patch_cnt=1, fs_max_attempts=2,
@@ -1227,7 +1230,7 @@ def run_memcheck(test, guest, qemu, workdir):
     return result
 
 
-def prepare_symbolic_env(env, run_dir, input_bytes="A"):
+def prepare_symbolic_env(env, run_dir, test):
     """Configure symbolic input while leaving the solver transport local."""
     env["NO_EXTERNAL_SOLVER"] = "1"
     for key in ("EXPR_POOL_SHM_KEY", "QUERY_SHM_KEY", "BITMAP_SHM_KEY",
@@ -1235,8 +1238,11 @@ def prepare_symbolic_env(env, run_dir, input_bytes="A"):
         env.pop(key, None)
     env["SYMBOLIC_INJECT_INPUT_MODE"] = "FROM_FILE"
     env["SYMBOLIC_TESTCASE_NAME"] = os.path.join(run_dir, "input")
+    # BINRADAR strips SYMBOLIC_* from the guest environment.
+    if "guest_input_env" in test:
+        env[test["guest_input_env"]] = env["SYMBOLIC_TESTCASE_NAME"]
     with open(env["SYMBOLIC_TESTCASE_NAME"], "w") as f:
-        f.write(input_bytes)
+        f.write(test.get("symbolic_input", "A"))
 
 
 def run_symbolic(test, guest, qemu, workdir):
@@ -1249,7 +1255,7 @@ def run_symbolic(test, guest, qemu, workdir):
         "0x%x" % resolve_symbols(guest, {symbol})[symbol]
         if symbol else resolve_entrypoint(guest))
     binary = prepare_artifact(test, guest, env)
-    prepare_symbolic_env(env, run_dir, test.get("symbolic_input", "A"))
+    prepare_symbolic_env(env, run_dir, test)
     cmd = [qemu, "-symbolic", binary, *test.get("args", [])]
     return run_tracer(cmd, env, test.get("timeout", 30))
 
@@ -1349,7 +1355,7 @@ def run_forkserver(test, guest, qemu, workdir):
         env["BINRADAR_PATCH_FD_R"] = str(patch_r)
     ctrl_r = ctrl_w = stat_r = stat_w = None
     try:
-        prepare_symbolic_env(env, run_dir)
+        prepare_symbolic_env(env, run_dir, test)
         ctrl_r, ctrl_w = os.pipe()
         stat_r, stat_w = os.pipe()
         env["BINRADAR_FORKSERVER_CTRL_R"] = str(ctrl_r)

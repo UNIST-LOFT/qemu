@@ -66,10 +66,19 @@ const char *binradar_forkserver_stop_reason_name(uint32_t reason)
     return "invalid";
 }
 
-static int64_t binradar_forkserver_child_timeout_ms(void)
+static int64_t binradar_forkserver_child_timeout_ms(bool generation,
+                                                    uint32_t attempt)
 {
-    const char *value = getenv("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
-    if (value == NULL) return -1;
+    /* The full symbolic/OSPREY baseline needs more time than subsequent
+     * observation-only children. A standalone explicit child cap covers
+     * both unless the launcher supplies a separate baseline budget. */
+    const char *value = generation && attempt == 1
+        ? getenv("BINRADAR_FORKSERVER_BASELINE_TIMEOUT") : NULL;
+    if (value == NULL) value = getenv("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
+    if (value == NULL) {
+        if (!generation) return -1;
+        return attempt == 1 ? 900000 : 60000;
+    }
     int64_t seconds = atoll(value);
     if (seconds <= 0 || seconds > INT64_MAX / 1000) return -1;
     return seconds * 1000;
@@ -270,8 +279,12 @@ int binradar_forkserver_wait_child(
     BinradarForkserverSalvage salvage, void *salvage_opaque)
 {
     int status = 0;
-    int64_t child_timeout_ms = binradar_forkserver_child_timeout_ms();
-    if (driver != NULL && driver->replay_case) {
+    if (driver == NULL || status_out == NULL) return -1;
+    bool generation = !driver->replay_case && cache && cache->cache_enabled &&
+                      cache->patch_cnt == 0;
+    int64_t child_timeout_ms = binradar_forkserver_child_timeout_ms(
+        generation, driver->attempt);
+    if (driver->replay_case) {
         int64_t replay_timeout_ms = driver->replay_child_timeout_ms;
         if (child_timeout_ms < 0 || replay_timeout_ms < child_timeout_ms)
             child_timeout_ms = replay_timeout_ms;
@@ -281,13 +294,11 @@ int binradar_forkserver_wait_child(
     struct pollfd poll_fds[2];
     nfds_t count = 0;
 
-    if (driver == NULL || status_out == NULL) return -1;
     /* Only ordinary verification needs per-hit debug copies. Parsing and
      * authentication still see every byte, including on all final drains. */
-    bool log_patch_results = cache != NULL && !driver->replay_case &&
-        !(cache->cache_enabled && cache->patch_cnt == 0);
-    log_msg("[forkserver] [wait-child] [pid %d] [cache %p]\n", (int)child_pid,
-            (void *)cache);
+    bool log_patch_results = cache != NULL && !driver->replay_case && !generation;
+    log_msg("[forkserver] [wait-child] [pid %d] [cache %p] [timeout-ms %ld]\n",
+            (int)child_pid, (void *)cache, (long)child_timeout_ms);
     if (cache != NULL) {
         if (!binradar_forkserver_set_nonblock(cache->patch_fd_r)) return -1;
         poll_fds[count++] = (struct pollfd){

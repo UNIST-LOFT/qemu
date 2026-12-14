@@ -8,7 +8,7 @@
  * proves the flip end-to-end rather than merely echoing a plan value.
  *
  * The observation file is written through the path in
- * BINRADAR_SYMBOLIC_OBSERVATION_FILE; when unset the guest stays silent.  Each
+ * T16_OBSERVATION_FILE; when unset the guest stays silent.  Each
  * forked child appends its own line.
  */
 #include <fcntl.h>
@@ -46,7 +46,7 @@ __attribute__((noinline)) int t16_check(void)
 
 static void t16_report(const char *tag)
 {
-    const char *path = getenv("BINRADAR_SYMBOLIC_OBSERVATION_FILE");
+    const char *path = getenv("T16_OBSERVATION_FILE");
     int fd;
     char line[96];
     int length;
@@ -67,7 +67,7 @@ static void t16_report(const char *tag)
 
 static int t16_load_input(void)
 {
-    const char *path = getenv("SYMBOLIC_TESTCASE_NAME");
+    const char *path = getenv("T16_INPUT");
     int fd;
     ssize_t count;
 

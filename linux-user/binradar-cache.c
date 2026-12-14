@@ -175,66 +175,98 @@ static const char *binradar_feedback_mutation_kind(SnapshotMutationKind kind)
     return "invalid";
 }
 
-static bool binradar_cache_feedback_write_atomic(const char *path,
-                                           const void *data, size_t size)
+typedef struct BinradarPendingFeedback {
+    GByteArray *snapshot;
+    GString *metadata;
+    char *snapshot_name;
+    char *metadata_name;
+} BinradarPendingFeedback;
+
+static void binradar_feedback_clear_pending(BinradarManager *manager)
 {
-    bool ok = false;
-    char *temporary = g_strdup_printf("%s.tmp-%ld", path, (long)getpid());
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) {
-        bool complete = binradar_cache_write_exact(fd, data, size) == 0 && fsync(fd) == 0;
-        int close_status = close(fd);
-        fd = -1;
-        if (complete && close_status == 0 && rename(temporary, path) == 0) {
-            ok = true;
-        }
-    }
-    if (!ok) unlink(temporary);
-    g_free(temporary);
+    BinradarPendingFeedback *pair = manager->feedback_pending;
+    if (pair == NULL) return;
+    g_byte_array_unref(pair->snapshot);
+    g_string_free(pair->metadata, TRUE);
+    g_free(pair->snapshot_name);
+    g_free(pair->metadata_name);
+    g_free(pair);
+    manager->feedback_pending = NULL;
+}
+
+/* These files live in a fresh private directory until the evidence frame
+ * commits. Never open or truncate a destination in the public directory. */
+static bool binradar_feedback_stage_file(const char *directory, const char *name,
+                                         const void *data, size_t size)
+{
+    char *path = g_build_filename(directory, name, NULL);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    bool ok = fd >= 0 && binradar_cache_write_exact(fd, data, size) == 0 &&
+              fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    g_free(path);
     return ok;
 }
 
-/* Stage one pair for one real child execution.  Cache-materialized members
- * never call this function: they have no child-local snapshot of their own.
- *
- * The pair is written under the attempt's staging directory and is renamed
- * into ``feedback_dir`` only by binradar_cache_feedback_publish().  A
- * discarded attempt drops it, so committed sweep evidence never carries a
- * pair produced by an attempt that never committed. */
+static bool binradar_feedback_prepare(BinradarManager *manager)
+{
+    BinradarPendingFeedback *pair = manager->feedback_pending;
+    if (pair == NULL) return true;
+    if (manager->feedback_staging_dir == NULL) {
+        char *directory = g_build_filename(manager->feedback_dir,
+                                           ".staging-XXXXXX", NULL);
+        if (g_mkdtemp(directory) == NULL) {
+            log_msg("[binradar] [feedback] [error staging] [file %s]\n",
+                    pair->snapshot_name);
+            g_free(directory);
+            return false;
+        }
+        manager->feedback_staging_dir = directory;
+    }
+    if (manager->feedback_staged_pairs == NULL) {
+        manager->feedback_staged_pairs = g_ptr_array_new_with_free_func(g_free);
+    }
+    /* Transfer both names even on failure so drop cleans any partial file. */
+    bool ok = binradar_feedback_stage_file(manager->feedback_staging_dir,
+        pair->snapshot_name, pair->snapshot->data, pair->snapshot->len) &&
+        binradar_feedback_stage_file(manager->feedback_staging_dir,
+        pair->metadata_name, pair->metadata->str, pair->metadata->len);
+    if (!ok) {
+        log_msg("[binradar] [feedback] [error write] [file %s]\n",
+                pair->snapshot_name);
+    }
+    g_ptr_array_add(manager->feedback_staged_pairs, pair->snapshot_name);
+    g_ptr_array_add(manager->feedback_staged_pairs, pair->metadata_name);
+    pair->snapshot_name = pair->metadata_name = NULL;
+    binradar_feedback_clear_pending(manager);
+    return ok;
+}
+
+/* Only real representatives can stage feedback. Patch-zero generation has
+ * exactly one, so skipped plans never create a file or a staging directory.
+ * Ordinary verification can have many: spill the preceding pair privately
+ * before holding another, rather than keeping every child's 64 MiB buffer. */
 bool binradar_cache_feedback_write(
     BinradarManager *manager, uint32_t iteration, uint32_t patch_id,
     const GArray *branches, const BinradarMutationFeedbackView *mutation)
 {
-    if (manager == NULL || manager->feedback_dir == NULL || iteration <= 1 ||
-        manager->cache_bytes == NULL || branches == NULL) return true;
+    if (manager == NULL || manager->feedback_dir == NULL || iteration <= 1)
+        return true;
     PatchedResult *run = binradar_cache_result(manager, patch_id);
-    if (run->patch_id != patch_id || run->representative != patch_id) {
+    if (run->patch_id != patch_id || run->representative != patch_id ||
+        manager->cache_bytes == NULL || branches == NULL ||
+        manager->cache_capture_overflow ||
+        manager->cache_bytes->len > BRCACHE_MAX_CAPTURE_BYTES ||
+        !binradar_feedback_prepare(manager)) {
+        binradar_cache_feedback_drop(manager);
         return false;
-    }
-    if (manager->feedback_staging_dir == NULL) {
-        manager->feedback_staging_dir = g_strdup_printf(
-            "%s/.staging-%ld", manager->feedback_dir, (long)getpid());
-        if (g_mkdir_with_parents(manager->feedback_staging_dir, 0700) != 0) {
-            g_free(manager->feedback_staging_dir);
-            manager->feedback_staging_dir = NULL;
-            log_msg("[binradar] [feedback] [error staging] "
-                    "[iter %u] [patch %u]\n", iteration, patch_id);
-            return false;
-        }
-    }
-    if (manager->feedback_staged_pairs == NULL) {
-        manager->feedback_staged_pairs = g_ptr_array_new_with_free_func(
-            g_free);
     }
 
     char *stem = g_strdup_printf("iteration-%08u-patch-%08u",
                                  iteration, patch_id);
     char *snapshot_name = g_strconcat(stem, ".brch", NULL);
     char *metadata_name = g_strconcat(stem, ".sbsv", NULL);
-    char *snapshot_path = g_build_filename(manager->feedback_staging_dir,
-                                           snapshot_name, NULL);
-    char *metadata_path = g_build_filename(manager->feedback_staging_dir,
-                                           metadata_name, NULL);
+    g_free(stem);
     GString *metadata = g_string_new(NULL);
     const bool same_fault = run->is_crash &&
         run->fault_reference_valid && manager->poc_fault_valid &&
@@ -248,25 +280,22 @@ bool binradar_cache_feedback_write(
     const uint32_t mutation_writes = mutation != NULL
         ? mutation->write_count : 0;
 
-    GString *branch_text = g_string_new(NULL);
-    if (branches->len == 0) {
-        g_string_append(branch_text, "none");
-    } else {
-        for (guint i = 0; i < branches->len; i++) {
-            if (i != 0) g_string_append_c(branch_text, ',');
-            g_string_append_printf(branch_text, "%d",
-                g_array_index(branches, int, i));
-        }
-    }
     g_string_append_printf(metadata,
         "[binradar-feedback] [version 3] [iteration %u] [patch %u] "
-        "[snapshot-file %s] [snapshot-count %u] [branches %s] "
-        "[outcome %s] [fault-addr %lx] [fault-valid %s] "
+        "[snapshot-file %s] [snapshot-count %u] [branches ",
+        iteration, patch_id, snapshot_name, branches->len);
+    if (branches->len == 0) g_string_append(metadata, "none");
+    for (guint i = 0; i < branches->len; i++) {
+        if (i != 0) g_string_append_c(metadata, ',');
+        /* The authenticated BRCH vector contains only 0, 1 and 2. */
+        g_string_append_c(metadata, '0' + g_array_index(branches, int, i));
+    }
+    g_string_append_printf(metadata,
+        "] [outcome %s] [fault-addr %lx] [fault-valid %s] "
         "[fault-source %s] [poc-fault-addr %lx] [poc-fault-valid %s] "
         "[poc-fault-source %s] [same-fault %s] [result %s] "
         "[mutation-writes %u] [fault-image %s] [fault-image-offset %" PRIx64 "] "
         "[poc-fault-image %s] [poc-fault-image-offset %" PRIx64 "]\n",
-        iteration, patch_id, snapshot_name, branches->len, branch_text->str,
         run->is_crash ? "crash" : "normal", run->fault_loc,
         run->fault_reference_valid ? "true" : "false",
         snapshot_fault_reference_source_name(run->fault_reference_source),
@@ -276,7 +305,6 @@ bool binradar_cache_feedback_write(
         fault_image, run->fault_site.valid ? run->fault_site.image_offset : 0,
         poc_fault_image, manager->poc_fault_site.valid
             ? manager->poc_fault_site.image_offset : 0);
-    g_string_free(branch_text, TRUE);
 
     for (uint32_t i = 0; mutation != NULL &&
                          i < mutation->write_count; i++) {
@@ -297,51 +325,33 @@ bool binradar_cache_feedback_write(
             (unsigned long long)write->target.extent);
     }
 
-    bool ok = binradar_cache_feedback_write_atomic(
-        snapshot_path, manager->cache_bytes->data, manager->cache_bytes->len);
-    if (ok) {
-        ok = binradar_cache_feedback_write_atomic(metadata_path, metadata->str,
-                                            metadata->len);
-    }
-    if (!ok) {
-        unlink(snapshot_path);
-        unlink(metadata_path);
-        log_msg("[binradar] [feedback] [error write] [iter %u] [patch %u]\n",
-                iteration, patch_id);
-    } else {
-        g_ptr_array_add(manager->feedback_staged_pairs,
-                        g_strdup(snapshot_name));
-        g_ptr_array_add(manager->feedback_staged_pairs,
-                        g_strdup(metadata_name));
-        log_msg("[binradar] [feedback] [staged] [iter %u] [patch %u] "
-                "[snapshots %u] [bytes %u] [result %s]\n",
-                iteration, patch_id, branches->len, manager->cache_bytes->len,
-                result);
-    }
-    g_string_free(metadata, TRUE);
-    g_free(metadata_path);
-    g_free(snapshot_path);
-    g_free(metadata_name);
-    g_free(snapshot_name);
-    g_free(stem);
-    return ok;
+    manager->feedback_pending = g_new(BinradarPendingFeedback, 1);
+    *manager->feedback_pending = (BinradarPendingFeedback){
+        .snapshot = g_byte_array_ref(manager->cache_bytes),
+        .metadata = metadata,
+        .snapshot_name = snapshot_name,
+        .metadata_name = metadata_name,
+    };
+    log_msg("[binradar] [feedback] [staged] [iter %u] [patch %u] "
+            "[snapshots %u] [bytes %u] [result %s]\n",
+            iteration, patch_id, branches->len, manager->cache_bytes->len,
+            result);
+    return true;
 }
 
-/* Rename every staged pair into the feedback directory.  Called only after
- * the attempt's evidence frame is committed.  Publication is all-or-none for
- * the run: a collision or rename failure rolls back files already moved and
- * makes the caller fail the phase instead of leaving a partial pair. */
+/* Install complete files without overwriting a racing destination or symlink.
+ * Drop removes private names; a collision rolls back only this attempt's links. */
 bool binradar_cache_feedback_publish(BinradarManager *manager)
 {
     GPtrArray *published;
     bool ok = true;
 
     if (manager == NULL) return false;
-    if (manager->feedback_staging_dir == NULL) return true;
-    if (manager->feedback_staged_pairs == NULL) {
+    if (!binradar_feedback_prepare(manager)) {
         binradar_cache_feedback_drop(manager);
-        return true;
+        return false;
     }
+    if (manager->feedback_staging_dir == NULL) return true;
     published = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < manager->feedback_staged_pairs->len; i++) {
         const char *name = g_ptr_array_index(manager->feedback_staged_pairs, i);
@@ -349,8 +359,7 @@ bool binradar_cache_feedback_publish(BinradarManager *manager)
                                         name, NULL);
         char *destination = g_build_filename(manager->feedback_dir, name,
                                              NULL);
-        if (g_file_test(destination, G_FILE_TEST_EXISTS) ||
-            rename(source, destination) != 0) {
+        if (link(source, destination) != 0) {
             log_msg("[binradar] [feedback] [error publish] [file %s]\n", name);
             ok = false;
         } else {
@@ -375,6 +384,7 @@ bool binradar_cache_feedback_publish(BinradarManager *manager)
 void binradar_cache_feedback_drop(BinradarManager *manager)
 {
     if (manager == NULL) return;
+    binradar_feedback_clear_pending(manager);
     if (manager->feedback_staging_dir != NULL &&
         manager->feedback_staged_pairs != NULL) {
         for (guint i = 0; i < manager->feedback_staged_pairs->len; i++) {
@@ -536,7 +546,10 @@ bool binradar_cache_commit(BinradarManager *manager)
     uint32_t result_count = cur_iter == 1 ? 1u : manager->patch_cnt + 1u;
 
     members = g_try_new0(GArray *, manager->patch_max_id + 1u);
-    if (members == NULL) return false;
+    if (members == NULL) {
+        binradar_cache_feedback_drop(manager);
+        return false;
+    }
     for (uint32_t i = 0; i < result_count; i++) {
         uint32_t patch = (uint32_t)binradar_cache_patch_id_at(manager, i);
         PatchedResult *result = &manager->current->patch_results[patch];
@@ -640,10 +653,28 @@ bool binradar_cache_commit(BinradarManager *manager)
         }
     }
 
-    if (!br_evidence_write_frame(manager->evidence_file,
-                                  BR_EVIDENCE_RECORD_BINRADAR_ITERATION,
-                                  payload)) {
+    /* Private file errors must not append a frame. Install the pairs only
+     * after the flushed frame, reverting that append on publication errors. */
+    if (!binradar_feedback_prepare(manager)) goto out;
+    off_t frame_start = -1;
+    if (manager->feedback_staging_dir != NULL) {
+        frame_start = ftello(manager->evidence_file);
+        if (frame_start < 0) {
+            log_msg("[binradar] [evidence] [error position] [iter %d]\n", cur_iter);
+            goto out;
+        }
+    }
+    bool written = br_evidence_write_frame(manager->evidence_file,
+        BR_EVIDENCE_RECORD_BINRADAR_ITERATION, payload);
+    if (!written) {
         log_msg("[binradar] [evidence] [error write] [iter %d]\n", cur_iter);
+    }
+    if (!written || !binradar_cache_feedback_publish(manager)) {
+        if (frame_start >= 0 &&
+            (fseeko(manager->evidence_file, frame_start, SEEK_SET) != 0 ||
+             ftruncate(fileno(manager->evidence_file), frame_start) != 0)) {
+            log_msg("[binradar] [evidence] [error rollback] [iter %d]\n", cur_iter);
+        }
         goto out;
     }
     log_msg("[binradar] [commit] [iter %d] [groups %u] [patches %u] "
@@ -657,31 +688,24 @@ out:
         if (members[patch] != NULL) g_array_free(members[patch], TRUE);
     }
     g_free(members);
-    if (ok) {
-        /* The attempted sweep is now canonical evidence: only now may its
-         * staged feedback pairs become committed sweep evidence.  Failure is
-         * fatal to the phase and rolls back every moved pair. */
-        ok = binradar_cache_feedback_publish(manager);
-        if (ok) {
-            if (cur_iter == 1) {
-                /* Only the committed selected-artifact patch-zero execution
-                 * defines the mutation oracle, even without feedback capture.
-                 * Later mutated patch-zero runs must never replace it. */
-                const PatchedResult *baseline =
-                    &manager->current->patch_results[0];
-                manager->poc_fault_valid = baseline->is_crash;
-                manager->poc_fault_source = baseline->is_crash
-                    ? baseline->fault_reference_source
-                    : SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
-                manager->poc_fault_addr = baseline->is_crash
-                    ? baseline->fault_loc : 0;
-                manager->poc_fault_site = baseline->is_crash
-                    ? baseline->fault_site : (ProvenanceFaultSite){0};
-            }
-            binradar_cache_clear_iteration(manager);
-        }
+    if (!ok) {
+        binradar_cache_feedback_drop(manager);
+        return false;
     }
-    return ok;
+    if (cur_iter == 1) {
+        /* Only the committed selected-artifact patch-zero execution defines
+         * the mutation oracle. Later mutations must never replace it. */
+        const PatchedResult *baseline = &manager->current->patch_results[0];
+        manager->poc_fault_valid = baseline->is_crash;
+        manager->poc_fault_source = baseline->is_crash
+            ? baseline->fault_reference_source
+            : SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
+        manager->poc_fault_addr = baseline->is_crash ? baseline->fault_loc : 0;
+        manager->poc_fault_site = baseline->is_crash
+            ? baseline->fault_site : (ProvenanceFaultSite){0};
+    }
+    binradar_cache_clear_iteration(manager);
+    return true;
 }
 
 PatchedResult *binradar_cache_result(BinradarManager *manager,
@@ -816,7 +840,11 @@ void binradar_cache_reset_child(BinradarManager *manager) {
     if (manager == NULL) return;
     manager->line_idx = 0;
     memset(manager->line_buf, 0, sizeof(manager->line_buf));
-    if (manager->cache_bytes != NULL) {
+    if (manager->feedback_pending != NULL &&
+        manager->feedback_pending->snapshot == manager->cache_bytes) {
+        g_byte_array_unref(manager->cache_bytes);
+        manager->cache_bytes = g_byte_array_new();
+    } else if (manager->cache_bytes != NULL) {
         g_byte_array_set_size(manager->cache_bytes, 0);
     }
     manager->cache_capture_overflow = false;

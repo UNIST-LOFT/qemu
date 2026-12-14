@@ -42,7 +42,8 @@
 
 #define SNAPSHOT_SYMBOLIC_DEFAULT_MAX_WORK 1000000ull
 #define SNAPSHOT_SYMBOLIC_DEFAULT_MAX_BYTES (16ull * 1024ull * 1024ull)
-#define SNAPSHOT_SYMBOLIC_DEFAULT_DEADLINE_MS 100ull
+/* Wall time is load-dependent: only opt in to a liveness deadline explicitly. */
+#define SNAPSHOT_SYMBOLIC_DEFAULT_DEADLINE_MS 0ull
 
 /* Test-only seams.  The focused runner includes this translation unit and can
  * drive these file-local controls without adding production API surface. */

@@ -3467,6 +3467,27 @@ static bool osprey_record_support_valid(int table, const void *record) {
     }
 }
 
+static bool parent_charge(OspreyContext *ctx, uint64_t units)
+{
+    return !units || osprey_budget_charge(ctx, OSPREY_ANALYSIS_MERGE,
+                                           OSPREY_BUDGET_PARENT_PREFLIGHT,
+                                           units);
+}
+
+/* Population validation scans empty slots as well as records. Reserve
+ * those fixed passes and the two allocator families' semantic validation;
+ * the variable-length F06 witness probes charge separately. */
+static bool parent_reserve_validation(OspreyContext *ctx,
+                                      const OspreySharedRun *run)
+{
+    uint64_t slots = (uint64_t)run->census_chunk_cap + run->census_region_cap;
+    for (int t = 0; t < OSPREY_TABLE_PRIMARY_COUNT; t++) {
+        slots += 2ull * table_cap_of(run, t);
+    }
+    slots += 2ull * ((uint64_t)run->alloc_cap + run->mayarray_cap);
+    return parent_charge(ctx, slots);
+}
+
 static bool osprey_run_population_valid(const OspreySharedRun *run) {
     static const int tables[] = {
         OSPREY_TABLE_ACCESS, OSPREY_TABLE_BASE, OSPREY_TABLE_COPY,
@@ -3537,34 +3558,20 @@ static bool osprey_run_population_valid(const OspreySharedRun *run) {
 
 /* Open-addressed presence probe (mirrors run_table_insert probing:
  * linear probing with growing step; an empty slot terminates).  Used
- * for same-sample dedup between the frozen prefix and child suffix
- * families during the parent merge. */
-static bool run_table_contains(const OspreySharedRun *run, int table,
-                               const void *rec, HashFn hash, VerifyFn eq) {
+ * to require an F05 witness in this sample, never an older one. */
+static bool run_table_contains(OspreyContext *ctx, const OspreySharedRun *run,
+                               int table, const OspreyMallocFact *rec) {
     uint32_t cap = table_cap_of(run, table);
-    if (cap == 0) return false;
-    uint8_t *base = osprey_run_table((OspreySharedRun *)run, table);
-    size_t rec_size = table_record_size_of(table);
-    uint64_t h = hash(rec);
-    uint32_t slot = (uint32_t)(h % cap);
-    uint32_t step = 1;
-    while (step <= cap) {
-        uint8_t *ent = base + (size_t)slot * rec_size;
-        bool empty = true;
-        for (size_t i = 0; i < rec_size; i++) {
-            if (ent[i] != 0) {
-                empty = false;
-                break;
-            }
-        }
-        if (empty) {
-            return false;
-        }
-        if (eq(ent, rec)) {
-            return true;
-        }
+    const OspreyMallocFact *base = (const OspreyMallocFact *)
+        osprey_run_table((OspreySharedRun *)run, table);
+    uint32_t slot = osprey_alloc_hash(rec) % cap;
+    for (uint32_t step = 1; step <= cap; step++) {
+        if (!parent_charge(ctx, 1)) return false;
+        /* Population validation already checked every occupied record's
+         * support, so a zero here unambiguously denotes an empty slot. */
+        if (!base[slot].sample_support) return false;
+        if (osprey_alloc_eq(&base[slot], rec)) return true;
         slot = (slot + step) % cap;
-        step++;
     }
     return false;
 }
@@ -3573,7 +3580,8 @@ static bool run_table_contains(const OspreySharedRun *run, int table,
  * together from one validated calloc success, but the parent still
  * validates child transport before committing it or exposing it to the
  * signed canonical-offset rule code. */
-static bool osprey_run_allocator_facts_valid(const OspreySharedRun *run) {
+static bool osprey_run_allocator_facts_valid(OspreyContext *ctx,
+                                              const OspreySharedRun *run) {
     static const int alloc_tables[] = {
         OSPREY_TABLE_ALLOC, OSPREY_TABLE_PREFIX_ALLOC,
     };
@@ -3613,386 +3621,13 @@ static bool osprey_run_allocator_facts_valid(const OspreySharedRun *run) {
             alloc.site_pc = f->start.region.site_offset;
             alloc.requested_size = total;
             alloc.sample_support = 1;
-            if (!run_table_contains(run, OSPREY_TABLE_ALLOC, &alloc,
-                                    (HashFn)osprey_alloc_hash,
-                                    (VerifyFn)osprey_alloc_eq) &&
-                !run_table_contains(run, OSPREY_TABLE_PREFIX_ALLOC, &alloc,
-                                    (HashFn)osprey_alloc_hash,
-                                    (VerifyFn)osprey_alloc_eq)) {
+            if (!run_table_contains(ctx, run, OSPREY_TABLE_ALLOC, &alloc) &&
+                (!osprey_tx_ok(ctx) || !run_table_contains(
+                    ctx, run, OSPREY_TABLE_PREFIX_ALLOC, &alloc))) {
                 return false;
             }
         }
     }
-    return true;
-}
-
-/* Validate the maintained unique-fact counter against the actual
- * `prefix ∪ suffix` population.  A corrupted or stale counter must not
- * weaken max_facts or reject a valid duplicate at the cap. */
-static bool osprey_run_fact_count_valid(const OspreySharedRun *run) {
-    static const int tables[] = {
-        OSPREY_TABLE_ACCESS, OSPREY_TABLE_BASE, OSPREY_TABLE_COPY,
-        OSPREY_TABLE_POINTS, OSPREY_TABLE_ALLOC, OSPREY_TABLE_MAYARR,
-        OSPREY_TABLE_REGION,
-    };
-    static const HashFn hashes[] = {
-        (HashFn)osprey_access_hash, (HashFn)osprey_base_hash,
-        (HashFn)osprey_copy_hash, (HashFn)osprey_points_hash,
-        (HashFn)osprey_alloc_hash, (HashFn)osprey_mayarray_hash,
-        (HashFn)osprey_region_instance_hash,
-    };
-    static const VerifyFn equals[] = {
-        (VerifyFn)osprey_access_eq, (VerifyFn)osprey_base_eq,
-        (VerifyFn)osprey_copy_eq, (VerifyFn)osprey_points_eq,
-        (VerifyFn)osprey_alloc_eq, (VerifyFn)osprey_mayarray_eq,
-        (VerifyFn)osprey_region_instance_eq,
-    };
-    uint64_t count = 0;
-    for (size_t i = 0; i < G_N_ELEMENTS(tables); i++) {
-        int prefix = OSPREY_TABLE_PREFIX_ACCESS + (int)i;
-        count += osprey_prefix_used_field(run, prefix);
-        OspreyRunIter it;
-        const void *record;
-        memset(&it, 0, sizeof(it));
-        it.run = run;
-        it.table = tables[i];
-        while (osprey_run_iter_next(&it, &record)) {
-            if (!run->prefix_frozen ||
-                !run_table_contains(run, prefix, record,
-                                    hashes[i], equals[i])) {
-                count++;
-            }
-        }
-    }
-    return count == run->total_facts_count;
-}
-
-/* Build the paper-level Access projection before the sample is merged.
- * F01 identity deliberately keeps direction and operation class, while
- * Access(i,v,k) does not.  The temporary map therefore keys only on
- * (pc,complete chunk), sums all dynamic observations with saturation, and
- * records one sample presence regardless of how many F01 rows supplied it. */
-static GArray *build_sample_logical_accesses(const OspreySharedRun *run)
-{
-    GArray *rows = g_array_new(FALSE, FALSE, sizeof(OspreyLogicalAccess));
-    GHashTable *index = g_hash_table_new_full(
-        osprey_key_hash, osprey_key_equal, osprey_key_free, NULL);
-    const int tables[] = { OSPREY_TABLE_ACCESS,
-                           OSPREY_TABLE_PREFIX_ACCESS };
-
-    for (size_t t = 0; t < G_N_ELEMENTS(tables); t++) {
-        OspreyRunIter it;
-        const void *record;
-        memset(&it, 0, sizeof(it));
-        it.run = run;
-        it.table = tables[t];
-        while (osprey_run_iter_next(&it, &record)) {
-            const OspreyAccessFact *fact = record;
-            OspreyKey key = osprey_logical_access_key(fact->pc,
-                                                       &fact->chunk);
-            gpointer found = g_hash_table_lookup(index, &key);
-            if (found != NULL) {
-                OspreyLogicalAccess *row = &g_array_index(
-                    rows, OspreyLogicalAccess,
-                    (guint)(GPOINTER_TO_SIZE(found) - 1));
-                row->dynamic_count = sat_add_u32(row->dynamic_count,
-                                                 fact->dynamic_count);
-                continue;
-            }
-            OspreyLogicalAccess row;
-            memset(&row, 0, sizeof(row));
-            row.pc = fact->pc;
-            row.chunk = fact->chunk;
-            row.dynamic_count = fact->dynamic_count;
-            row.sample_support = 1;
-            g_array_append_val(rows, row);
-            g_hash_table_insert(index, osprey_key_new(&key),
-                                GSIZE_TO_POINTER((gsize)rows->len));
-        }
-    }
-    g_hash_table_destroy(index);
-    g_array_sort(rows, osprey_logical_access_compare);
-    return rows;
-}
-
-static void merge_logical_accesses(OspreyContext *ctx,
-                                   const GArray *sample_rows)
-{
-    for (guint i = 0; i < sample_rows->len; i++) {
-        const OspreyLogicalAccess *sample = &g_array_index(
-            sample_rows, OspreyLogicalAccess, i);
-        bool found = false;
-        for (guint j = 0; j < ctx->logical_access_facts->len; j++) {
-            OspreyLogicalAccess *committed = &g_array_index(
-                ctx->logical_access_facts, OspreyLogicalAccess, j);
-            if (osprey_logical_access_equal(committed, sample)) {
-                committed->dynamic_count = sat_add_u32(
-                    committed->dynamic_count, sample->dynamic_count);
-                committed->sample_support = sat_add_u32(
-                    committed->sample_support, 1);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            OspreyLogicalAccess copy = *sample;
-            copy.sample_support = 1;
-            g_array_append_val(ctx->logical_access_facts, copy);
-        }
-    }
-    g_array_sort(ctx->logical_access_facts, osprey_logical_access_compare);
-}
-
-/* Merge one fact family from a table (suffix or prefix family) into
- * the committed parent arrays.  `sample_from` is the parent-array index
- * where this sample's first pass started: a record equal to an entry
- * at/after that index is a same-sample duplicate (prefix∩suffix) and
- * contributes no additional support (Boolean per sample); a record
- * matching an earlier committed entry adds exactly one support.  The
- * prefix family is merged first (its records are the sample's first
- * occurrence); the suffix pass then skips the support increment for
- * records already present in the prefix (`peer` table).  Dynamic/weak
- * counters are always summed with saturation (a fact observed both
- * before the snapshot and in the child suffix is one sample with the
- * sum of its observations). */
-static bool merge_access_family(OspreyContext *ctx, const OspreySharedRun *run,
-                                int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyAccessFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->access_facts->len; i++) {
-            OspreyAccessFact *d = &g_array_index(ctx->access_facts,
-                                                 OspreyAccessFact, i);
-            if (osprey_access_eq(d, f)) {
-                d->dynamic_count = sat_add_u32(d->dynamic_count,
-                                               f->dynamic_count);
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_access_hash,
-                                        (VerifyFn)osprey_access_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->access_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_base_family(OspreyContext *ctx, const OspreySharedRun *run,
-                              int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyBaseFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->base_facts->len; i++) {
-            OspreyBaseFact *d = &g_array_index(ctx->base_facts,
-                                               OspreyBaseFact, i);
-            if (osprey_base_eq(d, f)) {
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_base_hash,
-                                        (VerifyFn)osprey_base_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                /* Deterministic audit metadata: retain the numerically
-                 * smallest producer PC (including zero) so insertion
-                 * order (prefix/suffix, repeated paths) cannot alter the
-                 * canonical dump. */
-                if (f->producer_pc < d->producer_pc) {
-                    d->producer_pc = f->producer_pc;
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->base_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_copy_facts(OspreyContext *ctx, const OspreySharedRun *run,
-                             int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyCopyFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->copy_facts->len; i++) {
-            OspreyCopyFact *d = &g_array_index(ctx->copy_facts,
-                                               OspreyCopyFact, i);
-            if (osprey_copy_eq(d, f)) {
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_copy_hash,
-                                        (VerifyFn)osprey_copy_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->copy_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_points_facts(OspreyContext *ctx,
-                               const OspreySharedRun *run,
-                               int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyPointsToFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->points_facts->len; i++) {
-            OspreyPointsToFact *d = &g_array_index(ctx->points_facts,
-                                                   OspreyPointsToFact, i);
-            if (osprey_points_eq(d, f)) {
-                d->weak_numeric_evidence = sat_add_u32(
-                    d->weak_numeric_evidence, f->weak_numeric_evidence);
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_points_hash,
-                                        (VerifyFn)osprey_points_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->points_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_alloc_facts(OspreyContext *ctx,
-                              const OspreySharedRun *run,
-                              int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyMallocFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->alloc_facts->len; i++) {
-            OspreyMallocFact *d = &g_array_index(ctx->alloc_facts,
-                                                 OspreyMallocFact, i);
-            if (osprey_alloc_eq(d, f)) {
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_alloc_hash,
-                                        (VerifyFn)osprey_alloc_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->alloc_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_mayarray_facts(OspreyContext *ctx,
-                                 const OspreySharedRun *run,
-                                 int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyMayArrayFact *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->mayarray_facts->len; i++) {
-            OspreyMayArrayFact *d = &g_array_index(ctx->mayarray_facts,
-                                                   OspreyMayArrayFact, i);
-            if (osprey_mayarray_eq(d, f)) {
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_mayarray_hash,
-                                        (VerifyFn)osprey_mayarray_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->mayarray_facts, *f);
-        }
-    }
-    return true;
-}
-
-static bool merge_region_instances(OspreyContext *ctx,
-                                   const OspreySharedRun *run,
-                                   int table, int peer, guint sample_from) {
-    OspreyRunIter it;
-    const void *rec;
-    memset(&it, 0, sizeof(it));
-    it.run = run;
-    it.table = table;
-    while (osprey_run_iter_next(&it, &rec)) {
-        const OspreyRegionInstance *f = rec;
-        bool found = false;
-        for (guint i = 0; i < ctx->region_instances->len; i++) {
-            OspreyRegionInstance *d = &g_array_index(ctx->region_instances,
-                                                     OspreyRegionInstance, i);
-            if (osprey_region_instance_eq(d, f)) {
-                if (f->raw_min < d->raw_min) d->raw_min = f->raw_min;
-                if (f->raw_max > d->raw_max) d->raw_max = f->raw_max;
-                if (i < sample_from && f->sample_support != 0 &&
-                    (peer < 0 || !run_table_contains(run, peer, f,
-                                        (HashFn)osprey_region_instance_hash,
-                                        (VerifyFn)osprey_region_instance_eq))) {
-                    d->sample_support = sat_add_u32(d->sample_support, 1);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            g_array_append_val(ctx->region_instances, *f);
-        }
-    }
-    return true;
-}
-
-static bool osprey_u64_add_checked(uint64_t *value, uint64_t add)
-{
-    if (value == NULL || add > UINT64_MAX - *value) return false;
-    *value += add;
     return true;
 }
 
@@ -4027,305 +3662,428 @@ OSPREY_PARENT_HASH_WRAPPER(parent_region_hash, OspreyRegionInstance,
                            osprey_region_instance_hash)
 OSPREY_PARENT_EQ_WRAPPER(parent_region_eq, OspreyRegionInstance,
                          osprey_region_instance_eq)
-OSPREY_PARENT_HASH_WRAPPER(parent_chunk_hash, OspreyCensusChunk,
-                           osprey_census_chunk_hash)
-OSPREY_PARENT_EQ_WRAPPER(parent_chunk_eq, OspreyCensusChunk,
-                         osprey_census_chunk_eq)
-
-static gpointer osprey_parent_record_copy(const void *record, gsize size)
+static guint parent_chunk_hash(gconstpointer value)
 {
-    gpointer copy = g_malloc(size);
-    memcpy(copy, record, size);
-    return copy;
+    OspreyKey key = osprey_chunk_key(value);
+    return osprey_key_hash(&key);
 }
 
-/* Count the union of one committed fact family and both run families.  The
- * semantic hash/equality pair is the same pair used by the merge itself, so
- * duplicate-heavy samples do not consume parent capacity prematurely. */
-static bool osprey_parent_projected_family(
-    OspreyContext *ctx, const GArray *committed,
-    const OspreySharedRun *run, int primary_table, int prefix_table,
-    gsize record_size, GHashFunc hash, GEqualFunc equal, uint64_t *out)
-{
-    GHashTable *seen;
-    const int tables[2] = { prefix_table, primary_table };
+OSPREY_PARENT_EQ_WRAPPER(parent_chunk_eq, OspreyChunk, eq_chunk)
+#undef OSPREY_PARENT_HASH_WRAPPER
+#undef OSPREY_PARENT_EQ_WRAPPER
 
-    if (ctx == NULL || committed == NULL || run == NULL || out == NULL) {
+/* The only keys borrowed here are from the reaped child's validated run
+ * and the still-immutable committed arrays. The commit plan records row
+ * numbers, never pointers into a GArray that might move during growth. */
+typedef struct ParentStep {
+    const void *record;
+    guint destination;
+    bool first_in_sample;
+} ParentStep;
+
+typedef struct ParentFamily {
+    GArray *array;
+    GHashFunc hash;
+    GEqualFunc equal;
+    UpdateFn update;
+    size_t support_offset;
+    ParentStep *steps;
+    guint incoming;
+    guint projected;
+} ParentFamily;
+
+typedef struct ParentBucket {
+    guint head;                 /* one-based row number, zero ends chain */
+    guint distinct;
+    guint repeats;
+} ParentBucket;
+
+typedef struct ParentRow {
+    const void *key;
+    uint64_t pc;                /* logical Access only; zero otherwise */
+    guint next;
+    unsigned seen;              /* parts of this sample, not prior support */
+} ParentRow;
+
+typedef struct ParentIndex {
+    ParentBucket *buckets;
+    ParentRow *rows;
+    guint capacity;
+    guint used;
+} ParentIndex;
+
+/* Reuse one fixed-size chained index across all families, the chunk union
+ * and the class/direction-free logical projection. The caller sizes each
+ * pass for every input occurrence, including duplicates. */
+static bool parent_index_reset(OspreyContext *ctx, ParentIndex *index,
+                               guint count)
+{
+    if (!parent_charge(ctx, count)) return false;
+    index->used = 0;
+    index->capacity = count;
+    if (count) memset(index->buckets, 0, count * sizeof(*index->buckets));
+    return true;
+}
+
+static ParentRow *parent_index_add(OspreyContext *ctx, ParentIndex *index,
+                                   const void *key, uint64_t pc,
+                                   GHashFunc hash, GEqualFunc equal)
+{
+    if (!parent_charge(ctx, 1)) return NULL;
+    uint64_t h = hash(key);
+    if (pc) h = fact_hash_mix(h, pc);
+    ParentBucket *bucket = &index->buckets[h % index->capacity];
+
+    /* Reserve the current chain before probing. Each distinct pair in a
+     * bucket costs one comparison. Charge each repeated lookup against
+     * every distinct row, including ones inserted later, so permuting the
+     * same keys cannot change the budget at a collision boundary. */
+    if (!parent_charge(ctx, bucket->distinct)) return NULL;
+    for (guint n = bucket->head; n; ) {
+        ParentRow *row = &index->rows[n - 1];
+        if (row->pc == pc && equal(row->key, key)) {
+            bucket->repeats++;
+            return row;
+        }
+        n = row->next;
+    }
+    if (!parent_charge(ctx, bucket->repeats)) return NULL;
+    ParentRow *row = &index->rows[index->used++];
+    *row = (ParentRow){ .key = key, .pc = pc, .next = bucket->head };
+    bucket->head = index->used;
+    bucket->distinct++;
+    return row;
+}
+
+static bool parent_plan_family(OspreyContext *ctx, ParentIndex *index,
+                               ParentFamily *family, const OspreySharedRun *run,
+                               int table, uint64_t *sample_facts)
+{
+    GArray *array = family->array;
+    const int tables[] = { table, OSPREY_TABLE_PREFIX_ACCESS + table };
+    size_t size = table_record_size_of(table);
+    guint step = 0;
+
+    if (!family->incoming) {
+        family->projected = array->len;
+        return true;
+    }
+    if (!parent_index_reset(ctx, index, array->len + family->incoming)) {
         return false;
     }
-    seen = g_hash_table_new_full(hash, equal, g_free, NULL);
-    for (guint i = 0; i < committed->len; i++) {
-        const uint8_t *record = (const uint8_t *)committed->data +
-                                (size_t)i * record_size;
-        if (!osprey_budget_charge(ctx, OSPREY_ANALYSIS_MERGE,
-                                  OSPREY_BUDGET_PARENT_PREFLIGHT, 1)) {
-            g_hash_table_destroy(seen);
-            return false;
-        }
-        if (!g_hash_table_contains(seen, record)) {
-            g_hash_table_add(seen,
-                             osprey_parent_record_copy(record, record_size));
-        }
+    for (guint i = 0; i < array->len; i++) {
+        const void *record = array->data + (size_t)i * size;
+        if (!parent_index_add(ctx, index, record, 0,
+                              family->hash, family->equal)) return false;
     }
-    for (size_t t = 0; t < G_N_ELEMENTS(tables); t++) {
+    /* Append order is the shared suffix's slot order, then the prefix's.
+     * The first occurrence in either part earns one unit of support even
+     * if the destination is a row committed by a previous sample. */
+    for (unsigned t = 0; t < G_N_ELEMENTS(tables); t++) {
         OspreyRunIter it = { .run = run, .table = tables[t] };
         const void *record;
+        if (!(t ? osprey_prefix_used_field(run, it.table)
+                : table_used_count(run, table))) continue;
+        if (!parent_charge(ctx, table_cap_of(run, it.table))) return false;
         while (osprey_run_iter_next(&it, &record)) {
-            if (!osprey_budget_charge(ctx, OSPREY_ANALYSIS_MERGE,
-                                      OSPREY_BUDGET_PARENT_PREFLIGHT, 1)) {
-                g_hash_table_destroy(seen);
+            ParentRow *row = parent_index_add(ctx, index, record, 0,
+                                             family->hash, family->equal);
+            if (!row) return false;
+            if (row->seen & (1u << t)) {
+                osprey_tx_reject(ctx, OSPREY_INCOMPLETE_FACTS, "merge",
+                                 "duplicate fact in shared table");
                 return false;
             }
-            if (!g_hash_table_contains(seen, record)) {
-                g_hash_table_add(seen,
-                                 osprey_parent_record_copy(record,
-                                                           record_size));
+            family->steps[step++] = (ParentStep){
+                .record = record, .destination = row - index->rows,
+                .first_in_sample = !row->seen,
+            };
+            if (!row->seen) (*sample_facts)++;
+            row->seen |= 1u << t;
+        }
+    }
+    family->projected = index->used;
+    return true;
+}
+
+/* Count each distinct complete chunk once, including both roles of F03.
+ * Borrow the key directly rather than copying a census row per chunk. */
+static bool parent_plan_chunks(OspreyContext *ctx, ParentIndex *index,
+                               const ParentFamily *families, guint count)
+{
+    if (!parent_index_reset(ctx, index, count)) return false;
+    for (int t = OSPREY_TABLE_ACCESS; t <= OSPREY_TABLE_POINTS; t++) {
+        const ParentFamily *family = &families[t];
+        size_t size = table_record_size_of(t);
+        guint committed = family->array->len;
+        for (guint i = 0; i < committed + family->incoming; i++) {
+            const void *record = i < committed
+                ? (const void *)(family->array->data + (size_t)i * size)
+                : family->steps[i - committed].record;
+            const OspreyChunk *chunk;
+            switch (t) {
+            case OSPREY_TABLE_ACCESS:
+                chunk = &((const OspreyAccessFact *)record)->chunk;
+                break;
+            case OSPREY_TABLE_BASE:
+                chunk = &((const OspreyBaseFact *)record)->chunk;
+                break;
+            case OSPREY_TABLE_COPY: {
+                const OspreyCopyFact *copy = record;
+                if (!parent_index_add(ctx, index, &copy->source, 0,
+                                      parent_chunk_hash, parent_chunk_eq)) {
+                    return false;
+                }
+                chunk = &copy->destination;
+                break;
+            }
+            default:
+                chunk = &((const OspreyPointsToFact *)record)->pointer_chunk;
+                break;
+            }
+            if (!parent_index_add(ctx, index, chunk, 0,
+                                  parent_chunk_hash, parent_chunk_eq)) {
+                return false;
             }
         }
     }
-    *out = (uint64_t)g_hash_table_size(seen);
-    g_hash_table_destroy(seen);
     return true;
 }
 
-static bool osprey_parent_projected_chunk_add(
-    OspreyContext *ctx, GHashTable *seen, const OspreyChunk *chunk)
+/* Project F01 onto (pc, complete chunk). Multiple operation classes and
+ * directions add dynamic observations but not extra sample support. */
+static bool parent_plan_logical(OspreyContext *ctx, ParentIndex *index,
+                                const ParentFamily *access, ParentStep *steps)
 {
-    OspreyCensusChunk key;
-    if (!osprey_budget_charge(ctx, OSPREY_ANALYSIS_MERGE,
-                              OSPREY_BUDGET_PARENT_PREFLIGHT, 1)) {
+    const GArray *logical = ctx->logical_access_facts;
+    if (!access->incoming) {
+        index->used = logical->len;
+        return true;
+    }
+    if (!parent_index_reset(ctx, index, logical->len + access->incoming)) {
         return false;
     }
-    memset(&key, 0, sizeof(key));
-    key.chunk = *chunk;
-    if (!g_hash_table_contains(seen, &key)) {
-        g_hash_table_add(seen, osprey_parent_record_copy(&key, sizeof(key)));
+    for (guint i = 0; i < logical->len; i++) {
+        const OspreyLogicalAccess *old = &g_array_index(
+            logical, OspreyLogicalAccess, i);
+        if (!parent_index_add(ctx, index, &old->chunk, old->pc,
+                              parent_chunk_hash, parent_chunk_eq)) return false;
+    }
+    for (guint i = 0; i < access->incoming; i++) {
+        const OspreyAccessFact *fact = access->steps[i].record;
+        ParentRow *row = parent_index_add(ctx, index, &fact->chunk, fact->pc,
+                                         parent_chunk_hash, parent_chunk_eq);
+        if (!row) return false;
+        steps[i] = (ParentStep){
+            .record = fact, .destination = row - index->rows,
+            .first_in_sample = !row->seen,
+        };
+        row->seen = 1;
+    }
+    /* Keep the canonical sort, once, only if new keys were appended. */
+    if (index->used > logical->len) {
+        uint64_t levels = 0;
+        for (guint n = index->used - 1; n; n >>= 1) levels++;
+        if (!parent_charge(ctx, levels * index->used)) return false;
     }
     return true;
 }
 
-static bool osprey_parent_projected_chunks(OspreyContext *ctx,
-                                           const OspreySharedRun *run,
-                                           uint64_t *out)
+/* No fallible probes or budget checks past the commit boundary. One
+ * growth per array; same-size merges retain existing row addresses. */
+static void parent_commit_family(const ParentFamily *family, size_t size)
 {
-    GHashTable *seen;
-    const int tables[8] = {
-        OSPREY_TABLE_PREFIX_ACCESS, OSPREY_TABLE_ACCESS,
-        OSPREY_TABLE_PREFIX_BASE, OSPREY_TABLE_BASE,
-        OSPREY_TABLE_PREFIX_COPY, OSPREY_TABLE_COPY,
-        OSPREY_TABLE_PREFIX_POINTS, OSPREY_TABLE_POINTS,
+    GArray *array = family->array;
+    guint committed = array->len;
+    if (family->projected > committed) g_array_set_size(array, family->projected);
+    for (guint i = 0; i < family->incoming; i++) {
+        const ParentStep *step = &family->steps[i];
+        char *dst = array->data + (size_t)step->destination * size;
+        if (step->destination >= committed && step->first_in_sample) {
+            memcpy(dst, step->record, size);
+        } else {
+            /* These fact updaters (unlike census insertion) cannot fail. */
+            family->update(dst, step->record);
+            if (step->first_in_sample) {
+                uint32_t *support = (uint32_t *)(dst + family->support_offset);
+                *support = sat_add_u32(*support, 1);
+            }
+        }
+    }
+}
+
+static void parent_commit_logical(GArray *array, const ParentStep *steps,
+                                  guint incoming, guint projected)
+{
+    guint committed = array->len;
+    if (projected > committed) g_array_set_size(array, projected);
+    for (guint i = 0; i < incoming; i++) {
+        const ParentStep *step = &steps[i];
+        const OspreyAccessFact *fact = step->record;
+        OspreyLogicalAccess *dst = &g_array_index(
+            array, OspreyLogicalAccess, step->destination);
+        if (step->destination >= committed && step->first_in_sample) {
+            *dst = (OspreyLogicalAccess){ .pc = fact->pc, .chunk = fact->chunk,
+                                         .dynamic_count = fact->dynamic_count,
+                                         .sample_support = 1 };
+        } else {
+            dst->dynamic_count = sat_add_u32(dst->dynamic_count,
+                                              fact->dynamic_count);
+            if (step->first_in_sample) {
+                dst->sample_support = sat_add_u32(dst->sample_support, 1);
+            }
+        }
+    }
+    if (projected > committed) g_array_sort(array, osprey_logical_access_compare);
+}
+
+static bool parent_merge_families(OspreyContext *ctx, const OspreySharedRun *run)
+{
+#define FAMILY(_array, _type, _name, _update) \
+    { .array = ctx->_array, .hash = parent_##_name##_hash, \
+      .equal = parent_##_name##_eq, .update = _update, \
+      .support_offset = offsetof(_type, sample_support) }
+    ParentFamily families[OSPREY_TABLE_PRIMARY_COUNT] = {
+        [OSPREY_TABLE_ACCESS] = FAMILY(access_facts, OspreyAccessFact,
+                                       access, update_access_fact),
+        [OSPREY_TABLE_BASE] = FAMILY(base_facts, OspreyBaseFact,
+                                     base, update_base_fact),
+        [OSPREY_TABLE_COPY] = FAMILY(copy_facts, OspreyCopyFact,
+                                     copy, update_copy_fact),
+        [OSPREY_TABLE_POINTS] = FAMILY(points_facts, OspreyPointsToFact,
+                                       points, update_points_fact),
+        [OSPREY_TABLE_ALLOC] = FAMILY(alloc_facts, OspreyMallocFact,
+                                      alloc, update_malloc_fact),
+        [OSPREY_TABLE_MAYARR] = FAMILY(mayarray_facts, OspreyMayArrayFact,
+                                       mayarray, update_mayarray_fact),
+        [OSPREY_TABLE_REGION] = FAMILY(region_instances, OspreyRegionInstance,
+                                       region, update_region_instance),
     };
+#undef FAMILY
+    const ParentFamily *access = &families[OSPREY_TABLE_ACCESS];
+    ParentIndex index = { 0 };
+    ParentStep *steps = NULL;
+    uint64_t slots = 0, count = 0, chunk_inputs = 0;
+    uint64_t sample_facts = 0, facts = 0;
+    uint64_t limit = ctx->config.shared_bytes;
+    bool ok = false;
 
-    if (ctx == NULL || run == NULL || out == NULL) return false;
-    seen = g_hash_table_new_full(parent_chunk_hash, parent_chunk_eq, g_free,
-                                 NULL);
-#define ADD_COMMITTED_CHUNK(_array, _type, _member) \
-    do { \
-        for (guint _i = 0; _i < (_array)->len; _i++) { \
-            const _type *_fact = &g_array_index((_array), _type, _i); \
-            if (!osprey_parent_projected_chunk_add(ctx, seen, \
-                                                   &_fact->_member)) { \
-                g_hash_table_destroy(seen); \
-                return false; \
-            } \
-        } \
-    } while (0)
-    ADD_COMMITTED_CHUNK(ctx->access_facts, OspreyAccessFact, chunk);
-    ADD_COMMITTED_CHUNK(ctx->base_facts, OspreyBaseFact, chunk);
-    ADD_COMMITTED_CHUNK(ctx->copy_facts, OspreyCopyFact, source);
-    ADD_COMMITTED_CHUNK(ctx->copy_facts, OspreyCopyFact, destination);
-    ADD_COMMITTED_CHUNK(ctx->points_facts, OspreyPointsToFact, pointer_chunk);
-#undef ADD_COMMITTED_CHUNK
-
-    for (size_t t = 0; t < G_N_ELEMENTS(tables); t++) {
-        OspreyRunIter it = { .run = run, .table = tables[t] };
-        const void *record;
-        while (osprey_run_iter_next(&it, &record)) {
-            if (tables[t] == OSPREY_TABLE_PREFIX_ACCESS ||
-                tables[t] == OSPREY_TABLE_ACCESS) {
-                const OspreyAccessFact *fact = record;
-                if (!osprey_parent_projected_chunk_add(ctx, seen,
-                                                       &fact->chunk)) {
-                    g_hash_table_destroy(seen);
-                    return false;
-                }
-            } else if (tables[t] == OSPREY_TABLE_PREFIX_BASE ||
-                       tables[t] == OSPREY_TABLE_BASE) {
-                const OspreyBaseFact *fact = record;
-                if (!osprey_parent_projected_chunk_add(ctx, seen,
-                                                       &fact->chunk)) {
-                    g_hash_table_destroy(seen);
-                    return false;
-                }
-            } else if (tables[t] == OSPREY_TABLE_PREFIX_COPY ||
-                       tables[t] == OSPREY_TABLE_COPY) {
-                const OspreyCopyFact *fact = record;
-                if (!osprey_parent_projected_chunk_add(ctx, seen,
-                                                       &fact->source) ||
-                    !osprey_parent_projected_chunk_add(ctx, seen,
-                                                       &fact->destination)) {
-                    g_hash_table_destroy(seen);
-                    return false;
-                }
-            } else {
-                const OspreyPointsToFact *fact = record;
-                if (!osprey_parent_projected_chunk_add(ctx, seen,
-                                                       &fact->pointer_chunk)) {
-                    g_hash_table_destroy(seen);
-                    return false;
-                }
-            }
+    /* Population and layout are already validated. There are seven pairs
+     * of uint32_t counts and guint array lengths, so totals fit uint64_t.
+     * Cap additional private workspace at one configured shared arena;
+     * this does not borrow shared storage or raise any transport limit. */
+    if (!limit) limit = osprey_shared_run_size(&ctx->config);
+    for (int t = 0; t < OSPREY_TABLE_PRIMARY_COUNT; t++) {
+        ParentFamily *family = &families[t];
+        uint64_t incoming = (uint64_t)table_used_count(run, t) +
+            osprey_prefix_used_field(run, OSPREY_TABLE_PREFIX_ACCESS + t);
+        uint64_t rows = family->array->len + incoming;
+        if (rows > G_MAXUINT) goto bytes_limit;
+        family->incoming = incoming;
+        count += incoming;
+        if (incoming) slots = MAX(slots, rows);
+        if (t <= OSPREY_TABLE_POINTS) chunk_inputs += rows;
+        if (t == OSPREY_TABLE_COPY) chunk_inputs += rows;
+    }
+    slots = MAX(slots, chunk_inputs);
+    if (access->incoming) {
+        slots = MAX(slots, (uint64_t)ctx->logical_access_facts->len +
+                           access->incoming);
+    }
+    count += access->incoming;
+    if (slots > G_MAXUINT || count > SIZE_MAX / sizeof(*steps)) goto bytes_limit;
+    uint64_t bytes = slots * (sizeof(*index.rows) + sizeof(*index.buckets)) +
+                     count * sizeof(*steps);
+    if (bytes > limit || bytes > SIZE_MAX) {
+        log_msg("[osprey] [budget] [exhausted] [stage merge] "
+                "[unit parent-workspace-bytes] [needed %llu] [limit %llu]\n",
+                (unsigned long long)bytes, (unsigned long long)limit);
+        goto bytes_limit;
+    }
+    if (!parent_charge(ctx, count + slots)) goto out;
+    if (slots) {
+        index.rows = g_try_new(ParentRow, slots);
+        index.buckets = g_try_new(ParentBucket, slots);
+        if (!index.rows || !index.buckets) goto allocation_failed;
+    }
+    if (count) {
+        steps = g_try_new(ParentStep, count);
+        if (!steps) goto allocation_failed;
+    }
+    ParentStep *next = steps;
+    for (int t = 0; t < OSPREY_TABLE_PRIMARY_COUNT; t++) {
+        ParentFamily *family = &families[t];
+        family->steps = next;
+        if (!parent_plan_family(ctx, &index, family, run, t, &sample_facts)) {
+            goto out;
         }
+        if (family->incoming) next += family->incoming;
+        facts += family->projected;
     }
-    *out = (uint64_t)g_hash_table_size(seen);
-    g_hash_table_destroy(seen);
-    return true;
-}
-
-static bool osprey_parent_preflight_caps(OspreyContext *ctx,
-                                         const OspreySharedRun *run)
-{
-    uint64_t facts = 0;
-    uint64_t chunks = 0;
-    uint64_t regions = 0;
-    uint64_t family_count;
-
-    if (ctx == NULL || run == NULL) return false;
-    if (!osprey_budget_charge(ctx, OSPREY_ANALYSIS_MERGE,
-                              OSPREY_BUDGET_PARENT_PREFLIGHT, 3)) {
-        return false;
+    if (sample_facts != run->total_facts_count) {
+        osprey_tx_reject(ctx, OSPREY_INCOMPLETE_FACTS, "merge",
+                         "unique fact count does not match population");
+        goto out;
     }
-#define COUNT_FAMILY(_array, _primary, _prefix, _size, _hash, _eq) \
-    do { \
-        if (!osprey_parent_projected_family( \
-                ctx, (_array), run, (_primary), (_prefix), (_size), \
-                (_hash), (_eq), &family_count) || \
-            !osprey_u64_add_checked(&facts, family_count)) { \
-            if (osprey_tx_status(ctx) == OSPREY_LIMIT_EXCEEDED) return false; \
-            goto overflow; \
-        } \
-    } while (0)
-    COUNT_FAMILY(ctx->access_facts, OSPREY_TABLE_ACCESS,
-                 OSPREY_TABLE_PREFIX_ACCESS, sizeof(OspreyAccessFact),
-                 parent_access_hash, parent_access_eq);
-    COUNT_FAMILY(ctx->base_facts, OSPREY_TABLE_BASE,
-                 OSPREY_TABLE_PREFIX_BASE, sizeof(OspreyBaseFact),
-                 parent_base_hash, parent_base_eq);
-    COUNT_FAMILY(ctx->copy_facts, OSPREY_TABLE_COPY,
-                 OSPREY_TABLE_PREFIX_COPY, sizeof(OspreyCopyFact),
-                 parent_copy_hash, parent_copy_eq);
-    COUNT_FAMILY(ctx->points_facts, OSPREY_TABLE_POINTS,
-                 OSPREY_TABLE_PREFIX_POINTS, sizeof(OspreyPointsToFact),
-                 parent_points_hash, parent_points_eq);
-    COUNT_FAMILY(ctx->alloc_facts, OSPREY_TABLE_ALLOC,
-                 OSPREY_TABLE_PREFIX_ALLOC, sizeof(OspreyMallocFact),
-                 parent_alloc_hash, parent_alloc_eq);
-    COUNT_FAMILY(ctx->mayarray_facts, OSPREY_TABLE_MAYARR,
-                 OSPREY_TABLE_PREFIX_MAYARR, sizeof(OspreyMayArrayFact),
-                 parent_mayarray_hash, parent_mayarray_eq);
-    COUNT_FAMILY(ctx->region_instances, OSPREY_TABLE_REGION,
-                 OSPREY_TABLE_PREFIX_REGION, sizeof(OspreyRegionInstance),
-                 parent_region_hash, parent_region_eq);
-    regions = family_count;
-#undef COUNT_FAMILY
-    if (!osprey_parent_projected_chunks(ctx, run, &chunks)) return false;
-    if (ctx->config.max_parent_facts != 0 &&
-        facts > ctx->config.max_parent_facts) {
+    if (!parent_plan_chunks(ctx, &index, families, chunk_inputs)) goto out;
+    guint chunks = index.used;
+    guint regions = families[OSPREY_TABLE_REGION].projected;
+    if (ctx->config.max_parent_facts && facts > ctx->config.max_parent_facts) {
         osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
                          "analysis-parent-facts-cap");
-        return false;
+        goto out;
     }
-    if (ctx->config.max_parent_chunks != 0 &&
-        chunks > ctx->config.max_parent_chunks) {
+    if (ctx->config.max_parent_chunks && chunks > ctx->config.max_parent_chunks) {
         osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
                          "analysis-parent-chunks-cap");
-        return false;
+        goto out;
     }
-    if (ctx->config.max_parent_regions != 0 &&
-        regions > ctx->config.max_parent_regions) {
+    if (ctx->config.max_parent_regions && regions > ctx->config.max_parent_regions) {
         osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
                          "analysis-parent-regions-cap");
-        return false;
+        goto out;
     }
+    if (!parent_plan_logical(ctx, &index, access, next)) goto out;
+    /* Reserve each planned update and the potential relocation of old
+     * rows on growth. Neither the plan nor the input pointers depend on
+     * the temporary index after this last fallible operation. */
+    uint64_t commit_work = count;
+    for (int t = 0; t < OSPREY_TABLE_PRIMARY_COUNT; t++) {
+        if (families[t].projected > families[t].array->len) {
+            commit_work += families[t].array->len;
+        }
+    }
+    if (index.used > ctx->logical_access_facts->len) {
+        commit_work += ctx->logical_access_facts->len;
+    }
+    if (!parent_charge(ctx, commit_work)) goto out;
+    g_free(index.buckets);
+    g_free(index.rows);
+    index.buckets = NULL;
+    index.rows = NULL;
     log_msg("[osprey] [merge] [parent-preflight] [facts %llu] "
-            "[chunks %llu] [regions %llu]\n",
-            (unsigned long long)facts, (unsigned long long)chunks,
-            (unsigned long long)regions);
-    return true;
-
-overflow:
-    osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
-                     "analysis-parent-facts-cap");
-    return false;
-}
-
-/* Reserve all worst-case committed-array comparisons before any family is
- * mutated.  The actual merge can then use its existing linear equality scans
- * without a mid-merge rejection leaving partially updated support counters. */
-static bool osprey_parent_merge_work_reserve(OspreyContext *ctx,
-                                             const OspreySharedRun *run)
-{
-    const GArray *families[OSPREY_TABLE_PRIMARY_COUNT] = {
-        ctx->access_facts, ctx->base_facts, ctx->copy_facts,
-        ctx->points_facts, ctx->alloc_facts, ctx->mayarray_facts,
-        ctx->region_instances,
-    };
-    uint64_t work = 0;
-    for (int table = 0; table < OSPREY_TABLE_PRIMARY_COUNT; table++) {
-        int prefix_table = OSPREY_TABLE_PREFIX_ACCESS + table;
-        uint64_t primary_incoming = table_used_count(run, table);
-        uint64_t prefix_incoming = table_used_count(run, prefix_table);
-        uint64_t incoming = primary_incoming + prefix_incoming;
-        uint64_t committed = (uint64_t)families[table]->len;
-        uint64_t family_work = 0;
-
-        /* Equality scans: incoming record j scans committed_start + j
-         * entries (the committed array grows by one per append). */
-        if (incoming != 0 && committed > UINT64_MAX / incoming) {
-            work = UINT64_MAX;
-            break;
-        }
-        family_work = incoming * committed;
-        if (incoming > 1) {
-            if (incoming - 1 > UINT64_MAX / incoming) {
-                work = UINT64_MAX;
-                break;
-            }
-            uint64_t quadratic = incoming * (incoming - 1) / 2;
-            if (quadratic > UINT64_MAX - family_work) {
-                work = UINT64_MAX;
-                break;
-            }
-            family_work += quadratic;
-        }
-        if (family_work > UINT64_MAX - work) {
-            work = UINT64_MAX;
-            break;
-        }
-        work += family_work;
-
-        /* Prefix rows that match a committed entry probe the primary
-         * open-addressed table; this is only possible once the committed
-         * family is nonempty (sample_from > 0).  At most one committed
-         * entry can match each prefix row. */
-        if (prefix_incoming != 0 && committed != 0) {
-            uint64_t peer_capacity = table_cap_of(run, table);
-            uint64_t peer_probes = prefix_incoming < committed
-                ? prefix_incoming : committed;
-            if (peer_capacity > UINT64_MAX / peer_probes) {
-                work = UINT64_MAX;
-                break;
-            }
-            peer_probes *= peer_capacity;
-            if (peer_probes > UINT64_MAX - work) {
-                work = UINT64_MAX;
-                break;
-            }
-            work += peer_probes;
-        }
+            "[chunks %u] [regions %u] [workspace-bytes %llu]\n",
+            (unsigned long long)facts, chunks, regions, (unsigned long long)bytes);
+    for (int t = 0; t < OSPREY_TABLE_PRIMARY_COUNT; t++) {
+        parent_commit_family(&families[t], table_record_size_of(t));
     }
-    return work == 0 || osprey_budget_charge(
-        ctx, OSPREY_ANALYSIS_MERGE, OSPREY_BUDGET_PARENT_PREFLIGHT, work);
+    parent_commit_logical(ctx->logical_access_facts, next, access->incoming,
+                          index.used);
+    ok = true;
+    goto out;
+
+bytes_limit:
+    osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
+                     "analysis-parent-workspace-bytes");
+    goto out;
+allocation_failed:
+    osprey_tx_reject(ctx, OSPREY_LIMIT_EXCEEDED, "merge",
+                     "analysis-parent-workspace-allocation");
+out:
+    g_free(index.buckets);
+    g_free(index.rows);
+    g_free(steps);
+    return ok;
 }
 
 /* Merge one completed sample (patch-0/iter-1 child run) into the
@@ -4402,99 +4160,18 @@ OspreyStatus osprey_parent_merge_sample(OspreyContext *ctx,
                          "max_facts exceeded");
         return OSPREY_INCOMPLETE_FACTS;
     }
+    if (!parent_reserve_validation(ctx, run)) return osprey_tx_status(ctx);
     if (!osprey_run_population_valid(run)) {
         osprey_tx_reject(ctx, OSPREY_INCOMPLETE_FACTS, "merge",
                          "used count does not match table population");
         return OSPREY_INCOMPLETE_FACTS;
     }
-    if (!osprey_run_fact_count_valid(run)) {
-        osprey_tx_reject(ctx, OSPREY_INCOMPLETE_FACTS, "merge",
-                         "unique fact count does not match population");
-        return OSPREY_INCOMPLETE_FACTS;
-    }
-    if (!osprey_run_allocator_facts_valid(run)) {
+    if (!osprey_run_allocator_facts_valid(ctx, run)) {
         osprey_tx_reject(ctx, OSPREY_INCOMPLETE_FACTS, "merge",
                          "invalid allocator fact record");
-        return OSPREY_INCOMPLETE_FACTS;
+        return osprey_tx_status(ctx);
     }
-    if (!osprey_parent_preflight_caps(ctx, run)) {
-        return OSPREY_LIMIT_EXCEEDED;
-    }
-    if (!osprey_parent_merge_work_reserve(ctx, run)) {
-        return OSPREY_LIMIT_EXCEEDED;
-    }
-
-    /* Construct this before mutating any committed array.  The full
-     * shared-run validation above is the complete rejection boundary for
-     * the sample; the derived table is committed alongside the fact
-     * families below. */
-    GArray *sample_logical_accesses = build_sample_logical_accesses(run);
-
-    /* Merge `prefix ∪ suffix` as exactly one unmodified sample: iterate
-     * the suffix family first, then the frozen prefix family.  A record
-     * present in both parts is the same fact within this sample: it
-     * contributes one support (never two) and its dynamic counts are
-     * summed (prefix observations + suffix observations).  `sample_from`
-     * marks the parent-array index range appended by this sample's
-     * suffix pass; a prefix record matching one of those entries is a
-     * same-sample duplicate and contributes nothing more.  Records
-     * matching entries committed by earlier samples add exactly one
-     * support (one per unique committed sample).  All counters are
-     * checked/saturating. */
-
-    /* Access facts. */
-    {
-        guint sample_from = ctx->access_facts->len;
-        merge_access_family(ctx, run, OSPREY_TABLE_ACCESS, -1, sample_from);
-        merge_access_family(ctx, run, OSPREY_TABLE_PREFIX_ACCESS,
-                            OSPREY_TABLE_ACCESS, sample_from);
-    }
-    /* Base facts. */
-    {
-        guint sample_from = ctx->base_facts->len;
-        merge_base_family(ctx, run, OSPREY_TABLE_BASE, -1, sample_from);
-        merge_base_family(ctx, run, OSPREY_TABLE_PREFIX_BASE,
-                          OSPREY_TABLE_BASE, sample_from);
-    }
-    /* Copy facts. */
-    {
-        guint sample_from = ctx->copy_facts->len;
-        merge_copy_facts(ctx, run, OSPREY_TABLE_COPY, -1, sample_from);
-        merge_copy_facts(ctx, run, OSPREY_TABLE_PREFIX_COPY,
-                         OSPREY_TABLE_COPY, sample_from);
-    }
-    /* Points-to facts. */
-    {
-        guint sample_from = ctx->points_facts->len;
-        merge_points_facts(ctx, run, OSPREY_TABLE_POINTS, -1, sample_from);
-        merge_points_facts(ctx, run, OSPREY_TABLE_PREFIX_POINTS,
-                           OSPREY_TABLE_POINTS, sample_from);
-    }
-    /* Allocation facts. */
-    {
-        guint sample_from = ctx->alloc_facts->len;
-        merge_alloc_facts(ctx, run, OSPREY_TABLE_ALLOC, -1, sample_from);
-        merge_alloc_facts(ctx, run, OSPREY_TABLE_PREFIX_ALLOC,
-                          OSPREY_TABLE_ALLOC, sample_from);
-    }
-    /* MayArray facts. */
-    {
-        guint sample_from = ctx->mayarray_facts->len;
-        merge_mayarray_facts(ctx, run, OSPREY_TABLE_MAYARR, -1, sample_from);
-        merge_mayarray_facts(ctx, run, OSPREY_TABLE_PREFIX_MAYARR,
-                             OSPREY_TABLE_MAYARR, sample_from);
-    }
-    /* Region instances (bounds merge always; support once per sample). */
-    {
-        guint sample_from = ctx->region_instances->len;
-        merge_region_instances(ctx, run, OSPREY_TABLE_REGION, -1,
-                               sample_from);
-        merge_region_instances(ctx, run, OSPREY_TABLE_PREFIX_REGION,
-                               OSPREY_TABLE_REGION, sample_from);
-    }
-
-    merge_logical_accesses(ctx, sample_logical_accesses);
-    g_array_free(sample_logical_accesses, TRUE);
+    if (!parent_merge_families(ctx, run)) return osprey_tx_status(ctx);
     if (ctx->relations != NULL) {
         osprey_relations_free(ctx->relations);
         ctx->relations = NULL;

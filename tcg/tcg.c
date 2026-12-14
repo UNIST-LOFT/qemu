@@ -346,9 +346,12 @@ static bool tcg_resolve_relocs(TCGContext *s)
 static void set_jmp_reset_offset(TCGContext *s, int which)
 {
     size_t off = tcg_current_code_size(s);
-    s->tb_jmp_reset_offset[which] = off;
-    /* Make sure that we didn't overflow the stored offset.  */
-    assert(s->tb_jmp_reset_offset[which] == off);
+    /* tcg_gen_code checks the size after this backend operation and asks
+     * tb_gen_code to split the TB.  Do not truncate (or assert on) an offset
+     * before that common overflow path can run. */
+    if (likely(off < TB_JMP_RESET_OFFSET_INVALID)) {
+        s->tb_jmp_reset_offset[which] = off;
+    }
 }
 
 #include "tcg-target.inc.c"
@@ -4490,9 +4493,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, CPUArchState *cpu_env)
         case INDEX_op_insn_start:
             if (num_insns >= 0) {
                 size_t off = tcg_current_code_size(s);
+                if (unlikely(off > UINT16_MAX)) {
+                    return -2;
+                }
                 s->gen_insn_end_off[num_insns] = off;
-                /* Assert that we do not overflow our stored offset.  */
-                assert(s->gen_insn_end_off[num_insns] == off);
             }
             num_insns++;
             for (i = 0; i < TARGET_INSN_START_WORDS; ++i) {
@@ -4626,11 +4630,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, CPUArchState *cpu_env)
             return -1;
         }
         /* Test for TB overflow, as seen by gen_insn_end_off.  */
-        if (unlikely(tcg_current_code_size(s) > UINT16_MAX)) {
+        if (unlikely(tcg_current_code_size(s) >= TB_JMP_RESET_OFFSET_INVALID)) {
             return -2;
         }
     }
     tcg_debug_assert(num_insns >= 0);
+    if (unlikely(tcg_current_code_size(s) >= TB_JMP_RESET_OFFSET_INVALID)) {
+        return -2;
+    }
     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
 
     /* Generate TB finalization at the end of block */
@@ -4646,7 +4653,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, CPUArchState *cpu_env)
         return i;
     }
 #endif
-    if (!tcg_resolve_relocs(s)) {
+    if (unlikely(tcg_current_code_size(s) >= TB_JMP_RESET_OFFSET_INVALID) ||
+        !tcg_resolve_relocs(s)) {
         return -2;
     }
 

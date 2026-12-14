@@ -1409,10 +1409,12 @@ def run_binradar(test, guest, qemu, workdir):
         # mutation child, so the advisor's proposal is proven by guest
         # behavior rather than by the plan the parent built.
         symbol_observation_path = os.path.join(run_dir, "symbolic-observed.txt")
-        env["BINRADAR_SYMBOLIC_OBSERVATION_FILE"] = symbol_observation_path
+        env["T16_OBSERVATION_FILE"] = symbol_observation_path
     ctrl_r = ctrl_w = stat_r = stat_w = None
     try:
         prepare_symbolic_env(env, run_dir)
+        if test.get("symbolic_observation"):
+            env["T16_INPUT"] = env["SYMBOLIC_TESTCASE_NAME"]
         ctrl_r, ctrl_w = os.pipe()
         stat_r, stat_w = os.pipe()
         patch_r, patch_w = os.pipe()
@@ -1575,6 +1577,21 @@ def run_test(test, workdir, qemu):
     return run_binradar(test, guest, qemu, workdir)
 
 
+def _matches_expected_dump(dump, expected):
+    """Allow only a uniform shift of stack instance IDs in the golden dump."""
+    if dump == expected:
+        return True
+    # ld.so consumes stack IDs before the guest starts. Align the first
+    # stack instance, preserving every site, ID gap, raw class and extent.
+    stack_id = re.compile(r"^(region 2 [0-9a-f]+ )([1-9][0-9]*)(?= )", re.MULTILINE)
+    actual = stack_id.search(dump)
+    golden = stack_id.search(expected)
+    if not actual or not golden:
+        return False
+    shift = int(golden[2]) - int(actual[2])
+    return stack_id.sub(lambda m: f"{m[1]}{int(m[2]) + shift}", dump) == expected
+
+
 def run_dump_compare(test, workdir, qemu):
     """Canonical F01-F06 dump gate: run the guest under three distinct
     PIE load biases (default + two forced BINRADAR_MMAP_START values),
@@ -1704,7 +1721,7 @@ def run_dump_compare(test, workdir, qemu):
         if len(set(observed_biases)) != len(observed_biases):
             return (None, outs[0] +
                     f"\nPIE load biases were not distinct: {observed_biases}")
-    if expected is not None and dumps[0] != expected:
+    if expected is not None and not _matches_expected_dump(dumps[0], expected):
         return (None, outs[0] + "\nDUMP MISMATCH vs checked-in expected")
     if graph_expected is not None and graph_dumps[0] != graph_expected:
         return (None, outs[0] +

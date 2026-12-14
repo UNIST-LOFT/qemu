@@ -1827,6 +1827,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
              * Try again with half as many insns as we attempted this time.
              * If a single insn overflows, there's a bug somewhere...
              */
+            qemu_log_mask(CPU_LOG_TB_OUT_ASM,
+                          "TB split: pc=0x" TARGET_FMT_lx " insns=%u\n",
+                          tb->pc, tb->icount);
             max_insns = tb->icount;
             assert(max_insns > 1);
             max_insns /= 2;

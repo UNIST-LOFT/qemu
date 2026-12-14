@@ -51,7 +51,7 @@ typedef enum MutationChannelState {
 } MutationChannelState;
 
 #define PACK_0(p, v) (p | (((uint64_t)v) & 0xFFFF))
-#define PACK_1(p, v) (p | ((((uint64_t)v) & 0xFFFF) << 16))
+#define PACK_1(p, v) ((p) | ((((uint64_t)(v)) & 0xFFFF) << 16))
 #define PACK_2(p, v) (p | ((((uint64_t)v) & 0xFFFF) << 32))
 #define PACK_3(p, v) (p | ((((uint64_t)v) & 0xFFFF) << 48))
 
@@ -307,7 +307,12 @@ extern Expr* next_free_expr;
 
 /* Collection can freeze while BINRADAR concrete observation continues. */
 bool symbolic_collection_active(void);
+/* Irreversible, idempotent. Call in the snapshot parent only after baseline
+ * analysis has consumed the local Expr/query records. Their addresses and
+ * cursor indices survive, not their contents. External solver IPC is untouched. */
 void symbolic_replay_observation_only(void);
+/* Cached process setting for opt-in dispatcher, query and input diagnostics. */
+bool binradar_tracer_debug_enabled(void);
 SymbolicCollectionStopReason symbolic_get_collection_stop_reason(void);
 void symbolic_publish_collection_status(SymbolicCollectionStopReason reason,
                                         int64_t query_cursor,
@@ -745,7 +750,9 @@ static inline void print_expr(Expr* expr)
 #define AFL             1
 #define QSYM            2
 #define FUZZOLIC        3
+#ifndef BRANCH_COVERAGE
 #define BRANCH_COVERAGE QSYM
+#endif
 
 #define BRANCH_BITMAP_SIZE (1 << 16)
 

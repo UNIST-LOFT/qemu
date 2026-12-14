@@ -69,7 +69,9 @@ void helper_cmpxchg8b(CPUX86State *env, target_ulong a0)
         uint64_t *haddr = g2h(a0);
         cmpv = cpu_to_le64(cmpv);
         newv = cpu_to_le64(newv);
+        set_helper_retaddr(GETPC());
         oldv = atomic_cmpxchg__nocheck(haddr, cmpv, newv);
+        clear_helper_retaddr();
         oldv = le64_to_cpu(oldv);
     }
 #else

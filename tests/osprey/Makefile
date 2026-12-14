@@ -423,7 +423,7 @@ $(MUTATION_UNIT_BIN): stage7_mutation_test.c stage7_mutation_reference.c \
 		$(MUTATION_ADVISOR_SRC) $(MUTATION_ADVISOR_HDRS) \
 		$(E9_RANGES_SRC) $(E9_RANGES_HDR) \
 		$(OSPREY_OBJS) $(SBSV_OBJS) $(OSPREY_HEADERS) | $(WORK)
-	$(CC) $(UNIT_CFLAGS) -o $@ stage7_mutation_test.c \
+	$(CC) $(UNIT_CFLAGS) $(REGIONS_GC_FLAGS) -o $@ stage7_mutation_test.c \
 		stage7_mutation_reference.c $(MUTATION_CORE_SRC) \
 		$(OBSERVATION_SRC) $(OSPREY_ADAPTER_SRC) $(CACHE_SESSION_SRC) \
 		$(FORKSERVER_SRC) $(E9_RANGES_SRC) \
@@ -447,7 +447,7 @@ $(MUTATION_ASAN_BIN): stage7_mutation_test.c stage7_mutation_reference.c \
 		$(MUTATION_ADVISOR_SRC) $(MUTATION_ADVISOR_HDRS) \
 		$(E9_RANGES_SRC) $(E9_RANGES_HDR) \
 		$(OSPREY_ASAN_OBJS) $(SBSV_ASAN_OBJS) $(OSPREY_HEADERS) | $(WORK)
-	$(CC) $(ASAN_CFLAGS) -o $@ stage7_mutation_test.c \
+	$(CC) $(ASAN_CFLAGS) $(REGIONS_GC_FLAGS) -o $@ stage7_mutation_test.c \
 		stage7_mutation_reference.c $(MUTATION_CORE_SRC) \
 		$(OBSERVATION_SRC) $(OSPREY_ADAPTER_SRC) $(CACHE_SESSION_SRC) \
 		$(FORKSERVER_SRC) $(E9_RANGES_SRC) \

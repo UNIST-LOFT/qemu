@@ -39,6 +39,10 @@ void tswap_siginfo(target_siginfo_t *tinfo,
 void set_sigmask(const sigset_t *set);
 void force_sig(int sig);
 void force_sigsegv(int oldsig);
+/* Host syscall result/errno. Kernel-owned pending signal, tagged internally
+ * so a guest self-abort cannot be confused with an engine abort(). */
+int guest_self_sigabrt(int si_code, pid_t pid);
+int guest_signal_code(int host_signal, int code);
 #if defined(TARGET_ARCH_HAS_SETUP_FRAME)
 void setup_frame(int sig, struct target_sigaction *ka,
                  target_sigset_t *set, CPUArchState *env);

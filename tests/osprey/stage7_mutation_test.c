@@ -3137,6 +3137,121 @@ static void test_cached_artifact_fault_oracle(void)
     }
 }
 
+static void test_patch_zero_feedback_retention(void)
+{
+    char *directory = g_dir_make_tmp("binradar-retention-XXXXXX", NULL);
+    uint32_t iteration = 1;
+    BinradarManager manager = {
+        .cur_iter = &iteration, .feedback_dir = directory,
+        .cache_enabled = true, .replay_mode = true,
+        .cache_family = BRCACHE_FAMILY_GENERIC, .evidence_file = tmpfile(),
+    };
+    CHECK(directory && manager.evidence_file,
+          "patch-zero feedback has a private destination and evidence stream");
+    if (!directory || !manager.evidence_file) {
+        if (directory) rmdir(directory);
+        if (manager.evidence_file) fclose(manager.evidence_file);
+        g_free(directory);
+        return;
+    }
+    manager.current = binradar_cache_new_iteration(&manager);
+    SnapshotExitInfo baseline = {
+        .valid = 1, .crashed = 1, .fault_reference_valid = 1,
+        .fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL,
+        .fault_addr = 0x401234,
+    };
+    binradar_cache_record_outcome(&manager, 0, &baseline);
+    CHECK(br_evidence_write_header(manager.evidence_file,
+                                   BR_EVIDENCE_KIND_BINRADAR) &&
+              binradar_cache_commit(&manager), "baseline is committed first");
+    off_t baseline_end = ftello(manager.evidence_file);
+    iteration = 2;
+    const SnapshotExitInfo normal = { .valid = 1 };
+    binradar_cache_record_outcome(&manager, 0, &normal);
+    const struct {
+        BinradarSnapshotHeader header;
+        uint64_t regs[16];
+    } capture = {
+        .header = {.magic = BRCACHE_SNAPSHOT_MAGIC,
+                   .version = BRCACHE_SNAPSHOT_VERSION},
+        .regs = {0x401234, 0x4000},
+    };
+    manager.cache_bytes = g_byte_array_new();
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)&capture, sizeof(capture));
+    int branch = 0;
+    GArray *observed = g_array_new(FALSE, FALSE, sizeof(int));
+    g_array_append_val(observed, branch);
+    manager.current->patch_results[0].br_taken = observed;
+    GArray *branches = NULL;
+    CHECK(binradar_cache_vector(&manager, 0, 0, &branches) &&
+              binradar_cache_observed_matches(observed, branches),
+          "patch-zero feedback authenticates a complete register-only hit");
+
+    /* A missing directory makes even a temporary disk write observable. */
+    CHECK(rmdir(directory) == 0 &&
+              binradar_cache_feedback_write(&manager, iteration, 0, branches, NULL) &&
+              !g_file_test(directory, G_FILE_TEST_EXISTS),
+          "no disk staging before the retention decision");
+    binradar_cache_feedback_drop(&manager);
+    CHECK(!g_file_test(directory, G_FILE_TEST_EXISTS) &&
+              ftello(manager.evidence_file) == baseline_end,
+          "discarded capture has neither files nor evidence");
+    CHECK(binradar_cache_feedback_write(&manager, iteration, 0, branches, NULL) &&
+              !binradar_cache_commit(&manager) &&
+              ftello(manager.evidence_file) == baseline_end,
+          "retained capture cannot commit when its directory disappeared");
+    CHECK(g_mkdir(directory, 0700) == 0, "restore the private destination");
+    manager.cache_capture_overflow = true;
+    CHECK(!binradar_cache_feedback_write(&manager, iteration, 0, branches, NULL),
+          "overflow rejects even a valid-looking prefix");
+    manager.cache_capture_overflow = false;
+    char *snapshot = g_build_filename(
+        directory, "iteration-00000002-patch-00000000.brch", NULL);
+    char *sidecar = g_build_filename(
+        directory, "iteration-00000002-patch-00000000.sbsv", NULL);
+    CHECK(symlink("absent", sidecar) == 0 &&
+              binradar_cache_feedback_write(&manager, iteration, 0, branches, NULL) &&
+              !binradar_cache_commit(&manager) &&
+              !g_file_test(snapshot, G_FILE_TEST_EXISTS) &&
+              g_file_test(sidecar, G_FILE_TEST_IS_SYMLINK) &&
+              fseeko(manager.evidence_file, 0, SEEK_END) == 0 &&
+              ftello(manager.evidence_file) == baseline_end,
+          "second-file collision preserves the destination and rolls back bytes and frame");
+    unlink(sidecar);
+    SnapshotMutationWrite write = {
+        .kind = SNAPSHOT_MUTATION_BYTES, .addr = 0x4000, .size = 1, .value = {0xab},
+    };
+    const BinradarMutationFeedbackView view = { .writes = &write, .write_count = 1 };
+    CHECK(binradar_cache_feedback_write(&manager, iteration, 0, branches, &view),
+          "retained capture owns its mutation metadata");
+    write.value[0] = 0xcd;
+    if (branches) g_array_free(branches, TRUE);
+    char *contents = NULL, *metadata = NULL;
+    gsize size = 0;
+    CHECK(binradar_cache_commit(&manager) &&
+              g_file_get_contents(snapshot, &contents, &size, NULL) &&
+              size == sizeof(capture) && !memcmp(contents, &capture, size) &&
+              g_file_get_contents(sidecar, &metadata, NULL, NULL) &&
+              strstr(metadata, "[snapshot-count 1] [branches 0]") &&
+              strstr(metadata, "[value ab]") &&
+              ftello(manager.evidence_file) > baseline_end,
+          "published BRCH and metadata retain the real observation and original write");
+    g_free(metadata);
+    g_free(contents);
+    unlink(snapshot);
+    unlink(sidecar);
+    g_free(snapshot);
+    g_free(sidecar);
+    binradar_cache_feedback_release(&manager);
+    CHECK(rmdir(directory) == 0, "retention leaves no private staging files");
+    g_free(directory);
+    binradar_cache_clear_iteration(&manager);
+    g_free(manager.current->patch_results);
+    g_free(manager.current);
+    g_byte_array_unref(manager.cache_bytes);
+    fclose(manager.evidence_file);
+}
+
 static void test_cached_feedback_writer(void)
 {
     GError *error = NULL;
@@ -3338,14 +3453,14 @@ static void test_cached_feedback_writer(void)
      * pair. */
     {
         BinradarManager *saved_manager = binradar_manager;
-        char *staged_path;
+        char *staged_path = g_build_filename(
+            directory, "iteration-00000005-patch-00000001.brch", NULL);
         int status = 0;
         CHECK(binradar_cache_feedback_write(
                   &manager, 5, 1, branches, &mutation),
               "child-cleanup fixture stages a complete pair");
-        staged_path = g_build_filename(
-            manager.feedback_staging_dir,
-            "iteration-00000005-patch-00000001.brch", NULL);
+        binradar_cache_reset_child(&manager);
+        g_byte_array_append(manager.cache_bytes, (const uint8_t *)"next", 4);
         binradar_manager = &manager;
         pid_t pid = fork();
         if (pid == 0) {
@@ -3356,16 +3471,23 @@ static void test_cached_feedback_writer(void)
                   WIFEXITED(status) && WEXITSTATUS(status) == 1,
               "forkserver child exits through manager-aware cleanup");
         binradar_manager = saved_manager;
-        CHECK(g_file_test(staged_path, G_FILE_TEST_EXISTS),
-              "forkserver child preserves the parent's staged pair");
-        binradar_cache_feedback_drop(&manager);
-        CHECK(manager.feedback_staging_dir == NULL,
-              "parent drop removes child-preserved staging");
+        char *captured = NULL;
+        gsize size = 0;
+        CHECK(binradar_cache_feedback_publish(&manager) &&
+                  g_file_get_contents(staged_path, &captured, &size, NULL) &&
+                  size == sizeof(snapshot) && memcmp(captured, snapshot, size) == 0,
+              "child cleanup and buffer reuse preserve the parent's staged bytes");
+        g_free(captured);
+        unlink(staged_path);
         g_free(staged_path);
+        char *sidecar = g_build_filename(
+            directory, "iteration-00000005-patch-00000001.sbsv", NULL);
+        unlink(sidecar);
+        g_free(sidecar);
     }
 
     /* A second-file collision must not leave the first half of a pair in the
-     * committed directory.  This exercises rollback after the BRCH rename has
+     * committed directory.  This exercises rollback after the BRCH link has
      * already succeeded. */
     {
         char *blocked_path = g_build_filename(
@@ -3380,7 +3502,7 @@ static void test_cached_feedback_writer(void)
         CHECK(!binradar_cache_feedback_publish(&manager),
               "feedback publication reports a second-file failure");
         CHECK(!g_file_test(rolled_back_path, G_FILE_TEST_EXISTS),
-              "feedback publication rolls back the first renamed file");
+              "feedback publication rolls back the first installed file");
         CHECK(manager.feedback_staging_dir == NULL,
               "feedback failure removes the attempt staging directory");
         rmdir(blocked_path);
@@ -5758,6 +5880,14 @@ static void test_symbolic_profile_digest_is_budget_independent(void)
     s_symbolic_config.max_bytes = SNAPSHOT_SYMBOLIC_DEFAULT_MAX_BYTES;
     s_symbolic_test_deadline_expired = true;
     CHECK(symbolic_run_fixture(&fx, &coordinator, &sink) == 0 &&
+              s_symbolic_last_stats.analysis_complete &&
+              memcmp(baseline_digest, s_symbolic_last_stats.digest,
+                     sizeof(baseline_digest)) == 0,
+          "the default work/byte budgets ignore an expired wall clock");
+    reset_runtime();
+    symbolic_canonical_fixture(&fx, cell);
+    s_symbolic_config.deadline_ms = 1;
+    CHECK(symbolic_run_fixture(&fx, &coordinator, &sink) == 0 &&
               s_symbolic_last_stats.stop_reason ==
                   SNAPSHOT_SYMBOLIC_STOP_DEADLINE &&
               s_symbolic_last_stats.stop_stage ==
@@ -5766,6 +5896,7 @@ static void test_symbolic_profile_digest_is_budget_independent(void)
     CHECK(coordinator.families->len == 0,
           "deadline exhaustion publishes no family prefix");
     s_symbolic_test_deadline_expired = false;
+    s_symbolic_config.deadline_ms = SNAPSHOT_SYMBOLIC_DEFAULT_DEADLINE_MS;
 
     /* Restoring every budget must admit the same fixture with the same
      * candidate set, so the abstentions above were the guards. */
@@ -5776,7 +5907,6 @@ static void test_symbolic_profile_digest_is_budget_independent(void)
               s_symbolic_last_stats.would_submit_families == baseline_families,
           "restored budgets admit the fixture with the same candidate set");
 
-    s_symbolic_config.deadline_ms = SNAPSHOT_SYMBOLIC_DEFAULT_DEADLINE_MS;
     g_ptr_array_free(coordinator.families, TRUE);
     g_ptr_array_free(coordinator.staged, TRUE);
     symbolic_configure(SNAPSHOT_SYMBOLIC_OFF);
@@ -6469,6 +6599,7 @@ int main(void)
     test_request_metadata_real_regions();
     test_cached_request_evidence();
     test_cached_artifact_fault_oracle();
+    test_patch_zero_feedback_retention();
     test_cached_feedback_writer();
     test_symbolic_feedback_matches_applied_plan();
     test_feedback_requires_representative_child();

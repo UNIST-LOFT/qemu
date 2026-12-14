@@ -1444,6 +1444,186 @@ static void fill_access_fact(OspreyAccessFact *f, uint64_t pc,
     f->is_store = 0;
 }
 
+/* Larger than the old triangular work cutoff in both the native fact
+ * families and the class-free projection. The second merge exercises
+ * lookups against existing rows, not just an initially empty parent. */
+static void test_large_indexed_merge(void)
+{
+    enum { REGIONS = 8197, ACCESSES = 5000 };
+    reset_log();
+    OspreyConfig c = test_config();
+    c.shared_bytes = 16u << 20;
+    c.max_analysis_work = 10000000;
+    c.max_parent_facts = REGIONS + ACCESSES;
+    c.max_parent_regions = REGIONS;
+    c.max_parent_chunks = ACCESSES;
+    OspreyContext *ctx = osprey_new(&c);
+    OspreySharedRun *run = new_run(&c);
+    OspreyRegionInstance region = {
+        .region = { .kind = OSPREY_REGION_STACK_FUNCTION, .site_offset = 21 },
+        .raw_base = 0x2000, .raw_min = 0x1ff0, .raw_max = 0x2000,
+        .sample_support = 1,
+    };
+    OspreyAccessFact fact;
+    fill_access_fact(&fact, 0x400, 0, 8, 2);
+    region.instance_id = 1;
+    CHECK(osprey_table_insert_region(run, &region) == 1, "large prefix frame");
+    CHECK(osprey_table_insert_access(run, &fact) == 1, "large prefix access");
+    CHECK(osprey_shared_run_freeze_prefix(ctx, run), "large prefix freeze");
+    region.raw_min = 0x1fe0;
+    for (unsigned i = 1; i <= REGIONS; i++) {
+        region.instance_id = i;
+        CHECK(osprey_table_insert_region(run, &region) == 1, "large frame");
+    }
+    for (unsigned i = 0; i < ACCESSES; i++) {
+        fill_access_fact(&fact, 0x400, i * 8, 8, 3);
+        CHECK(osprey_table_insert_access(run, &fact) == 1, "large access");
+    }
+    for (unsigned sample = 1; sample <= 2; sample++) {
+        gint64 before = g_get_monotonic_time();
+        OspreyStatus st = osprey_parent_merge_sample(ctx, run);
+        gint64 elapsed = g_get_monotonic_time() - before;
+        printf("indexed merge: regions=%u accesses=%u sample=%u "
+               "work=%llu elapsed-us=%lld\n", REGIONS, ACCESSES, sample,
+               (unsigned long long)ctx->analysis_work_used, (long long)elapsed);
+        CHECK(st == OSPREY_OK, "dense merge fits production work budget");
+        CHECK(ctx->analysis_work_used > REGIONS + ACCESSES &&
+              ctx->analysis_work_used <= c.max_analysis_work,
+              "charged merge stays bounded");
+        CHECK(ctx->region_instances->len == REGIONS &&
+              ctx->access_facts->len == ACCESSES &&
+              ctx->logical_access_facts->len == ACCESSES,
+              "prefix duplicates do not consume projected caps");
+        if (st != OSPREY_OK) break;
+        for (guint i = 0; i < ctx->logical_access_facts->len; i++) {
+            const OspreyLogicalAccess *a = &g_array_index(
+                ctx->logical_access_facts, OspreyLogicalAccess, i);
+            CHECK(a->chunk.address.offset == i * 8 &&
+                  a->sample_support == sample &&
+                  a->dynamic_count == sample * (i == 0 ? 5 : 3),
+                  "dense projection stays sorted and counts both parts");
+        }
+        OspreyRunIter it = { .run = run, .table = OSPREY_TABLE_REGION };
+        const void *record;
+        for (guint i = 0; i < ctx->region_instances->len; i++) {
+            const OspreyRegionInstance *r = &g_array_index(
+                ctx->region_instances, OspreyRegionInstance, i);
+            CHECK(osprey_run_iter_next(&it, &record) &&
+                  osprey_region_instance_eq(r, record) &&
+                  r->sample_support == sample && r->raw_min == 0x1fe0,
+                  "dense identity keeps suffix order and merged bounds");
+        }
+    }
+    osprey_free(ctx);
+    g_free(run);
+}
+
+/* Destination image IDs participate in copy identity, independently of
+ * source identity or the numeric destination site/offset. Both roles count
+ * toward the distinct parent chunk cap, even across separate samples. */
+static void test_indexed_merge_chunk_union(void)
+{
+    reset_log();
+    OspreyConfig c = test_config();
+    c.max_parent_chunks = 2;
+    OspreyContext *ctx = osprey_new(&c);
+    OspreySharedRun *run = new_run(&c);
+    OspreyCopyFact copy = {
+        .source = { .size = 8 },
+        .destination = { .address = { .offset = 8 }, .size = 8 },
+        .sample_support = 1,
+    };
+    CHECK(osprey_table_insert_copy(run, &copy) == 1, "initial copy");
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK,
+          "both copy roles fit chunk cap");
+    OspreyCopyFact second = copy;
+    second.destination.address.region.code_image_id = 1;
+    CHECK(osprey_table_insert_copy(run, &second) == 1,
+          "same site and offset in another image");
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_LIMIT_EXCEEDED &&
+          ctx->tx_reason && !strcmp(ctx->tx_reason, "analysis-parent-chunks-cap"),
+          "distinct destination exceeds parent cap");
+    CHECK(ctx->copy_facts->len == 1 &&
+          g_array_index(ctx->copy_facts, OspreyCopyFact, 0).sample_support == 1,
+          "chunk refusal rolls back existing support and pending append");
+    ctx->config.max_parent_chunks = 3;
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK &&
+          ctx->copy_facts->len == 2 &&
+          osprey_copy_eq(&g_array_index(ctx->copy_facts, OspreyCopyFact, 0),
+                         &copy) &&
+          osprey_copy_eq(&g_array_index(ctx->copy_facts, OspreyCopyFact, 1),
+                         &second) &&
+          g_array_index(ctx->copy_facts, OspreyCopyFact, 0).sample_support == 2 &&
+          g_array_index(ctx->copy_facts, OspreyCopyFact, 1).sample_support == 1,
+          "full identity resolves collision to the correct destination");
+    osprey_free(ctx);
+    g_free(run);
+}
+
+static void test_indexed_merge_rollback(void)
+{
+    reset_log();
+    OspreyConfig c = test_config();
+    /* The transport minimum is 64 slots per table. Keep that layout for
+     * both sizes, changing only the private merge scratch allowance. */
+    c.shared_bytes = 4096;
+    OspreyContext *ctx = osprey_new(&c);
+    OspreySharedRun *run = new_run(&c);
+    OspreyAccessFact a;
+    fill_access_fact(&a, 0x100, -8, 8, 1);
+    OspreyRegionInstance r = {
+        .region = { .kind = OSPREY_REGION_HEAP_SITE, .site_offset = 5 },
+        .instance_id = 7, .raw_base = 0x8000, .raw_min = 0x8000,
+        .raw_max = 0x8008, .prov_object_id = 4, .prov_generation = 1,
+        .sample_support = 1,
+    };
+    CHECK(osprey_table_insert_access(run, &a) == 1, "rollback seed access");
+    CHECK(osprey_table_insert_region(run, &r) == 1, "rollback seed identity");
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK, "seed committed");
+    a.chunk.address.region.code_image_id = 1;
+    CHECK(osprey_table_insert_access(run, &a) == 1, "different code image");
+    r.prov_generation++;
+    CHECK(osprey_table_insert_region(run, &r) == 1, "generation reuse");
+    r.raw_base += 0x100;
+    r.raw_min += 0x100;
+    r.raw_max += 0x100;
+    CHECK(osprey_table_insert_region(run, &r) == 1, "remapped raw anchor");
+    run->total_dynamic_observations = 2;
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK, "remapped merge");
+    CHECK(ctx->region_instances->len == 3 && ctx->access_facts->len == 2 &&
+          ctx->logical_access_facts->len == 2,
+          "generation, raw anchor and image remain separate");
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK,
+          "calibrate equal-size merge work");
+    uint64_t work = ctx->analysis_work_used;
+    const OspreyAccessFact *first = &g_array_index(
+        ctx->access_facts, OspreyAccessFact, 0);
+    const OspreyLogicalAccess *logical = &g_array_index(
+        ctx->logical_access_facts, OspreyLogicalAccess, 0);
+    const OspreyRegionInstance *instance = &g_array_index(
+        ctx->region_instances, OspreyRegionInstance, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        ctx->config.max_analysis_work = i ? work : work - 1;
+        ctx->config.shared_bytes = i ? 128 : c.shared_bytes;
+        CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_LIMIT_EXCEEDED,
+              "work or workspace limit rejects entire merge");
+        CHECK(ctx->tx_reason && !strcmp(ctx->tx_reason,
+              i ? "analysis-parent-workspace-bytes" : "analysis-work-budget"),
+              "distinct work and workspace refusal");
+        CHECK(first->dynamic_count == 3 && first->sample_support == 3 &&
+              logical->dynamic_count == 3 && logical->sample_support == 3 &&
+              instance->sample_support == 3 && ctx->total_samples == 3 &&
+              ctx->total_dynamic_observations == 4,
+              "rejection preserves committed counts in all families");
+    }
+    ctx->config.shared_bytes = c.shared_bytes;
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK &&
+          ctx->analysis_work_used == work && first->sample_support == 4,
+          "exact work limit commits once after refusal");
+    osprey_free(ctx);
+    g_free(run);
+}
+
 /* The baseline sample is `prefix ∪ child-suffix`: freeze the prefix,
  * then a child suffix that re-observes one prefix fact and adds a new
  * one.  The union must commit exactly once (support 1, never 2), the
@@ -3047,6 +3227,9 @@ int main(void)
     test_entrypoint_frame_seeding();
     test_stack_resync();
     test_observed_stack_bounds();
+    test_large_indexed_merge();
+    test_indexed_merge_rollback();
+    test_indexed_merge_chunk_union();
     test_prefix_suffix_composition();
     test_child_only_sample();
     test_duplicate_dynamic_observation();
@@ -3084,7 +3267,7 @@ int main(void)
         fprintf(stderr, "%d unit test check(s) FAILED\n", failures);
         return 1;
     }
-    printf("PASS osprey_unit (56/56)\n");
+    printf("PASS osprey_unit\n");
     return 0;
 }
 
