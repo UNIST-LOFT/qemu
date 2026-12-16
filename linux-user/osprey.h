@@ -260,7 +260,8 @@ bool osprey_config_from_env(OspreyConfig *config);
 OspreyContext *osprey_new(const OspreyConfig *config);
 void osprey_free(OspreyContext *ctx);
 
-/* Size of the shared per-run fact transport (fixed layout, no pointers). */
+/* Mapping reservation, including uncommitted growth space in mutation mode.
+ * The transport has fixed-size records and no process pointers. */
 size_t osprey_shared_run_size(const OspreyConfig *config);
 void osprey_shared_run_reset(OspreySharedRun *run, uint64_t sample_id,
                              const OspreyConfig *config);

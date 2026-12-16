@@ -1914,7 +1914,10 @@ static void test_fact_cap_rejection(void)
     fill_access_fact(&f17, 0x110, 16 * 8, 8, 1);
     CHECK(osprey_table_insert_access(run, &f17) == -1, "cap rejects 17th");
     CHECK(run->overflow == 1, "fact-cap overflow sticky");
-    CHECK(run->first_dropped_kind != 0, "drop kind recorded");
+    CHECK(run->first_dropped_kind == OSPREY_TABLE_ACCESS + 1 &&
+          strstr(g_test_log, "[reason max-facts]") &&
+          strstr(g_test_log, "[needed 17] [limit 16]"),
+          "global fact exhaustion is distinct from physical capacity");
     CHECK(osprey_table_insert_access(run, &dup) == -1,
           "overflow makes later table operations terminal");
     CHECK(run->total_facts_count == 16,
@@ -1982,16 +1985,274 @@ static void test_chunk_cap_rejection(void)
     fill_access_fact(&f5, 0x104, 4 * 8, 8, 1);
     CHECK(osprey_table_insert_access(run, &f5) == -1, "5th chunk rejected");
     CHECK(run->overflow == 1, "chunk-cap overflow sticky");
-    CHECK(run->first_dropped_kind == OSPREY_TABLE_CENSUS_REGION + 1,
-          "region census recorded as dropped kind");
+    CHECK(run->first_dropped_kind == OSPREY_TABLE_CENSUS_REGION + 1 &&
+          strstr(g_test_log, "[reason chunks-per-region] [kind 9]") &&
+          strstr(g_test_log, "[needed 5] [limit 4]"),
+          "regional chunk exhaustion identifies the actual binding limit");
 
     CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_INCOMPLETE_FACTS,
           "chunk cap merge rejects fail-closed");
     CHECK(ctx->access_facts->len == 0, "chunk cap no partial merge");
     CHECK(g_reject_rows == 1, "chunk cap one reject row");
 
+    /* Replay a previously valid frozen union against a smaller count bound.
+     * A rebuild refusal must not be misattributed to the baseline child. */
+    reset_log();
+    osprey_shared_run_reset(run, 0, &c);
+    fill_two_access_facts(run);
+    CHECK(osprey_shared_run_freeze_prefix(ctx, run), "freeze before census refusal");
+    ctx->config.max_chunks_per_region = run->max_chunks_cfg = 1;
+    osprey_shared_run_prepare(ctx, run, 1);
+    CHECK(run->overflow && strstr(g_test_log, "[phase census-rebuild] [reason chunks-per-region]") &&
+          osprey_parent_merge_sample(ctx, run) == OSPREY_INCOMPLETE_FACTS && !ctx->total_samples,
+          "rebuild refusal stays distinct and cannot commit a prefix");
+
     osprey_free(ctx);
     g_free(run);
+}
+
+/* Compare independent limits on the same input. No guest, provider or
+ * inference benchmark: the records exercise only baseline transport. */
+static void test_mutation_capacity(void)
+{
+    const char *vars[] = { "BINRADAR_OSPREY_ANALYSIS_MODE", "BINRADAR_OSPREY_SHARED_MB",
+        "BINRADAR_OSPREY_MAX_CHUNKS_PER_REGION", "BINRADAR_OSPREY_MAX_PARENT_REGIONS",
+        "BINRADAR_OSPREY_MAX_FACTS", "BINRADAR_OSPREY_MAX_ANALYSIS_WORK" };
+    char *saved[G_N_ELEMENTS(vars)];
+    for (unsigned i = 0; i < G_N_ELEMENTS(vars); i++) {
+        saved[i] = g_strdup(g_getenv(vars[i]));
+        g_unsetenv(vars[i]);
+    }
+    OspreyConfig tuned, limited, full;
+    CHECK(osprey_config_from_env(&tuned), "environment mutation configuration");
+    g_setenv(vars[0], "full", TRUE);
+    CHECK(osprey_config_from_env(&full), "environment research configuration");
+    g_setenv(vars[0], "mutation", TRUE);
+    g_setenv(vars[1], "64", TRUE);
+    g_setenv(vars[2], "8192", TRUE);
+    g_setenv(vars[3], "65536", TRUE);
+    g_setenv(vars[4], "262144", TRUE);
+    g_setenv(vars[5], "10000000", TRUE);
+    CHECK(osprey_config_from_env(&limited), "explicit bounded mutation configuration");
+    for (unsigned i = 0; i < G_N_ELEMENTS(vars); i++) {
+        if (saved[i]) g_setenv(vars[i], saved[i], TRUE);
+        else g_unsetenv(vars[i]);
+        g_free(saved[i]);
+    }
+    CHECK(osprey_shared_run_size(&full) == osprey_shared_run_size(&limited) &&
+          full.max_chunks_per_region == limited.max_chunks_per_region &&
+          full.max_parent_regions == limited.max_parent_regions,
+          "the original research budget is independently reproducible");
+    /* Repeated prefix/suffix observations must produce identical canonical
+     * rows despite the different hash modulus and table occupancy. */
+    char *reference = NULL;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        OspreyConfig c = pass ? tuned : limited;
+        c.enabled = true;
+        char *path = NULL, *dump = NULL;
+        int fd = g_file_open_tmp("osprey-capacity-XXXXXX", &path, NULL);
+        CHECK(fd >= 0, "temporary canonical dump");
+        if (fd < 0) return;
+        close(fd);
+        g_strlcpy(c.dump_file, path, sizeof(c.dump_file));
+        OspreyContext *ctx = osprey_new(&c);
+        OspreySharedRun *run = new_run(&c);
+        fill_two_access_facts(run);
+        CHECK(osprey_shared_run_freeze_prefix(ctx, run), "freeze comparison prefix");
+        osprey_shared_run_prepare(ctx, run, 1);
+        fill_two_access_facts(run);
+        CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK &&
+              g_file_get_contents(path, &dump, NULL, NULL) && dump && strstr(dump, "access "),
+              "complete canonical comparison sample");
+        if (!pass) reference = dump;
+        else {
+            CHECK(reference && dump && !strcmp(reference, dump), "canonical facts survive resizing");
+            g_free(dump);
+        }
+        g_free(run);
+        osprey_free(ctx);
+        unlink(path);
+        g_free(path);
+    }
+    g_free(reference);
+    enum { CHUNKS = 16384, REGIONS = 70000 };
+    enum { OLD, CHUNKS_ONLY, ARENA_ONLY, OLD_PARENT, DEFAULTS, LARGER_ARENA };
+    for (unsigned scenario = OLD; scenario <= LARGER_ARENA; scenario++) {
+        OspreyConfig c = tuned;
+        c.enabled = true;
+        c.dump_file[0] = 0;
+        if (scenario == OLD || scenario == CHUNKS_ONLY) c.shared_bytes = limited.shared_bytes;
+        if (scenario == OLD || scenario == ARENA_ONLY) c.max_chunks_per_region = limited.max_chunks_per_region;
+        if (scenario <= OLD_PARENT) c.max_parent_regions = limited.max_parent_regions;
+        if (scenario == LARGER_ARENA) c.shared_bytes = 128u << 20;
+        reset_log();
+        OspreyContext *ctx = osprey_new(&c);
+        OspreySharedRun *run = new_run(&c);
+        CHECK(osprey_shared_run_size(&c) <= c.shared_bytes + sizeof(*run),
+              "weighted layout stays inside the explicit storage budget");
+        OspreyAccessFact fact;
+        fill_access_fact(&fact, 0x400, 0, 8, 1);
+        CHECK(osprey_table_insert_access(run, &fact) == 1 &&
+              osprey_shared_run_freeze_prefix(ctx, run), "freeze one access");
+        osprey_shared_run_prepare(ctx, run, 1);
+        for (unsigned i = 0; i < CHUNKS; i++) {
+            fact.chunk.address.offset = i * 8;
+            if (osprey_table_insert_access(run, &fact) < 0) break;
+        }
+        OspreyRegionInstance row = {
+            .region = { .kind = OSPREY_REGION_STACK_FUNCTION, .site_offset = 8 },
+            .raw_base = 0x4000, .raw_min = 0x3ff0, .raw_max = 0x4000, .sample_support = 1,
+        };
+        for (unsigned i = 1; i <= REGIONS && !run->overflow; i++) {
+            row.instance_id = i;
+            if (osprey_table_insert_region(run, &row) < 0) break;
+        }
+        gint64 started = g_get_monotonic_time();
+        OspreyStatus status = osprey_parent_merge_sample(ctx, run);
+        printf("shared transport: arena=%" PRIu64 " chunks/region=%" PRIu64
+               " parent-regions=%" PRIu64 " access=%u/%u region=%u/%u first-kind=%u status=%d work=%" PRIu64 " merge-us=%" PRId64 "\n",
+               c.shared_bytes, c.max_chunks_per_region, c.max_parent_regions,
+               run->access_used, run->access_cap, run->region_used, run->region_cap,
+               run->first_dropped_kind, status, ctx->analysis_work_used,
+               (int64_t)(g_get_monotonic_time() - started));
+        if (scenario == OLD || scenario == ARENA_ONLY) {
+            CHECK(status == OSPREY_INCOMPLETE_FACTS &&
+                  strstr(g_test_log, "[phase suffix] [reason chunks-per-region] [kind 9]"),
+                  "arena growth alone cannot bypass the chunk limit");
+        } else if (scenario == CHUNKS_ONLY) {
+            CHECK(status == OSPREY_INCOMPLETE_FACTS &&
+                  strstr(g_test_log, "[phase suffix] [reason table-capacity] [kind 7]"),
+                  "relaxing chunk count alone cannot bypass table capacity");
+        } else if (scenario == OLD_PARENT) {
+            CHECK(status == OSPREY_LIMIT_EXCEEDED && ctx->tx_reason &&
+                  !strcmp(ctx->tx_reason, "analysis-parent-regions-cap"),
+                  "larger shared table cannot bypass parent cap");
+        } else {
+            CHECK(status == OSPREY_OK && ctx->region_instances->len == REGIONS &&
+                  ctx->access_facts->len == CHUNKS && run->total_facts_count == REGIONS + CHUNKS &&
+                  run->census_chunk_used == CHUNKS && ctx->total_samples == 1 &&
+                  strstr(g_test_log, "[peak-chunks 16384]") &&
+                  strstr(g_test_log, "[table region] [prefix 0] [used 70000]"),
+                  "weighted baseline retains all identities and deduplicates the prefix");
+            CHECK(osprey_analyze(ctx) == OSPREY_OK && osprey_mutation_model(ctx) != NULL,
+                  "complete sample is available to the compact consumer");
+        }
+        if (scenario < DEFAULTS) {
+            CHECK(!ctx->total_samples && !ctx->region_instances->len && !ctx->access_facts->len &&
+                  !osprey_mutation_model(ctx), "incomplete sample publishes no facts or model");
+        }
+        g_free(run);
+        osprey_free(ctx);
+    }
+}
+
+/* Exercise an actual attached sink. Grow after freeze so rows on both
+ * sides of the relocated tables, including the frozen peer, must survive. */
+static void test_shared_growth(void)
+{
+    reset_log();
+    OspreyConfig c = test_config();
+    c.analysis_mode = OSPREY_ANALYSIS_MODE_MUTATION;
+    c.shared_bytes = 128u << 20;
+    c.max_chunks_per_region = 200000;
+    OspreyContext *ctx = osprey_new(&c);
+    OspreySharedRun *run = new_run(&c);
+    osprey_child_use_shared_run(ctx, run);
+    const uint32_t initial = run->access_cap;
+    const size_t seed = osprey_run_active_size(run);
+    OspreyAccessFact fact;
+    fill_access_fact(&fact, 0x400, 0, 8, 1);
+    OspreyRegionInstance region = {
+        .region = { .kind = OSPREY_REGION_STACK_FUNCTION, .site_offset = 23 },
+        .instance_id = 10, .raw_base = 0x2000, .raw_min = 0x1ff0, .raw_max = 0x2000,
+        .sample_support = 1,
+    };
+    CHECK(osprey_table_insert_access(run, &fact) == 1 &&
+          osprey_table_insert_region(run, &region) == 1 &&
+          osprey_shared_run_freeze_prefix(ctx, run), "freeze before layout growth");
+    osprey_shared_run_prepare(ctx, run, 1);
+    region.raw_min = 0x1fe0;
+    CHECK(osprey_table_insert_region(run, &region) == 1, "suffix extends frozen instance");
+    for (uint32_t i = 1; i <= initial; i++) {
+        fact.chunk.address.offset = i * 8;
+        if (osprey_table_insert_access(run, &fact) != 1) {
+            CHECK(false, "all fresh observations fit the grown arena");
+            break;
+        }
+    }
+    fact.chunk.address.offset = 0;
+    CHECK(osprey_table_insert_access(run, &fact) == 1 &&
+          osprey_table_insert_access(run, &fact) == 0 && run->access_cap > initial &&
+          run->total_facts_count == initial + 2 && run->census_chunk_used == initial + 1 &&
+          run->census_region_used == 1, "relocation keeps duplicate and census identity");
+    CHECK(osprey_run_active_size(run) > seed && osprey_run_active_size(run) <= c.shared_bytes &&
+          osprey_parent_merge_sample(ctx, run) == OSPREY_OK &&
+          ctx->access_facts->len == initial + 1 && ctx->region_instances->len == 1 &&
+          g_array_index(ctx->region_instances, OspreyRegionInstance, 0).raw_min == 0x1fe0,
+          "grown tables and intervening records commit exactly once");
+    uint32_t cap = run->access_cap;
+    run->access_cap--;
+    CHECK(!osprey_shared_run_layout_valid(&c, run), "reject fabricated non-step capacity");
+    run->access_cap = cap;
+    OspreyConfig small = c;
+    small.shared_bytes = 81u << 20;
+    CHECK(!osprey_shared_run_layout_valid(&small, run), "legal step cannot exceed parent mapping");
+    osprey_shared_run_prepare(ctx, run, 2);
+    CHECK(run->access_used == 0 && run->region_used == 0 && run->census_chunk_used == 1 &&
+          run->total_facts_count == 2 && osprey_table_insert_access(run, &fact) == 1 &&
+          run->total_facts_count == 2 && osprey_parent_merge_sample(ctx, run) == OSPREY_OK,
+          "next sample restores only the frozen prefix at its new offsets");
+    CHECK(ctx->logical_access_facts->len &&
+          g_array_index(ctx->logical_access_facts, OspreyLogicalAccess, 0).dynamic_count == 5 &&
+          g_array_index(ctx->logical_access_facts, OspreyLogicalAccess, 0).sample_support == 2,
+          "rehash neither replays updates nor loses dynamic counts");
+    osprey_free(ctx);
+    g_free(run);
+}
+
+/* All rows collide in one non-power-of-two table. The old increasing
+ * stride revisited slots and rejected valid records while space remained. */
+static void test_shared_collision_capacity(void)
+{
+    OspreyConfig c = test_config();
+    c.shared_bytes = 16 * 75 * sizeof(OspreyRegionInstance);
+    OspreyContext *ctx = osprey_new(&c);
+    OspreySharedRun *run = new_run(&c);
+    OspreyRegionInstance row = {
+        .region = { .kind = OSPREY_REGION_STACK_FUNCTION, .site_offset = 8 },
+        .raw_base = 0x4000, .raw_min = 0x3ff0, .raw_max = 0x4000,
+        .sample_support = 1,
+    };
+    reset_log();
+    for (unsigned n = 0; n < run->region_cap; n++) {
+        do { row.instance_id++; } while (osprey_region_instance_hash(&row) % run->region_cap != 0);
+        CHECK(osprey_table_insert_region(run, &row) == 1, "colliding instance fits until last slot");
+    }
+    CHECK(run->region_used == run->region_cap && !run->overflow,
+          "every region slot is reachable");
+    CHECK(osprey_table_insert_region(run, &row) == 0, "duplicate accepted in full table");
+    CHECK(osprey_shared_run_freeze_prefix(ctx, run), "freeze fully occupied prefix");
+    CHECK(osprey_table_insert_region(run, &row) == 1 && run->total_facts_count == run->region_cap,
+          "prefix lookup reaches last colliding row");
+    CHECK(osprey_parent_merge_sample(ctx, run) == OSPREY_OK &&
+          ctx->region_instances->len == run->region_cap, "full table union commits exactly once");
+    osprey_shared_run_reset(run, 0, &c);
+    for (unsigned i = 1; i <= run->region_cap; i++) {
+        row.instance_id = i;
+        CHECK(osprey_table_insert_region(run, &row) == 1, "fill region table");
+    }
+    row.instance_id++;
+    CHECK(osprey_table_insert_region(run, &row) == -1 &&
+          strstr(g_test_log, "[phase prefix] [reason table-capacity] [kind 7]"),
+          "first physical overflow reports table, not regional chunk limit");
+    uint64_t dropped = run->first_dropped_hash;
+    CHECK(osprey_shared_run_freeze_prefix(ctx, run), "freeze rejected prefix for diagnostics");
+    osprey_shared_run_prepare(ctx, run, 1);
+    CHECK(osprey_table_insert_region(run, &row) == -1 && run->first_dropped_hash == dropped &&
+          osprey_parent_merge_sample(ctx, run) == OSPREY_INCOMPLETE_FACTS && ctx->total_samples == 1,
+          "first refusal survives reset without committing a partial sample");
+    g_free(run);
+    osprey_free(ctx);
 }
 
 /* Mutation iterations never merge: after a baseline sample, a later
@@ -3236,6 +3497,9 @@ int main(void)
     test_counter_saturation();
     test_fact_cap_rejection();
     test_chunk_cap_rejection();
+    test_shared_collision_capacity();
+    test_shared_growth();
+    test_mutation_capacity();
     test_mutation_run_isolated();
     test_pre_sample_fatal();
     test_allocator_fact_success_boundary();

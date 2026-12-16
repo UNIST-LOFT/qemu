@@ -49,6 +49,13 @@ static const char *g_pre_sample_reason;
 /* ------------------------------------------------------------------ */
 
 #define OSPREY_DEFAULT_SHARED_MB 64u
+/* Mutation mode reserves extra bytes for instance and access records only. */
+#define OSPREY_MUTATION_HEADROOM_MB 16u
+#define OSPREY_MUTATION_SHARED_MB 256u
+#define OSPREY_MUTATION_MAX_FACTS 1048576u
+#define OSPREY_MUTATION_CHUNKS_PER_REGION 1048576u
+#define OSPREY_MUTATION_PARENT_REGIONS 524288u
+#define OSPREY_MUTATION_ANALYSIS_WORK 40000000ULL
 #define OSPREY_DEFAULT_MAX_FACTS 262144u
 #define OSPREY_DEFAULT_MAX_CHUNKS_PER_REGION 8192u
 #define OSPREY_DEFAULT_MAX_CANDIDATES_PER_KIND_REGION 4096u
@@ -157,6 +164,14 @@ bool osprey_config_from_env(OspreyConfig *config) {
                     v);
             return false;
         }
+    }
+
+    if (config->analysis_mode == OSPREY_ANALYSIS_MODE_MUTATION) {
+        config->shared_bytes = OSPREY_MUTATION_SHARED_MB * 1024u * 1024u;
+        config->max_facts = OSPREY_MUTATION_MAX_FACTS;
+        config->max_chunks_per_region = OSPREY_MUTATION_CHUNKS_PER_REGION;
+        config->max_parent_regions = OSPREY_MUTATION_PARENT_REGIONS;
+        config->max_analysis_work = OSPREY_MUTATION_ANALYSIS_WORK;
     }
 
     uint64_t tmp = 0;
@@ -463,17 +478,28 @@ static size_t table_record_align(int table) {
     }
 }
 
-/* Primary tables: the per-child (suffix) family.  The shared run also
- * carries a frozen prefix family (same capacities) and two census
- * tables; see osprey_run_layout. */
+/* Mutation mode starts with at most 80 MiB: the first 64 MiB evenly
+ * split, then 3/8 each for the two region tables and 1/8 each for access.
+ * The rest is untouched until a particular family needs it. */
+static uint64_t table_budget(const OspreyConfig *config, int table)
+{
+    const uint64_t base = OSPREY_DEFAULT_SHARED_MB * 1024u * 1024u;
+    const uint64_t extra = OSPREY_MUTATION_HEADROOM_MB * 1024u * 1024u;
+    uint64_t bytes = config->shared_bytes;
+    uint64_t bonus = 0;
+    if (config->analysis_mode == OSPREY_ANALYSIS_MODE_MUTATION && bytes > base) {
+        uint64_t reserve = MIN(bytes - base, extra);
+        bytes = base;
+        if (table == OSPREY_TABLE_REGION) bonus = 3 * reserve / 8;
+        if (table == OSPREY_TABLE_ACCESS) bonus = reserve / 8;
+    }
+    return bytes / (OSPREY_TABLE_COUNT + OSPREY_PREFIX_TABLE_COUNT) + bonus;
+}
 
-/* Table capacities per family are equal; one capacity value per
- * primary/census table is stored in the run header. */
 static uint32_t cap_for_table(const OspreyConfig *config, int table,
                               uint64_t *bytes) {
     size_t record = table_record_size(table);
-    uint64_t per_table = config->shared_bytes /
-        (OSPREY_TABLE_COUNT + OSPREY_PREFIX_TABLE_COUNT);
+    uint64_t per_table = table_budget(config, table);
     uint64_t by_records = per_table / record;
     uint64_t by_facts = config->max_facts;
     uint64_t cap = by_records < by_facts ? by_records : by_facts;
@@ -492,8 +518,7 @@ static uint32_t cap_for_table(const OspreyConfig *config, int table,
 static uint32_t census_cap_for_table(const OspreyConfig *config, int table,
                                      uint64_t *bytes) {
     size_t record = table_record_size(table);
-    uint64_t per_table = config->shared_bytes /
-        (OSPREY_TABLE_COUNT + OSPREY_PREFIX_TABLE_COUNT);
+    uint64_t per_table = table_budget(config, table);
     uint64_t by_records = per_table / record;
     /* One fact can name two chunks (F03 copy), so either census may need
      * up to twice the fact count.  The byte budget remains authoritative. */
@@ -550,30 +575,26 @@ static size_t osprey_run_layout(const OspreyConfig *config,
     return off;
 }
 
+size_t osprey_growth_limit(const OspreyConfig *config)
+{
+    const uint64_t seed = (OSPREY_DEFAULT_SHARED_MB + OSPREY_MUTATION_HEADROOM_MB)
+                          * 1024u * 1024u;
+    return config->analysis_mode == OSPREY_ANALYSIS_MODE_MUTATION &&
+           config->shared_bytes > seed ? config->shared_bytes : 0;
+}
+
 size_t osprey_shared_run_size(const OspreyConfig *config) {
     uint32_t caps[OSPREY_TABLE_COUNT];
     size_t offs[OSPREY_LAYOUT_SLOTS];
-    return osprey_run_layout(config, caps, offs);
+    size_t limit = osprey_growth_limit(config);
+    return limit ? limit : osprey_run_layout(config, caps, offs);
 }
 
-bool osprey_shared_run_layout_valid(const OspreyConfig *config,
-                                    const OspreySharedRun *run) {
-    if (config == NULL || run == NULL) return false;
-    uint32_t caps[OSPREY_TABLE_COUNT];
-    size_t offs[OSPREY_LAYOUT_SLOTS];
-    osprey_run_layout(config, caps, offs);
-    return run->access_cap == caps[OSPREY_TABLE_ACCESS] &&
-           run->base_cap == caps[OSPREY_TABLE_BASE] &&
-           run->copy_cap == caps[OSPREY_TABLE_COPY] &&
-           run->points_cap == caps[OSPREY_TABLE_POINTS] &&
-           run->alloc_cap == caps[OSPREY_TABLE_ALLOC] &&
-           run->mayarray_cap == caps[OSPREY_TABLE_MAYARR] &&
-           run->region_cap == caps[OSPREY_TABLE_REGION] &&
-           run->census_chunk_cap == caps[OSPREY_TABLE_CENSUS_CHUNK] &&
-           run->census_region_cap == caps[OSPREY_TABLE_CENSUS_REGION] &&
-           run->max_facts_cfg == config->max_facts &&
-           run->max_chunks_cfg == config->max_chunks_per_region &&
-           run->prefix_frozen <= 1;
+uint32_t osprey_next_table_cap(uint64_t max_facts, int table, uint32_t cap)
+{
+    uint64_t limit = MIN(max_facts, (uint64_t)UINT32_MAX - 1);
+    if (table >= OSPREY_TABLE_PRIMARY_COUNT) limit *= 2;
+    return MIN(MIN(limit, 2ull * cap), UINT32_MAX - 1ull);
 }
 
 /* Capacity of any table family (primary, prefix, census) from the run
@@ -628,6 +649,44 @@ static size_t run_table_offset(const OspreySharedRun *run, int table) {
         off += (size_t)table_cap_of_run(run, t) * table_record_size(t);
     }
     return off;
+}
+
+size_t osprey_run_active_size(const OspreySharedRun *run)
+{
+    return run_table_offset(run, OSPREY_TABLE_CENSUS_REGION) +
+           (size_t)run->census_region_cap * sizeof(OspreyCensusRegion);
+}
+
+bool osprey_shared_run_layout_valid(const OspreyConfig *config,
+                                    const OspreySharedRun *run)
+{
+    if (!config || !run || run->version != OSPREY_SHARED_VERSION ||
+        run->max_facts_cfg != config->max_facts ||
+        run->max_chunks_cfg != config->max_chunks_per_region ||
+        run->prefix_frozen > 1) return false;
+    uint32_t caps[OSPREY_TABLE_COUNT];
+    size_t offsets[OSPREY_LAYOUT_SLOTS];
+    uint64_t total = osprey_run_layout(config, caps, offsets);
+    /* The shared header is not mapping authority. Reconstruct every legal
+     * growth step using only the configured limits and fixed record sizes.
+     * A clipped final step (max_facts) need not be a power of two. */
+    for (int t = 0; t < OSPREY_TABLE_COUNT; t++) {
+        uint32_t actual = table_cap_of_run(run, t);
+        if (actual == caps[t]) continue;
+        if (!osprey_growth_limit(config)) return false;
+        uint32_t allowed = caps[t];
+        while (allowed < actual) {
+            uint32_t next = osprey_next_table_cap(config->max_facts, t, allowed);
+            if (next <= allowed) return false;
+            allowed = next;
+        }
+        if (allowed != actual) return false;
+        uint64_t count = (uint64_t)(allowed - caps[t]);
+        if (t < OSPREY_TABLE_PRIMARY_COUNT) count *= 2;
+        total += count * table_record_size(t);
+        if (total > config->shared_bytes) return false;
+    }
+    return true;
 }
 
 uint8_t *osprey_run_table(OspreySharedRun *run, int table) {
@@ -737,6 +796,15 @@ bool osprey_shared_run_freeze_prefix(OspreyContext *ctx,
      * prefix dynamic total first. */
     run->total_dynamic_prefix = run->total_dynamic_observations;
     run->total_dynamic_observations = 0;
+    /* The parent just copied each table verbatim. Move the counters with
+     * it; merge still independently validates both physical populations. */
+    run->prefix_access_used = run->access_used;
+    run->prefix_base_used = run->base_used;
+    run->prefix_copy_used = run->copy_used;
+    run->prefix_points_used = run->points_used;
+    run->prefix_alloc_used = run->alloc_used;
+    run->prefix_mayarray_used = run->mayarray_used;
+    run->prefix_region_used = run->region_used;
     run->access_used = 0;
     run->base_used = 0;
     run->copy_used = 0;
@@ -745,20 +813,6 @@ bool osprey_shared_run_freeze_prefix(OspreyContext *ctx,
     run->mayarray_used = 0;
     run->region_used = 0;
     run->prefix_frozen = 1;
-    run->prefix_access_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_ACCESS);
-    run->prefix_base_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_BASE);
-    run->prefix_copy_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_COPY);
-    run->prefix_points_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_POINTS);
-    run->prefix_alloc_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_ALLOC);
-    run->prefix_mayarray_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_MAYARR);
-    run->prefix_region_used = osprey_run_prefix_used(
-        run, OSPREY_TABLE_PREFIX_REGION);
     run->prefix_facts_count = prefix_count;
     run->prefix_overflow = run->overflow;
     run->prefix_bad_region = run->bad_region;
@@ -815,14 +869,11 @@ void osprey_shared_run_prepare(OspreyContext *ctx, OspreySharedRun *run,
      * prefix so this sample's census is exactly `prefix ∪ (empty
      * suffix)`; the child's suffix inserts then extend the union. */
     osprey_census_rebuild_from_prefix(run);
-    /* Zero the suffix family storage only (from the end of the header
-     * to the start of the prefix family). */
-    uint32_t caps[OSPREY_TABLE_COUNT];
-    size_t offs[OSPREY_LAYOUT_SLOTS];
-    osprey_run_layout(&ctx->config, caps, offs);
-    size_t primary_bytes = offs[OSPREY_TABLE_PREFIX_ACCESS] -
-                           offs[OSPREY_TABLE_ACCESS];
-    memset((uint8_t *)run + offs[OSPREY_TABLE_ACCESS], 0, primary_bytes);
+    /* A prior complete sample may have grown either family. Clear the
+     * current suffix, not the seed layout or the uncommitted reserve. */
+    uint8_t *first = osprey_run_table(run, OSPREY_TABLE_ACCESS);
+    uint8_t *prefix = osprey_run_table(run, OSPREY_TABLE_PREFIX_ACCESS);
+    memset(first, 0, prefix - first);
 }
 
 /* Rebuild the per-sample census tables from the frozen prefix family.
@@ -840,8 +891,9 @@ void osprey_census_rebuild_from_prefix(OspreySharedRun *run) {
     run->census_chunk_used = 0;
     run->census_region_used = 0;
 
-    /* Re-insert the prefix chunks.  These are the same facts the census
-     * was built from, so no limit can be exceeded by the rebuild. */
+    /* A prefix refusal is sticky; scanning its partial population cannot
+     * recover a sample. Otherwise rebuild the exact distinct-chunk union. */
+    if (run->overflow) return;
     OspreyRunIter it;
     const void *rec;
     const int tables[4] = {
@@ -870,17 +922,7 @@ void osprey_census_rebuild_from_prefix(OspreySharedRun *run) {
                 n = 1;
             }
             for (int c = 0; c < n; c++) {
-                OspreyCensusChunk cc;
-                memset(&cc, 0, sizeof(cc));
-                cc.chunk = *chunks[c];
-                int rc = osprey_table_insert_census_chunk(run, &cc);
-                if (rc == 1) {
-                    OspreyCensusRegion cr;
-                    memset(&cr, 0, sizeof(cr));
-                    cr.region = chunks[c]->address.region;
-                    cr.chunk_count = 1;
-                    osprey_table_insert_census_region(run, &cr);
-                }
+                if (osprey_census_insert_chunk(run, chunks[c], true) < 0) return;
             }
         }
     }

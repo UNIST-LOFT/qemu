@@ -502,9 +502,9 @@ struct OspreySharedRun {
     uint32_t first_dropped_kind; /* fact kind of first dropped record */
     uint64_t first_dropped_hash; /* hash of the first dropped record */
 
-    /* Open-addressed fact tables. Capacities are derived from config at
-     * reset time; a capacity of 0 disables the table.  Each capacity
-     * applies to both the prefix and the suffix family. */
+    /* Open-addressed fact tables. Seed capacities derive from config;
+     * attached mutation runs may grow within the parent-reserved mapping.
+     * Each capacity applies to both the prefix and the suffix family. */
     uint32_t access_cap;
     uint32_t access_used;
     uint32_t base_cap;
@@ -628,11 +628,18 @@ uint64_t osprey_region_instance_hash(const OspreyRegionInstance *f);
 bool osprey_region_instance_eq(const OspreyRegionInstance *a,
                                const OspreyRegionInstance *b);
 
-/* Shared-run storage accessor (osprey.c). */
+/* Shared-run storage accessor (osprey.c). Never retain a table pointer
+ * across an insertion: growth can move other families as well. */
 uint8_t *osprey_run_table(OspreySharedRun *run, int table);
 
-/* Validate that a shared-run header describes exactly the layout derived
- * from the active configuration before any table offset is trusted. */
+/* Size of the current layout, not the mapping reservation. Use only with
+ * trusted or independently validated capacities. */
+size_t osprey_run_active_size(const OspreySharedRun *run);
+size_t osprey_growth_limit(const OspreyConfig *config);
+uint32_t osprey_next_table_cap(uint64_t max_facts, int table, uint32_t cap);
+
+/* Validate the seed layout or a bounded sequence of permitted growth steps
+ * before any offset in a child-supplied header is trusted. */
 bool osprey_shared_run_layout_valid(const OspreyConfig *config,
                                     const OspreySharedRun *run);
 
@@ -663,7 +670,7 @@ OspreyContext *osprey_ctx_ref(void);
 void osprey_ctx_ref_set(OspreyContext *ctx);
 
 /* Open-addressing table helpers (osprey-facts.c).  Returns 1 on insert
- * or 0 on duplicate update; sets *dropped when the table is full. */
+ * or 0 on duplicate update; -1 on sticky sample rejection. */
 int osprey_table_insert_access(OspreySharedRun *run, const OspreyAccessFact *f);
 int osprey_table_insert_base(OspreySharedRun *run, const OspreyBaseFact *f);
 int osprey_table_insert_copy(OspreySharedRun *run, const OspreyCopyFact *f);
@@ -672,13 +679,10 @@ int osprey_table_insert_alloc(OspreySharedRun *run, const OspreyMallocFact *f);
 int osprey_table_insert_mayarray(OspreySharedRun *run, const OspreyMayArrayFact *f);
 int osprey_table_insert_region(OspreySharedRun *run,
                                const OspreyRegionInstance *f);
-/* Stage 2.1 census inserts: count unique chunks/regions per sample.
- * Returns 1 on new record, 0 on duplicate, -1 on limit exhausted
- * (sets run->overflow). */
-int osprey_table_insert_census_chunk(OspreySharedRun *run,
-                                     const OspreyCensusChunk *f);
-int osprey_table_insert_census_region(OspreySharedRun *run,
-                                      const OspreyCensusRegion *f);
+/* Charge each distinct chunk and its canonical region exactly once, both
+ * during collection and when restoring the frozen prefix. */
+int osprey_census_insert_chunk(OspreySharedRun *run, const OspreyChunk *chunk,
+                               bool rebuilding);
 
 /* Iteration (parent side).  table == OSPREY_TABLE_* primary tables;
  * the prefix family of a primary table is iterated with

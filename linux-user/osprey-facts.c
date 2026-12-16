@@ -32,6 +32,8 @@ static void origin_invalidate_reg(CPUArchState *env, int reg);
 /* Per-sample shared sink and its insert mutex (used by the store/copy
  * hooks above and the allocation-instance section below). */
 static OspreySharedRun *g_shared_run = NULL;
+/* Private mapping authority, never inferred from child-writable counts. */
+static size_t g_shared_limit;
 static QemuMutex g_shared_mutex;
 static bool g_shared_mutex_init = false;
 
@@ -268,7 +270,7 @@ bool osprey_mayarray_eq(const OspreyMayArrayFact *a,
 
 typedef uint64_t (*HashFn)(const void *);
 typedef bool (*VerifyFn)(const void *, const void *);
-typedef int (*UpdateFn)(void *dst, const void *src); /* <0 = limit */
+typedef void (*UpdateFn)(void *dst, const void *src);
 
 /* Per-record updaters (support merge on duplicate).  sample_support is
  * Boolean within one committed sample: a duplicate dynamic observation
@@ -284,16 +286,15 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     return a + b;
 }
 
-static int update_access_fact(void *dst, const void *src) {
+static void update_access_fact(void *dst, const void *src) {
     OspreyAccessFact *d = dst;
     const OspreyAccessFact *s = src;
     d->dynamic_count = sat_add_u32(d->dynamic_count, s->dynamic_count);
     if (s->sample_support != 0 && d->sample_support == 0) {
         d->sample_support = 1;
     }
-    return 0;
 }
-static int update_base_fact(void *dst, const void *src) {
+static void update_base_fact(void *dst, const void *src) {
     OspreyBaseFact *d = dst;
     const OspreyBaseFact *s = src;
     if (s->sample_support != 0 && d->sample_support == 0) {
@@ -306,17 +307,15 @@ static int update_base_fact(void *dst, const void *src) {
     if (s->producer_pc < d->producer_pc) {
         d->producer_pc = s->producer_pc;
     }
-    return 0;
 }
-static int update_copy_fact(void *dst, const void *src) {
+static void update_copy_fact(void *dst, const void *src) {
     OspreyCopyFact *d = dst;
     const OspreyCopyFact *s = src;
     if (s->sample_support != 0 && d->sample_support == 0) {
         d->sample_support = 1;
     }
-    return 0;
 }
-static int update_points_fact(void *dst, const void *src) {
+static void update_points_fact(void *dst, const void *src) {
     OspreyPointsToFact *d = dst;
     const OspreyPointsToFact *s = src;
     d->weak_numeric_evidence = sat_add_u32(d->weak_numeric_evidence,
@@ -324,28 +323,25 @@ static int update_points_fact(void *dst, const void *src) {
     if (s->sample_support != 0 && d->sample_support == 0) {
         d->sample_support = 1;
     }
-    return 0;
 }
-static int update_malloc_fact(void *dst, const void *src) {
+static void update_malloc_fact(void *dst, const void *src) {
     OspreyMallocFact *d = dst;
     const OspreyMallocFact *s = src;
     if (s->sample_support != 0 && d->sample_support == 0) {
         d->sample_support = 1;
     }
-    return 0;
 }
-static int update_mayarray_fact(void *dst, const void *src) {
+static void update_mayarray_fact(void *dst, const void *src) {
     OspreyMayArrayFact *d = dst;
     const OspreyMayArrayFact *s = src;
     if (s->sample_support != 0 && d->sample_support == 0) {
         d->sample_support = 1;
     }
-    return 0;
 }
 /* Duplicate region instances merge observed bounds (min of raw_min, max
  * of raw_max) so a growing frame updates its shared record in place;
  * sample support stays Boolean within the sample. */
-static int update_region_instance(void *dst, const void *src) {
+static void update_region_instance(void *dst, const void *src) {
     OspreyRegionInstance *d = dst;
     const OspreyRegionInstance *s = src;
     if (s->sample_support != 0 && d->sample_support == 0) {
@@ -353,16 +349,14 @@ static int update_region_instance(void *dst, const void *src) {
     }
     if (s->raw_min < d->raw_min) d->raw_min = s->raw_min;
     if (s->raw_max > d->raw_max) d->raw_max = s->raw_max;
-    return 0;
 }
-/* Census region: per-region unique-chunk counter.  Returns -1 when the
- * per-region chunk limit is exhausted (fail-closed). */
-static int census_region_updater(void *dst, const void *src) {
+/* Census region: count each distinct chunk once. The caller checks the
+ * resulting count against the configured bound. */
+static void census_region_updater(void *dst, const void *src) {
     OspreyCensusRegion *d = dst;
     const OspreyCensusRegion *s = src;
     uint32_t n = sat_add_u32(d->chunk_count, s->chunk_count);
     d->chunk_count = n;
-    return 0;
 }
 
 static uint32_t *table_used_ptr(OspreySharedRun *run, int table) {
@@ -448,256 +442,284 @@ bool osprey_census_region_eq(const OspreyCensusRegion *a,
     return eq_region(&a->region, &b->region);
 }
 
+/* A single row per family per baseline, never per observation. Counts are
+ * physical records (prefix and suffix can overlap); facts counts the union. */
+static void log_run_capacity(const OspreySharedRun *run, uint32_t peak)
+{
+    static const char *const names[] = {
+        "access", "base", "copy", "points", "alloc", "may-array", "region",
+        "census-chunk", "census-region",
+    };
+    const uint32_t prefix[] = {
+        run->prefix_access_used, run->prefix_base_used, run->prefix_copy_used,
+        run->prefix_points_used, run->prefix_alloc_used, run->prefix_mayarray_used,
+        run->prefix_region_used,
+    };
+    uint64_t occupied = 0;
+    for (int t = 0; t < OSPREY_TABLE_COUNT; t++) {
+        uint32_t frozen = t < OSPREY_TABLE_PRIMARY_COUNT ? prefix[t] : 0;
+        uint32_t used = table_used_count(run, t);
+        size_t size = table_record_size_of(t);
+        occupied += ((uint64_t)frozen + used) * size;
+        log_msg("[osprey] [capacity] [kind %d] [table %s] [prefix %u] "
+                "[used %u] [cap %u] [record-bytes %zu]\n",
+                t + 1, names[t], frozen, used, table_cap_of(run, t), size);
+    }
+    log_msg("[osprey] [occupancy] [sample %u] [facts %" PRIu64 "] "
+            "[max-facts %" PRIu64 "] [max-chunks-per-region %" PRIu64 "] "
+            "[peak-chunks %u] [occupied-bytes %" PRIu64 "] [active-bytes %zu]\n",
+            run->sample_id, run->total_facts_count, run->max_facts_cfg,
+            run->max_chunks_cfg, peak, occupied, osprey_run_active_size(run));
+}
+
+static int run_table_drop(OspreySharedRun *run, int table, uint64_t hash,
+                          bool rebuilding, const char *reason,
+                          uint64_t needed, uint64_t limit)
+{
+    /* The sticky bit short-circuits every subsequent insertion. Log here,
+     * before a prefix freeze can reset the original counters and phase. */
+    run->overflow = 1;
+    run->first_dropped_kind = (uint32_t)table + 1;
+    run->first_dropped_hash = hash;
+    log_msg("[osprey] [first-drop] [phase %s] [reason %s] [kind %u] "
+            "[used %u] [cap %u] [needed %" PRIu64 "] [limit %" PRIu64 "]\n",
+            rebuilding ? "census-rebuild" : run->prefix_frozen ? "suffix" : "prefix",
+            reason, run->first_dropped_kind, table_used_count(run, table),
+            table_cap_of(run, table), needed, limit);
+    /* Rejected samples skip parent validation. Inspect only the census
+     * on this first failure; later events hit the sticky guard. */
+    OspreyRunIter it = { .run = run, .table = OSPREY_TABLE_CENSUS_REGION };
+    const void *record;
+    uint32_t peak = 0;
+    while (osprey_run_iter_next(&it, &record)) {
+        const OspreyCensusRegion *region = record;
+        peak = MAX(peak, region->chunk_count);
+    }
+    log_run_capacity(run, peak);
+    return -1;
+}
+
+/* Table sizes are byte-derived, not necessarily powers of two. Triangular
+ * steps can revisit the same slots without ever reaching a free one. */
+static inline uint32_t next_slot(uint32_t slot, uint32_t cap)
+{
+    return slot + 1 == cap ? 0 : slot + 1;
+}
+
+static inline bool empty_slot(const uint8_t *entry, size_t size)
+{
+    /* Check the whole record: a malformed row with zero support is not an
+     * empty slot. The same predicate is used for transport validation. */
+    static const union {
+        OspreyAccessFact access;
+        OspreyBaseFact base;
+        OspreyCopyFact copy;
+        OspreyPointsToFact points;
+        OspreyMallocFact alloc;
+        OspreyMayArrayFact array;
+        OspreyRegionInstance instance;
+        OspreyCensusChunk chunk;
+        OspreyCensusRegion region;
+    } zero;
+    return memcmp(entry, &zero, size) == 0;
+}
+
 /* True when the frozen-prefix peer of a primary table already holds an
  * equal record: the fact is part of both the prefix and the suffix, so
  * it is one union member, not two. */
 static bool run_table_has_peer(const OspreySharedRun *run, int table,
-                               const void *rec, HashFn hash, VerifyFn eq) {
-    int pref = OSPREY_TABLE_PREFIX_ACCESS +
-               (table - OSPREY_TABLE_ACCESS);
-    if (table < 0 || table >= OSPREY_TABLE_PRIMARY_COUNT) return false;
+                               const void *rec, uint64_t hash, VerifyFn eq) {
+    int pref = OSPREY_TABLE_PREFIX_ACCESS + table;
     uint32_t cap = table_cap_of(run, pref);
-    if (cap == 0) return false;
+    if (!cap) return false;
     uint8_t *base = osprey_run_table((OspreySharedRun *)run, pref);
-    size_t rec_size = table_record_size_of(pref);
-    uint64_t h = hash(rec);
-    uint32_t slot = (uint32_t)(h % cap);
-    uint32_t step = 1;
-    while (step <= cap) {
-        uint8_t *ent = base + (size_t)slot * rec_size;
-        bool empty = true;
-        for (size_t i = 0; i < rec_size; i++) {
-            if (ent[i] != 0) {
-                empty = false;
-                break;
-            }
-        }
-        if (empty) {
-            return false;
-        }
-        if (eq(ent, rec)) {
-            return true;
-        }
-        slot = (slot + step) % cap;
-        step++;
+    size_t size = table_record_size_of(pref);
+    uint32_t slot = hash % cap;
+    for (uint32_t n = 0; n < cap; n++, slot = next_slot(slot, cap)) {
+        const uint8_t *entry = base + (size_t)slot * size;
+        if (empty_slot(entry, size)) return false;
+        if (eq(entry, rec)) return true;
     }
     return false;
 }
 
-/* Generic insert; return 1 new, 0 duplicate-updated, -1 table full.
- * The `is_primary` flag distinguishes child-writable tables (subject to
- * the total unique-fact cap and census accounting) from read-only
- * prefix tables and counting census tables. */
+/* Relocation is serialized by the existing fact-sink lock. Records in the
+ * old table are already distinct: move them, never replay their updates or
+ * charge the census again. The temporary buffer is reused for both halves. */
+static void rehash_table(uint8_t *dst, const uint8_t *src, uint8_t *scratch,
+                         size_t size, uint32_t old_cap, uint32_t cap, HashFn hash)
+{
+    memcpy(scratch, src, old_cap * size);
+    memset(dst, 0, cap * size);
+    for (uint32_t i = 0; i < old_cap; i++) {
+        const uint8_t *record = scratch + i * size;
+        if (empty_slot(record, size)) continue;
+        uint32_t slot = hash(record) % cap;
+        /* cap > old_cap: at least one slot is always free. */
+        while (!empty_slot(dst + slot * size, size)) slot = next_slot(slot, cap);
+        memcpy(dst + slot * size, record, size);
+    }
+}
+
+/* Grow from the uncommitted tail of this mapping. No pointer into the run
+ * survives insertion. Move high addresses first, keeping frozen prefix and
+ * suffix physically separate with identical capacities. A killed writer must
+ * not leave a half-relocated layout eligible for merge or the next prepare. */
+static bool grow_table(OspreySharedRun *run, int table, HashFn hash)
+{
+    uint32_t *caps[] = { &run->access_cap, &run->base_cap, &run->copy_cap,
+        &run->points_cap, &run->alloc_cap, &run->mayarray_cap, &run->region_cap,
+        &run->census_chunk_cap, &run->census_region_cap };
+    uint32_t old = *caps[table];
+    uint32_t cap = osprey_next_table_cap(run->max_facts_cfg, table, old);
+    if (cap <= old) return false;
+    size_t size = table_record_size_of(table);
+    size_t active = osprey_run_active_size(run);
+    size_t delta = (cap - old) * size;
+    bool paired = table < OSPREY_TABLE_PRIMARY_COUNT;
+    size_t growth = paired ? 2 * delta : delta;
+    if (active > g_shared_limit || growth > g_shared_limit - active) return false;
+    size_t bytes = old * size;
+    uint8_t *scratch = g_try_malloc(bytes);
+    if (!scratch) return false;
+    uint8_t *base = osprey_run_table(run, table);
+    uint8_t *last = paired ? osprey_run_table(run, OSPREY_TABLE_PREFIX_ACCESS + table) : base;
+    uint8_t *tail = last + bytes;
+    uint8_t *end = (uint8_t *)run + active;
+    __atomic_exchange_n(&run->version, 0, __ATOMIC_SEQ_CST);
+    memmove(tail + growth, tail, end - tail);
+    if (paired) {
+        if (run->prefix_frozen) {
+            rehash_table(last + delta, last, scratch, size, old, cap, hash);
+        } else {
+            /* No records exist in the reserved peer until freeze. */
+            memset(last + delta, 0, bytes + delta);
+        }
+        memmove(base + bytes + delta, base + bytes, last - (base + bytes));
+    }
+    rehash_table(base, base, scratch, size, old, cap, hash);
+    *caps[table] = cap;
+    __atomic_store_n(&run->version, OSPREY_SHARED_VERSION, __ATOMIC_RELEASE);
+    g_free(scratch);
+    log_msg("[osprey] [grow] [kind %d] [old %u] [cap %u] [active-bytes %zu]\n",
+            table + 1, old, cap, active + growth);
+    return true;
+}
+
+/* 1 new, 0 duplicate, -1 sticky refusal. Only primary records count
+ * toward the prefix/suffix union. Census rows track distinct chunks. */
 static int run_table_insert(OspreySharedRun *run, int table, const void *rec,
                             HashFn hash, VerifyFn eq, UpdateFn upd,
-                            bool is_primary) {
-    /* Overflow rejects the complete sample.  Re-probing a saturated table
-     * cannot recover sound facts and turns every later access into an O(cap)
-     * scan, so preserve the first failure and fail fast. */
-    if (run->overflow) {
-        return -1;
-    }
+                            bool rebuilding) {
+    if (run->overflow) return -1;
     uint32_t cap = table_cap_of(run, table);
-    uint32_t used = *table_used_ptr(run, table);
-    if (cap == 0) {
-        goto full;
-    }
-    uint8_t *base = osprey_run_table(run, table);
-    size_t rec_size = table_record_size_of(table);
+    uint32_t *used = table_used_ptr(run, table);
     uint64_t h = hash(rec);
-    uint32_t slot = (uint32_t)(h % cap);
-    uint32_t step = 1;
-    while (step <= cap) {
-        uint8_t *ent = base + (size_t)slot * rec_size;
-        bool empty = true;
-        for (size_t i = 0; i < rec_size; i++) {
-            if (ent[i] != 0) {
-                empty = false;
-                break;
+    uint8_t *base = osprey_run_table(run, table);
+    size_t size = table_record_size_of(table);
+    uint32_t slot = cap ? h % cap : 0;
+    for (uint32_t n = 0; n < cap; n++, slot = next_slot(slot, cap)) {
+        uint8_t *entry = base + (size_t)slot * size;
+        bool fresh = empty_slot(entry, size);
+        if (fresh) {
+            bool unique = table < OSPREY_TABLE_PRIMARY_COUNT &&
+                (!run->prefix_frozen || !run_table_has_peer(run, table, rec, h, eq));
+            if (unique && run->total_facts_count >= run->max_facts_cfg) {
+                return run_table_drop(run, table, h, rebuilding, "max-facts",
+                                      run->total_facts_count + 1, run->max_facts_cfg);
+            }
+            /* Try once at 7/8 load, after proving this is not a duplicate.
+             * Exhausted headroom still permits all remaining physical slots.
+             * Rebuild borrows prefix pointers and cannot relocate tables. */
+            if (!rebuilding && run == g_shared_run && g_shared_limit &&
+                *used == cap - cap / 8 && grow_table(run, table, hash)) {
+                return run_table_insert(run, table, rec, hash, eq, upd, false);
+            }
+            memcpy(entry, rec, size);
+            (*used)++;
+            if (unique) run->total_facts_count++;
+        } else {
+            if (!eq(entry, rec)) continue;
+            if (upd) upd(entry, rec);
+        }
+        /* The matching census row is already in hand; a second hash-table
+         * probe per new chunk is both redundant and easy to desynchronize. */
+        if (table == OSPREY_TABLE_CENSUS_REGION && run->max_chunks_cfg) {
+            uint32_t chunks = ((OspreyCensusRegion *)entry)->chunk_count;
+            if (chunks > run->max_chunks_cfg) {
+                return run_table_drop(run, table, h, rebuilding, "chunks-per-region",
+                                      chunks, run->max_chunks_cfg);
             }
         }
-        if (empty) {
-            /* The unique-fact cap applies only to NEW records: a
-             * duplicate observation of an already-counted fact (in the
-             * suffix or frozen prefix) must never be rejected. */
-            bool in_prefix = is_primary && run->prefix_frozen &&
-                run_table_has_peer(run, table, rec, hash, eq);
-            if (is_primary && !in_prefix &&
-                run->total_facts_count >= run->max_facts_cfg) {
-                goto full;
-            }
-            memcpy(ent, rec, rec_size);
-            *table_used_ptr(run, table) = used + 1;
-            if (is_primary) {
-                /* The sample's unique-fact count is the union of the
-                 * frozen prefix and the child suffix: a fact that is
-                 * already in the frozen prefix (same full-field record)
-                 * is not a new union member. */
-                if (!in_prefix) {
-                    run->total_facts_count++;
-                }
-            }
-            return 1;
-        }
-        if (eq(ent, rec)) {
-            if (upd != NULL) {
-                int rc = upd(ent, rec);
-                if (rc < 0) {
-                    goto full;
-                }
-            }
-            return 0;
-        }
-        slot = (slot + step) % cap;
-        step++;
+        return fresh;
     }
-full:
-    run->overflow = 1;
-    if (run->first_dropped_kind == 0) {
-        run->first_dropped_kind = (uint32_t)table + 1;
-        run->first_dropped_hash = hash(rec);
-    }
-    return -1;
+    return run_table_drop(run, table, h, rebuilding,
+                          *used == cap ? "table-capacity" : "probe-exhausted",
+                          (uint64_t)*used + 1, cap);
 }
 
-/* Dedicated census inserts: count unique chunks per sample (cap
- * max_facts) and unique chunks per region (cap max_chunks_per_region).
- * Returns 1 new, 0 duplicate, -1 limit exhausted (fail-closed). */
-static int census_chunk_insert(OspreySharedRun *run, const OspreyChunk *chunk) {
-    OspreyCensusChunk cc;
-    memset(&cc, 0, sizeof(cc));
-    cc.chunk = *chunk;
-    return run_table_insert(run, OSPREY_TABLE_CENSUS_CHUNK, &cc,
-                            (HashFn)osprey_census_chunk_hash,
-                            (VerifyFn)osprey_census_chunk_eq, NULL, false);
-}
-
-static int census_region_record_insert(OspreySharedRun *run,
-                                       const OspreyCensusRegion *cr) {
-    int rc = run_table_insert(run, OSPREY_TABLE_CENSUS_REGION, cr,
-                              (HashFn)osprey_census_region_hash,
-                              (VerifyFn)osprey_census_region_eq,
-                              census_region_updater, false);
-    if (rc < 0) return -1;
-    /* Per-region unique-chunk limit: a region's census count may not
-     * exceed max_chunks_per_region.  The count saturates at UINT32_MAX
-     * (the census capacity is derived from the same limit, so a
-     * well-formed run cannot overflow the table first); check the
-     * count against the configured limit explicitly. */
-    if (run->max_chunks_cfg > 0) {
-        uint32_t cap = table_cap_of(run, OSPREY_TABLE_CENSUS_REGION);
-        uint8_t *base = osprey_run_table(run, OSPREY_TABLE_CENSUS_REGION);
-        size_t rec_size = table_record_size_of(OSPREY_TABLE_CENSUS_REGION);
-        uint64_t h = osprey_census_region_hash(cr);
-        uint32_t slot = (uint32_t)(h % cap);
-        uint32_t step = 1;
-        while (step <= cap) {
-            OspreyCensusRegion *ent = (OspreyCensusRegion *)
-                (base + (size_t)slot * rec_size);
-            if (osprey_census_region_eq(ent, cr)) {
-                if (ent->chunk_count > run->max_chunks_cfg) {
-                    run->overflow = 1;
-                    if (run->first_dropped_kind == 0) {
-                        run->first_dropped_kind =
-                            (uint32_t)OSPREY_TABLE_CENSUS_REGION + 1;
-                        run->first_dropped_hash = h;
-                    }
-                    return -1;
-                }
-                break;
-            }
-            slot = (slot + step) % cap;
-            step++;
-        }
-    }
-    return 0;
-}
-
-static int census_region_insert(OspreySharedRun *run,
-                                const OspreyRegionId *region) {
-    OspreyCensusRegion cr;
-    memset(&cr, 0, sizeof(cr));
-    cr.region = *region;
-    cr.chunk_count = 1;
-    return census_region_record_insert(run, &cr);
-}
-
-/* Census accounting for a new access fact: count the unique chunk and
- * the chunk's region against their per-sample limits.  Called before
- * the fact insert; a limit exhaustion rejects fail-closed.  The
- * per-region census counts unique chunks per region (capped at
- * max_chunks_per_region), and the global census counts unique chunks
- * per sample (capped at max_facts).  A duplicate dynamic observation of
- * an already-counted chunk does not increment either census. */
-static int census_insert_chunk(OspreySharedRun *run, const OspreyChunk *chunk) {
-    int rc = census_chunk_insert(run, chunk);
-    if (rc < 0) return -1;
-    if (rc == 1) {
-        /* New unique chunk in this sample: count it in its region. */
-        return census_region_insert(run, &chunk->address.region);
-    }
-    return 0;
+int osprey_census_insert_chunk(OspreySharedRun *run, const OspreyChunk *chunk,
+                               bool rebuilding)
+{
+    OspreyCensusChunk cc = { .chunk = *chunk };
+    int rc = run_table_insert(run, OSPREY_TABLE_CENSUS_CHUNK, &cc,
+                              (HashFn)osprey_census_chunk_hash,
+                              (VerifyFn)osprey_census_chunk_eq, NULL, rebuilding);
+    if (rc != 1) return rc;
+    OspreyCensusRegion cr = { .region = chunk->address.region, .chunk_count = 1 };
+    return run_table_insert(run, OSPREY_TABLE_CENSUS_REGION, &cr,
+                            (HashFn)osprey_census_region_hash,
+                            (VerifyFn)osprey_census_region_eq,
+                            census_region_updater, rebuilding);
 }
 
 int osprey_table_insert_access(OspreySharedRun *run, const OspreyAccessFact *f) {
-    if (census_insert_chunk(run, &f->chunk) < 0) return -1;
+    if (osprey_census_insert_chunk(run, &f->chunk, false) < 0) return -1;
     return run_table_insert(run, OSPREY_TABLE_ACCESS, f,
                             (HashFn)osprey_access_hash,
                             (VerifyFn)osprey_access_eq, update_access_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_base(OspreySharedRun *run, const OspreyBaseFact *f) {
-    if (census_insert_chunk(run, &f->chunk) < 0) return -1;
+    if (osprey_census_insert_chunk(run, &f->chunk, false) < 0) return -1;
     return run_table_insert(run, OSPREY_TABLE_BASE, f,
                             (HashFn)osprey_base_hash,
                             (VerifyFn)osprey_base_eq, update_base_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_copy(OspreySharedRun *run, const OspreyCopyFact *f) {
-    if (census_insert_chunk(run, &f->source) < 0) return -1;
-    if (census_insert_chunk(run, &f->destination) < 0) return -1;
+    if (osprey_census_insert_chunk(run, &f->source, false) < 0) return -1;
+    if (osprey_census_insert_chunk(run, &f->destination, false) < 0) return -1;
     return run_table_insert(run, OSPREY_TABLE_COPY, f,
                             (HashFn)osprey_copy_hash,
                             (VerifyFn)osprey_copy_eq, update_copy_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_points(OspreySharedRun *run, const OspreyPointsToFact *f) {
-    if (census_insert_chunk(run, &f->pointer_chunk) < 0) return -1;
+    if (osprey_census_insert_chunk(run, &f->pointer_chunk, false) < 0) return -1;
     return run_table_insert(run, OSPREY_TABLE_POINTS, f,
                             (HashFn)osprey_points_hash,
                             (VerifyFn)osprey_points_eq, update_points_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_alloc(OspreySharedRun *run, const OspreyMallocFact *f) {
     return run_table_insert(run, OSPREY_TABLE_ALLOC, f,
                             (HashFn)osprey_alloc_hash,
                             (VerifyFn)osprey_alloc_eq, update_malloc_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_mayarray(OspreySharedRun *run, const OspreyMayArrayFact *f) {
     return run_table_insert(run, OSPREY_TABLE_MAYARR, f,
                             (HashFn)osprey_mayarray_hash,
                             (VerifyFn)osprey_mayarray_eq, update_mayarray_fact,
-                            true);
+                            false);
 }
 int osprey_table_insert_region(OspreySharedRun *run,
                                const OspreyRegionInstance *f) {
     return run_table_insert(run, OSPREY_TABLE_REGION, f,
                             (HashFn)osprey_region_instance_hash,
                             (VerifyFn)osprey_region_instance_eq,
-                            update_region_instance, true);
-}
-
-/* Public census inserts (used by tests to drive limit fixtures). */
-int osprey_table_insert_census_chunk(OspreySharedRun *run,
-                                     const OspreyCensusChunk *f) {
-    return run_table_insert(run, OSPREY_TABLE_CENSUS_CHUNK, f,
-                            (HashFn)osprey_census_chunk_hash,
-                            (VerifyFn)osprey_census_chunk_eq, NULL, false);
-}
-int osprey_table_insert_census_region(OspreySharedRun *run,
-                                      const OspreyCensusRegion *f) {
-    return census_region_record_insert(run, f);
+                            update_region_instance, false);
 }
 
 int osprey_run_iter_next(OspreyRunIter *it, const void **record) {
@@ -709,14 +731,7 @@ int osprey_run_iter_next(OspreyRunIter *it, const void **record) {
     while (it->slot < cap) {
         uint8_t *rec = base + (size_t)it->slot * rec_size;
         it->slot++;
-        bool empty = true;
-        for (size_t i = 0; i < rec_size; i++) {
-            if (rec[i] != 0) {
-                empty = false;
-                break;
-            }
-        }
-        if (!empty) {
+        if (!empty_slot(rec, rec_size)) {
             *record = rec;
             return 1;
         }
@@ -2410,6 +2425,7 @@ void osprey_free_runtime_regions(void) {
     g_next_stack_instance = 1;
     g_next_heap_instance = 1;
     g_shared_run = NULL;
+    g_shared_limit = 0;
 }
 
 /* Re-record the live runtime region catalog into a freshly reset
@@ -2489,6 +2505,7 @@ void osprey_child_use_shared_run(OspreyContext *ctx, OspreySharedRun *run) {
     if (ctx == NULL || run == NULL) return;
     osprey_ensure_mutex();
     g_shared_run = run;
+    g_shared_limit = osprey_growth_limit(&ctx->config);
     osprey_backfill_instances();
 }
 
@@ -3530,18 +3547,21 @@ static bool osprey_run_population_valid(const OspreySharedRun *run) {
                                        OSPREY_TABLE_CENSUS_REGION };
         const uint32_t *census_used[2] = { &run->census_chunk_used,
                                            &run->census_region_used };
+        uint32_t peak = 0;
         for (size_t i = 0; i < G_N_ELEMENTS(census_tables); i++) {
-            OspreyRunIter it;
+            OspreyRunIter it = { .run = run, .table = census_tables[i] };
             const void *record;
             uint32_t count = 0;
-            memset(&it, 0, sizeof(it));
-            it.run = run;
-            it.table = census_tables[i];
             while (osprey_run_iter_next(&it, &record)) {
+                if (it.table == OSPREY_TABLE_CENSUS_REGION) {
+                    const OspreyCensusRegion *region = record;
+                    peak = MAX(peak, region->chunk_count);
+                }
                 count++;
             }
             if (count != *census_used[i]) return false;
         }
+        log_run_capacity(run, peak);
     }
     uint64_t prefix_count = (uint64_t)run->prefix_access_used +
         run->prefix_base_used + run->prefix_copy_used +
@@ -3557,7 +3577,7 @@ static bool osprey_run_population_valid(const OspreySharedRun *run) {
 }
 
 /* Open-addressed presence probe (mirrors run_table_insert probing:
- * linear probing with growing step; an empty slot terminates).  Used
+ * unit-stride wraparound; an empty slot terminates).  Used
  * to require an F05 witness in this sample, never an older one. */
 static bool run_table_contains(OspreyContext *ctx, const OspreySharedRun *run,
                                int table, const OspreyMallocFact *rec) {
@@ -3571,7 +3591,7 @@ static bool run_table_contains(OspreyContext *ctx, const OspreySharedRun *run,
          * support, so a zero here unambiguously denotes an empty slot. */
         if (!base[slot].sample_support) return false;
         if (osprey_alloc_eq(&base[slot], rec)) return true;
-        slot = (slot + step) % cap;
+        slot = next_slot(slot, cap);
     }
     return false;
 }
