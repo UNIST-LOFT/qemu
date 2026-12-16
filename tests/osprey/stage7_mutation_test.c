@@ -4615,6 +4615,17 @@ static void test_replay_cache_neutral_and_eligibility(void)
     representative_path = g_strdup(result.capture);
     g_free(result.capture);
     result.capture = NULL;
+    /* Change an unused register in place without changing the branch vector.
+     * Neither lookup mode may bind the old outcome to the changed bytes. */
+    int fd = open(path, O_WRONLY);
+    uint64_t changed = 99;
+    off_t offset = (uint8_t *)&captures[0].regs[15] - (uint8_t *)captures;
+    CHECK(fd >= 0 && pwrite(fd, &changed, sizeof(changed), offset) == sizeof(changed) &&
+              !binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
+              !binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result),
+          "changed generation bytes invalidate exact and vector replay");
+    CHECK(fd >= 0 && pwrite(fd, &captures[0].regs[15], sizeof(changed), offset) == sizeof(changed) &&
+              close(fd) == 0, "restore the original immutable test capture");
     CHECK(binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH,
@@ -5327,6 +5338,59 @@ static void test_capacity_exit_publication(void)
     next_query = saved_query;
     pool = saved_pool;
     next_free_expr = saved_expr;
+    shared_trace_data->exit_info = saved_exit;
+}
+
+static void test_first_action_finding_order(void)
+{
+    uint32_t iteration = 9, patch = 1;
+    BinradarResult current = {0};
+    BinradarManager manager = {.current = &current, .cache_enabled = true,
+        .cur_iter = &iteration, .cur_patch_id = &patch};
+    SnapshotExitInfo saved_exit = shared_trace_data->exit_info;
+    PendingProvenanceFault *pending = &shared_trace_data->prov_pending_fault;
+    provenance_set_shared_fault_ptr(pending);
+    for (int before = 0; before <= 1; before++) {
+        FILE *stream = tmpfile();
+        CHECK(stream != NULL, "create first-action diagnostic stream");
+        if (!stream) return;
+        provenance_clear_pending_fault();
+        memset(&shared_trace_data->exit_info, 0, sizeof(saved_exit));
+        pid_t child = fork();
+        if (!child) {
+            binradar_manager = &manager;
+            afl_fork_child = 1;
+            use_log = 1;
+            log_fd = fileno(stream);
+            g_setenv("PATCH_FD", "42", TRUE);
+            snapshot_note_patch_row(41);
+            if (!before) snapshot_note_patch_row(42);
+            pending->tagged.payload.access_pc = 0x400180;
+            pending->tagged.payload.actual_pc = 0x400180;
+            pending->tagged.ready = 1;
+            snapshot_note_patch_row(42);
+            snapshot_note_patch_row(42);
+            snapshot_record_guest_normal_exit(NULL, 128, "exit action");
+            _exit(0);
+        }
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+              WIFEXITED(status) && !WEXITSTATUS(status), "exit action finalizes normally");
+        rewind(stream);
+        char line[4096];
+        int markers = 0;
+        while (fgets(line, sizeof(line), stream)) {
+            if (strstr(line, "[pending-before-first-action] [iteration 9] [patch 1] [access_pc 400180]"))
+                markers++;
+        }
+        fclose(stream);
+        CHECK(markers == before, "only a finding pending at first action gets one timing diagnostic");
+        SnapshotExitInfo *info = &shared_trace_data->exit_info;
+        CHECK(info->valid && info->crashed && info->fault_addr == 0x400180 &&
+              info->fault_reference_source == SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS,
+              "exit(128) cannot erase a deferred access");
+    }
+    provenance_clear_pending_fault();
     shared_trace_data->exit_info = saved_exit;
 }
 
@@ -6589,6 +6653,7 @@ int main(void)
     test_child_application_does_not_mutate_plan();
     test_capacity_exit_publication();
     test_binradar_frozen_guest_outcomes();
+    test_first_action_finding_order();
     test_binradar_window_keeps_snapshot_budget();
     test_request_collection_aggregation();
     test_forkserver_continuation_policy();

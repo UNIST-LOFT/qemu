@@ -24,6 +24,9 @@
  */
 int qemu_guest_random_seed_main(const char *optarg, Error **errp);
 
+/* True only for a thread initialized from the parsed guest seed. */
+bool qemu_guest_random_seeded(void);
+
 /**
  * qemu_guest_random_seed_thread_part1(void)
  *

@@ -17,7 +17,15 @@
 
 
 static __thread GRand *thread_rand;
+static __thread bool thread_seeded;
 static bool deterministic;
+
+bool qemu_guest_random_seeded(void)
+{
+    /* Neither deterministic mode alone nor glib_random_bytes' lazy,
+     * system-seeded fallback proves an explicit seed for this thread. */
+    return thread_seeded;
+}
 
 
 static int glib_random_bytes(void *buf, size_t len)
@@ -75,6 +83,7 @@ void qemu_guest_random_seed_thread_part2(uint64_t seed)
         thread_rand =
             g_rand_new_with_seed_array((const guint32 *)&seed,
                                        sizeof(seed) / sizeof(guint32));
+        thread_seeded = true;
     }
 }
 

@@ -3085,22 +3085,45 @@ const char *snapshot_replay_project_stat(int fd, struct stat *st)
     return reason;
 }
 
+static const SnapshotReplayPath *snapshot_replay_binding(const char *name)
+{
+    const SnapshotReplayPath *binding;
+    if (g_strcmp0(name, snapshot_replay_testcase.name) == 0)
+        binding = &snapshot_replay_testcase;
+    else if (g_strcmp0(name, snapshot_replay_null.name) == 0)
+        binding = &snapshot_replay_null;
+    else
+        return NULL;
+    return strcmp(path(name), name) == 0 ? binding : NULL;
+}
+
+static const char *snapshot_replay_readlink(abi_long result, abi_ulong guest_name,
+                                            abi_ulong size)
+{
+    /* A zero or truncated signed kernel count can itself cause EINVAL.
+     * Only a real non-link failure leaves the locked pathname intact even
+     * when the output aliases it. Never infer a binding from an errno. */
+    if (result != -TARGET_EINVAL || !size || size > INT_MAX)
+        return "readlink-not-nonlink";
+    char *name = lock_user_string(guest_name);
+    if (!name) return "readlink-name-unreadable";
+    const SnapshotReplayPath *binding = snapshot_replay_binding(name);
+    unlock_user(name, guest_name, 0);
+    if (!binding) return "post-snapshot-path-lookup";
+    return snapshot_replay_path_valid(binding) ? NULL : "readlink-path-changed";
+}
+
 /* Audit only the real successful syscall, before any more guest execution.
  * The single-threaded child keeps its own COW table, not a parent FD or
  * shared open-file description. Reuse of an FD must earn a fresh binding. */
 static const char *snapshot_replay_open(abi_long result, int dirfd,
                                         abi_ulong guest_name, uintptr_t flags)
 {
-    const SnapshotReplayPath *binding = NULL;
     if (result < 0) return "open-failed";
     if (dirfd != AT_FDCWD) return "openat-dirfd";
     char *name = lock_user_string(guest_name);
     if (name == NULL) return "open-name-unreadable";
-    if (g_strcmp0(name, snapshot_replay_testcase.name) == 0)
-        binding = &snapshot_replay_testcase;
-    else if (g_strcmp0(name, snapshot_replay_null.name) == 0)
-        binding = &snapshot_replay_null;
-    if (binding != NULL && strcmp(path(name), name) != 0) binding = NULL;
+    const SnapshotReplayPath *binding = snapshot_replay_binding(name);
     unlock_user(name, guest_name, 0);
     if (binding == NULL) return "post-snapshot-path-lookup";
 
@@ -3172,6 +3195,28 @@ static void snapshot_replay_invalidate_fd(int fd, bool aliases)
 
 // Syscall Hook
 static target_ulong last_brk_end;  /* previous brk end (for shrink detection) */
+/* The cached runtime writes its first branch row before applying the action.
+ * Observe that boundary in the child, not when the parent drains the pipe.
+ * Each fork inherits an untouched marker. Never infer order from numeric PCs. */
+static bool snapshot_first_patch_row;
+
+static void snapshot_note_patch_row(int fd)
+{
+    if (!afl_fork_child || snapshot_first_patch_row || !binradar_manager ||
+        !binradar_manager->cache_enabled) return;
+    const char *patch_fd = getenv("PATCH_FD");
+    if (!patch_fd || fd != atoi(patch_fd)) return;
+    snapshot_first_patch_row = true;
+    ProvPublishedFinding finding;
+    if (provenance_snapshot_pending_finding(&finding)) {
+        log_msg("[prov] [pending-before-first-action] [iteration %d] [patch %d] "
+                "[access_pc %lx] [actual_pc %lx]\n",
+                binradar_cache_iteration(binradar_manager, -1),
+                binradar_cache_patch_id(binradar_manager, -1),
+                finding.payload.access_pc, finding.payload.actual_pc);
+    }
+}
+
 void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                       uintptr_t syscall_arg0, uintptr_t syscall_arg1,
                       uintptr_t syscall_arg2, uintptr_t syscall_arg3,
@@ -3393,6 +3438,16 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                     : snapshot_replay_open(result, fd, syscall_arg1, syscall_arg2);
                 supported = reason == NULL;
                 break;
+            case TARGET_NR_readlink:
+                reason = snapshot_replay_readlink(result, syscall_arg0, syscall_arg2);
+                supported = !reason;
+                break;
+            case TARGET_NR_getrandom:
+                /* All host draws carry a dispatch refusal, even on success.
+                 * Only the seeded resident draw can complete these 8 bytes. */
+                supported = result == sizeof(uint64_t);
+                reason = "getrandom-not-complete";
+                break;
             /* Only fork-local operations are accepted below.  Clock, entropy
              * and process-identity queries deliberately fall through to the
              * unsupported default: an old branch vector cannot establish the
@@ -3459,6 +3514,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
     case TARGET_NR_write:
     case TARGET_NR_pwrite64: // write to file (read from buffer)
         if ((long)ret_val > 0) {
+            if (syscall_no == TARGET_NR_write) snapshot_note_patch_row((int)syscall_arg0);
             SnapshotMemAccess mem_access = {
                 .symbolic_addr = false,
                 .symbolic_value = false,
@@ -5998,8 +6054,7 @@ static SnapshotReplayPlan *snapshot_replay_plan(uint32_t mutation)
 static bool snapshot_replay_retain_plan(uint32_t mutation,
                                         const SnapshotMutationPlan *plan,
                                         const char *capture,
-                                        BinradarReplayOutcome outcome,
-                                        bool reusable)
+                                        BinradarReplayOutcome outcome)
 {
     SnapshotMutationPlan *copy;
     SnapshotReplayPlan retained = {.mutation = mutation};
@@ -6013,7 +6068,7 @@ static bool snapshot_replay_retain_plan(uint32_t mutation,
      * every request would then report unavailable. */
     if (capture == NULL || binradar_manager == NULL ||
         !binradar_replay_register_capture(binradar_manager, mutation,
-                                          capture, outcome, reusable)) {
+                                          capture, outcome, true)) {
         log_msg("[replay] [retain-error] [mutation %u] [reason capture]\n",
                 mutation);
         return false;
@@ -6030,7 +6085,6 @@ static bool snapshot_replay_retain_plan(uint32_t mutation,
         }
     }
     retained.plan = copy;
-    retained.external_unsupported = !reusable;
     g_array_append_val(snapshot_replay_plans, retained);
     return true;
 }
@@ -6088,8 +6142,7 @@ static bool snapshot_replay_useful(const SnapshotPlanAttemptDiagnostic *diagnost
 /* Copy the committed plan and register its patch-zero capture before
  * advancing the generation queue releases its original storage. */
 static void snapshot_replay_commit_plan(
-    uint32_t attempt, const SnapshotPlanAttemptDiagnostic *diagnostic,
-    bool reusable)
+    uint32_t attempt, const SnapshotPlanAttemptDiagnostic *diagnostic)
 {
     const char *feedback_dir = binradar_manager->feedback_dir;
     char *capture = NULL;
@@ -6099,8 +6152,7 @@ static void snapshot_replay_commit_plan(
     }
     BinradarReplayOutcome outcome = diagnostic->patch0_exit.crashed
         ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH : BINRADAR_REPLAY_OUTCOME_NORMAL;
-    if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome,
-                                     reusable)) {
+    if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome)) {
         g_free(capture);
         log_msg("[replay] [retain-error] [mutation %u]\n", attempt);
         exit_with_status(1);
@@ -6978,11 +7030,16 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                         binradar_cache_feedback_drop(binradar_manager);
                         binradar_cache_clear_iteration(binradar_manager);
                     } else {
+                        bool unsupported = driver.replay_mode && !replay_reusable;
+                        binradar_manager->current->external_unsupported = unsupported;
                         if (!binradar_cache_commit(binradar_manager)) exit_with_status(1);
                         attempt_committed = true;
-                        if (driver.replay_mode)
-                            snapshot_replay_commit_plan(attempt, &attempt_diagnostic,
-                                                        replay_reusable);
+                        if (unsupported) {
+                            log_msg("[replay] [retain-skip] [mutation %u] "
+                                    "[reason unsupported-external-state]\n", attempt);
+                        } else if (driver.replay_mode) {
+                            snapshot_replay_commit_plan(attempt, &attempt_diagnostic);
+                        }
                     }
                     remaining_plans = analyze_collected_data(
                         arg_info, num_arg_regs);

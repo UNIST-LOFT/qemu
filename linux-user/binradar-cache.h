@@ -35,6 +35,7 @@ typedef struct PatchedResult {
 
 typedef struct BinradarResult {
     uint32_t iter;
+    bool external_unsupported;
     PatchedResult *patch_results;
 } BinradarResult;
 
@@ -240,7 +241,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
 /* Validate a committed generation patch-zero capture, registering it as a
  * representative only when reusable and the immutable oracle is available.
  * A valid but ineligible capture still returns true. Eligible captures are
- * copied into the private replay directory before becoming representatives. */
+ * linked into the private replay directory and bound to their original digest. */
 bool binradar_replay_register_capture(BinradarManager *manager,
                                      uint32_t mutation, const char *path,
                                      BinradarReplayOutcome outcome,
@@ -315,6 +316,8 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind);
 #define BR_EVIDENCE_RECORD_BINRADAR_ITERATION 4u
 /* CRC-covered proof: every representative completed without a deadline kill. */
 #define BR_EVIDENCE_ITERATION_TIMEOUT_EXCLUDED 1u
+/* Generation audit refused replay. Keep the pair for diagnostics only. */
+#define BR_EVIDENCE_ITERATION_EXTERNAL_UNSUPPORTED 2u
 #define BR_EVIDENCE_MAX_FRAME (256u * 1024u * 1024u)
 #define BR_EVIDENCE_GROUP_BRANCH_NULL 1u
 #define BR_EVIDENCE_GROUP_FAULT_SITE 2u

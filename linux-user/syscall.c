@@ -9295,7 +9295,20 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         if (!p) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(getrandom(p, arg2, arg3));
+        if (snapshot_replay_identity(false) && arg2 == sizeof(uint64_t) &&
+            arg3 == GRND_NONBLOCK && qemu_guest_random_seeded()) {
+            /* Advance only this fork's copy of the guest stream. A writable
+             * mapping can still fault past EOF: let the kernel perform the
+             * copy-out, preserving short writes and EFAULT for the audit. */
+            uint64_t bytes;
+            struct iovec local = { &bytes, sizeof(bytes) };
+            struct iovec remote = { p, sizeof(bytes) };
+            qemu_guest_getrandom_nofail(&bytes, sizeof(bytes));
+            ret = get_errno(process_vm_writev(getpid(), &local, 1, &remote, 1, 0));
+        } else {
+            *replay_refusal = "host-getrandom";
+            ret = get_errno(getrandom(p, arg2, arg3));
+        }
         unlock_user(p, arg1, ret);
         return ret;
 #endif

@@ -139,7 +139,7 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind)
     return ok;
 }
 
-static bool br_evidence_write_frame(FILE *fp, uint16_t type,
+static bool br_evidence_write_frame(FILE *fp, uint16_t type, uint16_t flags,
                                     const GByteArray *payload)
 {
     if (payload->len > BR_EVIDENCE_MAX_FRAME) return false;
@@ -147,8 +147,6 @@ static bool br_evidence_write_frame(FILE *fp, uint16_t type,
         BR_EVIDENCE_FRAME_HEADER_SIZE);
     br_evidence_append_u32(header, payload->len);
     br_evidence_append_u16(header, type);
-    /* snapshot's commit gate discards the entire sweep on any timeout. */
-    uint16_t flags = BR_EVIDENCE_ITERATION_TIMEOUT_EXCLUDED;
     br_evidence_append_u16(header, flags);
     uint32_t crc = br_evidence_frame_crc(type, flags, payload->data, payload->len);
     uint8_t checksum[4] = {
@@ -459,6 +457,7 @@ void binradar_cache_clear_iteration(BinradarManager *manager)
             g_array_free(result->br_taken, TRUE);
         }
     }
+    manager->current->external_unsupported = false;
     memset(manager->current->patch_results, 0,
            sizeof(PatchedResult) * (manager->patch_max_id + 1u));
 }
@@ -664,8 +663,12 @@ bool binradar_cache_commit(BinradarManager *manager)
             goto out;
         }
     }
+    uint16_t flags = BR_EVIDENCE_ITERATION_TIMEOUT_EXCLUDED;
+    if (manager->current->external_unsupported) {
+        flags |= BR_EVIDENCE_ITERATION_EXTERNAL_UNSUPPORTED;
+    }
     bool written = br_evidence_write_frame(manager->evidence_file,
-        BR_EVIDENCE_RECORD_BINRADAR_ITERATION, payload);
+        BR_EVIDENCE_RECORD_BINRADAR_ITERATION, flags, payload);
     if (!written) {
         log_msg("[binradar] [evidence] [error write] [iter %d]\n", cur_iter);
     }
@@ -1831,6 +1834,7 @@ typedef struct BinradarReplayRecord {
     uint32_t selected;
     char *descriptor;
     char *path;
+    char *sha256;
     BinradarReplayOutcome outcome;
 } BinradarReplayRecord;
 
@@ -1839,6 +1843,7 @@ static void binradar_replay_record_free(gpointer value)
     BinradarReplayRecord *record = value;
     g_free(record->descriptor);
     g_free(record->path);
+    g_free(record->sha256);
     g_free(record);
 }
 
@@ -1968,6 +1973,22 @@ static bool binradar_replay_load_capture(BinradarManager *manager,
     return offset == manager->cache_bytes->len;
 }
 
+static char *binradar_replay_digest(const BinradarManager *manager)
+{
+    return g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+        manager->cache_bytes->data, manager->cache_bytes->len);
+}
+
+static bool binradar_replay_read_record(BinradarManager *manager,
+                                        const BinradarReplayRecord *record)
+{
+    if (!binradar_replay_load_capture(manager, record->path)) return false;
+    char *digest = binradar_replay_digest(manager);
+    bool match = strcmp(digest, record->sha256) == 0;
+    g_free(digest);
+    return match;
+}
+
 /* Structural validation of a whole capture stream.  Every record must have a
  * supported header and a complete body, and an ambiguous branch (2) makes the
  * capture unusable for equivalence. */
@@ -2090,19 +2111,28 @@ bool binradar_replay_register_capture(BinradarManager *manager,
         g_free(owned_path);
         return false;
     }
-    int fd = open(owned_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    bool written = fd >= 0 &&
-        binradar_cache_write_exact(fd, manager->cache_bytes->data,
-                                   manager->cache_bytes->len) == 0;
-    if (fd >= 0 && close(fd) != 0) written = false;
-    if (!written) {
-        if (fd >= 0) unlink(owned_path);
-        g_free(owned_path);
-        return false;
+    /* Both names belong to the immutable producer run. Never replace a
+     * collision or follow a symlink. Separate mounts need a private copy. */
+    if (link(path, owned_path) != 0) {
+        if (errno != EXDEV && errno != EOPNOTSUPP && errno != EMLINK) {
+            g_free(owned_path);
+            return false;
+        }
+        int fd = open(owned_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        bool written = fd >= 0 &&
+            binradar_cache_write_exact(fd, manager->cache_bytes->data,
+                                       manager->cache_bytes->len) == 0;
+        if (fd >= 0 && close(fd) != 0) written = false;
+        if (!written) {
+            if (fd >= 0) unlink(owned_path);
+            g_free(owned_path);
+            return false;
+        }
     }
     binradar_replay_ensure_owned(manager);
     record = g_new0(BinradarReplayRecord, 1);
     record->mutation = mutation;
+    record->sha256 = binradar_replay_digest(manager);
     record->selected = 0;
     record->descriptor = g_strdup("p0");
     record->path = owned_path;
@@ -2116,22 +2146,18 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     return true;
 }
 
-static void binradar_replay_result(BinradarManager *manager,
-                                    const BinradarReplayRecord *record,
+static void binradar_replay_result(const BinradarReplayRecord *record,
                                     BinradarReplaySource source,
                                     const char *reuse,
                                     BinradarReplayResult *result)
 {
-    char *digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-        manager->cache_bytes->data, manager->cache_bytes->len);
     result->source = source;
     result->outcome = record->outcome;
     result->capture = g_strdup(record->path);
     result->descriptor = record->descriptor;
     result->selected = record->selected;
     result->reuse = reuse;
-    g_strlcpy(result->sha256, digest, sizeof(result->sha256));
-    g_free(digest);
+    g_strlcpy(result->sha256, record->sha256, sizeof(result->sha256));
 }
 
 bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
@@ -2152,13 +2178,13 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
     g_free(key);
     if (exact != NULL) {
         GArray *vector = NULL;
-        if (!binradar_replay_load_capture(manager, exact->path) ||
+        if (!binradar_replay_read_record(manager, exact) ||
             !binradar_replay_evaluate(manager, exact->selected,
                                       exact->descriptor, 2, true, &vector)) {
             return false;
         }
         g_array_free(vector, TRUE);
-        binradar_replay_result(manager, exact, BINRADAR_REPLAY_SOURCE_CACHE,
+        binradar_replay_result(exact, BINRADAR_REPLAY_SOURCE_CACHE,
                                "exact-descriptor", result);
         binradar_cache_reset_child(manager);
         return true;
@@ -2175,7 +2201,7 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
         GArray *candidate = NULL;
         bool equal;
         if (record->mutation != mutation) continue;
-        if (!binradar_replay_load_capture(manager, record->path)) continue;
+        if (!binradar_replay_read_record(manager, record)) continue;
         if (!binradar_replay_evaluate(manager, record->selected,
                                       record->descriptor, 2, true,
                                       &representative)) {
@@ -2198,7 +2224,7 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
         g_hash_table_insert(manager->replay_exact,
                             g_strdup_printf("%u:%s", mutation, descriptor),
                             fallback);
-        binradar_replay_result(manager, fallback, BINRADAR_REPLAY_SOURCE_CACHE,
+        binradar_replay_result(fallback, BINRADAR_REPLAY_SOURCE_CACHE,
                                "full-vector-equivalent", result);
     }
     binradar_cache_reset_child(manager);
@@ -2300,6 +2326,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     }
     record = g_new0(BinradarReplayRecord, 1);
     record->mutation = mutation;
+    record->sha256 = binradar_replay_digest(manager);
     record->selected = selected;
     record->descriptor = g_strdup(descriptor);
     record->path = path;
@@ -2315,7 +2342,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
                         g_strdup_printf("%u:%s", mutation, descriptor),
                         record);
     /* Replay adds representatives, not retained mutation plans. */
-    binradar_replay_result(manager, record, BINRADAR_REPLAY_SOURCE_EXECUTED,
+    binradar_replay_result(record, BINRADAR_REPLAY_SOURCE_EXECUTED,
                            "fresh", result);
     return true;
 }

@@ -1530,10 +1530,8 @@ static inline void add_void_call_8(void* f, TCGTemp* arg0, TCGTemp* arg1,
         *op_out = op;
 }
 
-/* Copy an operation result into a fresh temporary after the defining op.  The
- * extra use makes TCG liveness retain the original result through this move;
- * calling a helper with the defining temp directly can reach the register
- * allocator as TEMP_VAL_DEAD. */
+/* Instrumentation runs after liveness. Transfer a dead output's last use to
+ * the copy's source, keeping sync and all original input deaths on the load. */
 static inline TCGOp *add_loaded_value_after(TCGTemp *dest, TCGTemp *source,
                                             TCGOp *op_in,
                                             TCGContext *tcg_ctx)
@@ -1548,6 +1546,10 @@ static inline TCGOp *add_loaded_value_after(TCGTemp *dest, TCGTemp *source,
     TCGOp *op = tcg_op_insert_after(tcg_ctx, op_in, opc);
     op->args[0] = temp_arg(dest);
     op->args[1] = temp_arg(source);
+    if (op_in->life & DEAD_ARG) {
+        op_in->life &= ~DEAD_ARG;
+        op->life |= DEAD_ARG << 1;
+    }
     return op;
 }
 
@@ -7550,6 +7552,9 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
         /* Instrumentation calls inserted before or after this operation are
          * generated code, not original IR to instrument recursively. */
         next_original_op = QTAILQ_NEXT(op, link);
+        /* Scratch tracking walks only original ops. A last use transferred
+         * to inserted instrumentation still ends before next_original_op. */
+        unsigned life = op->life / DEAD_ARG;
 #if 0
         for (size_t idx = 0; idx < op_to_add_size; idx++) {
             tcg_op_insert_before_op(tcg_ctx, op, op_to_add[idx]);
@@ -9809,8 +9814,6 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
         }
 
         // mark as free any temp that was dead at this instruction
-        unsigned life = op->life;
-        life /= DEAD_ARG;
         if (life) {
             for (int i = 0; life; ++i, life >>= 1) {
                 if (life & 1) {
