@@ -46,7 +46,7 @@ static size_t max_trace_bytes = OBS_EVENT_BYTES, header_bytes;
 static size_t snapshot_compressed_bytes, payload_compressed_bytes;
 #define OBS_TERMINAL_BYTES 16384u
 static bool full_active, deactivation_pending, instrumentation_retired;
-static bool captured_visit, stop_at_finding, finding_suspended;
+static bool captured_visit, stop_at_finding, exit_at_finding, finding_suspended;
 static uint64_t snapshot_stride = 1, required_hit = UINT64_MAX;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
 static unsigned event_count, max_events = 2000000, branch_count;
@@ -3209,6 +3209,31 @@ void observation_analysis_signal(CPUArchState *env, int sig, target_ulong addr)
     observation_analysis_finish(env);
 }
 
+static void admit_finding(const ProvFindingRecord *f)
+{
+    if (!compressed_seal(&event_buffer)) {
+        observation_analysis_unsupported("window_overflow");
+        reject_fault_window();
+        return;
+    }
+    finding_end = events->len;
+    finding_failure = failure;
+    admitted_finding = *f;
+    have_finding = true;
+    diagnostic_pc(D_ADMITTED, f->access_pc);
+    if (!target_fault_pc || normalized(f->access_pc) != target_fault_pc) return;
+    if (exit_at_finding) {
+        /* The observation worker owns only this exact post-patch window.
+         * Finish the bounded stream, not the guest's exit/signal protocol. */
+        observation_analysis_finish(NULL);
+        _exit(failure ? EXIT_FAILURE : EXIT_SUCCESS);
+    }
+    if (stop_at_finding && full_active) {
+        finding_suspended = true;
+        deactivation_pending = true;
+    }
+}
+
 void observation_analysis_finding(void)
 {
     if (!observation_analysis_enabled || ended) return;
@@ -3239,16 +3264,7 @@ void observation_analysis_finding(void)
     }
     finding_source_count = 0;
     if (oracle_only) {
-        if (!compressed_seal(&event_buffer)) {
-            observation_analysis_unsupported("window_overflow");
-            reject_fault_window();
-            return;
-        }
-        finding_end = events->len;
-        finding_failure = failure;
-        admitted_finding = *f;
-        have_finding = true;
-        diagnostic_pc(D_ADMITTED, f->access_pc);
+        admit_finding(f);
         return;
     }
     finding_addr_count = finding_size_count = 0;
@@ -3321,21 +3337,7 @@ void observation_analysis_finding(void)
         reject_fault_window();
         return;
     }
-    if (!compressed_seal(&event_buffer)) {
-        observation_analysis_unsupported("window_overflow");
-        reject_fault_window();
-        return;
-    }
-    finding_end = events->len;
-    finding_failure = failure;
-    admitted_finding = *f;
-    have_finding = true;
-    diagnostic_pc(D_ADMITTED, f->access_pc);
-    if (stop_at_finding && full_active && target_fault_pc &&
-        normalized(f->access_pc) == target_fault_pc) {
-        finding_suspended = true;
-        deactivation_pending = true;
-    }
+    admit_finding(f);
 }
 
 static void publish_finding(void)
@@ -3417,6 +3419,8 @@ void observation_analysis_finish(CPUArchState *env)
                 ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\"}\n",
                 (uint64_t)terminal_pc, (uint64_t)terminal_actual_pc, terminal_sig);
     fprintf(out, "{\"kind\":\"end\",\"status\":\"%s\"", failure ? failure : "ok");
+    if (!failure && have_finding && exit_at_finding)
+        fprintf(out, ",\"stopped_at_finding\":true");
     if (!failure && total_visits > snapshot_count)
         fprintf(out, ",\"sampling\":{\"total_visits\":%" PRIu64
                 ",\"retained_visits\":%u%s}", total_visits, snapshot_count,
@@ -3475,7 +3479,8 @@ void observation_analysis_init(void)
     snapshot_only = mode && !strcmp(mode, "snapshot");
     oracle_only = mode && !strcmp(mode, "oracle");
     const char *stop = getenv("BINRADAR_OBS_STOP_AT_FINDING");
-    if (stop && strcmp(stop, "0") && strcmp(stop, "1")) {
+    exit_at_finding = stop && !strcmp(stop, "2");
+    if (stop && strcmp(stop, "0") && strcmp(stop, "1") && !exit_at_finding) {
         fprintf(stderr, "observation-analysis: invalid finding stop mode\n"); exit(1);
     }
     stop_at_finding = stop && !strcmp(stop, "1");
@@ -3494,6 +3499,10 @@ void observation_analysis_init(void)
         if (errno || !*fault || *end || !target_fault_pc) {
             fprintf(stderr, "observation-analysis: invalid fault PC\n"); exit(1);
         }
+    }
+    if (exit_at_finding && (snapshot_only || !target_fault_pc)) {
+        fprintf(stderr, "observation-analysis: early stop requires a full or oracle target PC\n");
+        exit(1);
     }
     const char *cap = getenv("BINRADAR_OBS_MAX_EVENTS");
     if (cap) {

@@ -118,7 +118,8 @@ typedef struct BinradarForkserverDriver {
     uint32_t next_attempt;
     uint32_t attempt_result;
     uint32_t last_wait_result;
-    /* Resident generation only; zero disables the empty-queue cutoff. */
+    /* Resident mutations without any retention, regardless of result.
+     * Zero disables the empty-queue cutoff; attempt 1 never counts. */
     uint32_t no_observation_limit;
     uint32_t consecutive_empty_misses;
     int consecutive_bad_attempts;

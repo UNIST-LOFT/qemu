@@ -19,6 +19,7 @@
 #include "exec/exec-all.h"
 #include <sys/syscall.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -185,6 +186,10 @@ typedef struct SnapshotReplayPlan {
     bool external_unsupported;
 } SnapshotReplayPlan;
 static GArray *snapshot_replay_plans;
+static bool snapshot_replay_strict;
+static int snapshot_cancel_fd = -1;
+static int snapshot_patch_fd = -1;
+static int snapshot_capture_fd = -1;
 /* FD -> open-file description. A fresh open never inherits the old ID,
  * even when it returns the same FD, flags and inode. */
 static GHashTable *snapshot_guest_fds;
@@ -322,6 +327,7 @@ void check_all_env_var(void) {
     check_env_var("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
     check_env_var("BINRADAR_REPLAY_CHILD_TIMEOUT");
     check_env_var("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT");
+    check_env_var("BINRADAR_REPLAY_STRICT_AUDIT");
     check_env_var("BINRADAR_FORKSERVER_ITERATION_TIMEOUT");
     // Memcheck related
     check_env_var("BINRADAR_MEMCHECK_ENABLE");
@@ -622,6 +628,15 @@ void snapshot_init_binradar_patch_shm(uintptr_t key) {
     binradar_manager = g_new0(BinradarManager, 1);
     binradar_manager->replay_mode =
         g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0;
+    if (binradar_manager->replay_mode) {
+        snapshot_replay_strict = g_strcmp0(getenv("BINRADAR_REPLAY_STRICT_AUDIT"), "1") == 0;
+        var = getenv("BINRADAR_REPLAY_CANCEL_FD");
+        if (var) snapshot_cancel_fd = atoi(var);
+    }
+    var = getenv("PATCH_FD");
+    if (var) snapshot_patch_fd = atoi(var);
+    var = getenv("PATCH_CACHED_FD");
+    if (var) snapshot_capture_fd = atoi(var);
     binradar_manager->patch_cnt = 1;
     binradar_manager->patch_fd_r = -1;
     binradar_manager->cache_fd_r = -1;
@@ -879,10 +894,21 @@ static int log_fd = -1;
 static int diagnostic_fd = -1;
 static bool direct_stderr;
 
-bool snapshot_diagnostic_fd(int fd)
+bool snapshot_patch_output_fd(int fd)
 {
-    return fd > STDERR_FILENO &&
-        (fd == diagnostic_fd || fd == trace_fd || fd == log_fd);
+    return fd > STDERR_FILENO && (fd == snapshot_patch_fd || fd == snapshot_capture_fd);
+}
+
+bool snapshot_private_fd(int fd)
+{
+    if (fd <= STDERR_FILENO) return false;
+    if (fd == diagnostic_fd || fd == trace_fd || fd == log_fd) return true;
+    /* Children close the control channels. A subsequent guest open can
+     * legitimately reuse those numbers, but not the live capture pipes. */
+    if (!afl_fork_child && (fd == binradar_forkserver_ctrl_r ||
+        fd == binradar_forkserver_stat_w || fd == snapshot_cancel_fd)) return true;
+    return binradar_manager && (fd == binradar_manager->patch_fd_r ||
+        fd == binradar_manager->cache_fd_r || snapshot_patch_output_fd(fd));
 }
 
 static void trace_mem_init(void) {
@@ -2795,12 +2821,14 @@ SnapshotReadToken snapshot_read_access(CPUArchState *env, SnapshotMemAccess *mem
 //     fflush(stderr);
 // }
 
-/* Values obtained in the immutable prefix are inherited safely.  Only an
- * active generation/replay child can invalidate reusable observations. */
+bool snapshot_replay_auditing(void)
+{
+    return snapshot_replay_strict && afl_fork_child && snapshot_replay_active;
+}
+
 void snapshot_replay_mark_external(void)
 {
-    if (afl_fork_child && snapshot_replay_active &&
-        snapshot_replay_external != NULL) {
+    if (snapshot_replay_auditing()) {
         __atomic_store_n(snapshot_replay_external, 1u, __ATOMIC_RELEASE);
     }
 }
@@ -2910,7 +2938,7 @@ const char *snapshot_replay_mapping_refusal(int nr, abi_ulong addr, abi_ulong le
                                             abi_ulong arg3, abi_ulong flags,
                                             abi_ulong new_addr)
 {
-    if (!snapshot_replay_identity(false)) return NULL;
+    if (!snapshot_replay_auditing()) return NULL;
     if (nr == TARGET_NR_mmap && !(flags & TARGET_MAP_FIXED)) return NULL;
     if (!snapshot_page_span(addr, len, &len)) return "mapping-range-overflow";
     if (nr == TARGET_NR_mprotect) {
@@ -2998,6 +3026,7 @@ static bool snapshot_replay_path_valid(const SnapshotReplayPath *binding)
  * A changed name permanently disqualifies reuse, including cache hits. */
 static bool snapshot_replay_paths_valid(void)
 {
+    if (!snapshot_replay_strict) return true;
     const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
     const char *reason;
     struct stat now;
@@ -3074,8 +3103,7 @@ static const char *snapshot_replay_mmap(abi_long result, uintptr_t len,
  * target conversion, guest-pointer checks, return value and provenance path. */
 const char *snapshot_replay_project_stat(int fd, struct stat *st)
 {
-    if (!afl_fork_child || !snapshot_replay_active ||
-        snapshot_replay_external == NULL) return NULL;
+    if (!snapshot_replay_auditing()) return NULL;
     SnapshotReplayInput *input = snapshot_replay_input(fd);
     /* The private observation pipe is not a replay input. Only the completed
      * syscall has both the authenticated thunk and the guest copy-out result. */
@@ -3204,8 +3232,7 @@ static void snapshot_note_patch_row(int fd)
 {
     if (!afl_fork_child || snapshot_first_patch_row || !binradar_manager ||
         !binradar_manager->cache_enabled) return;
-    const char *patch_fd = getenv("PATCH_FD");
-    if (!patch_fd || fd != atoi(patch_fd)) return;
+    if (fd != snapshot_patch_fd) return;
     snapshot_first_patch_row = true;
     ProvPublishedFinding finding;
     if (provenance_snapshot_pending_finding(&finding)) {
@@ -3233,7 +3260,9 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
     }
     bool observation_probe = snapshot_brobs_syscall(env, syscall_no,
         syscall_arg0, syscall_arg1, syscall_arg2, (abi_long)ret_val);
-    if (g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0) {
+    /* Safety refusals are independent of the optional reproducibility audit.
+     * Ordinary syscalls still reach the observation/provenance hooks below. */
+    if (snapshot_replay_strict || (afl_fork_child && snapshot_replay_active && replay_refusal)) {
         if (snapshot_guest_fds == NULL)
             snapshot_guest_fds = g_hash_table_new(g_direct_hash, g_direct_equal);
         abi_long result = (abi_long)ret_val;
@@ -3359,10 +3388,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
                      syscall_no == TARGET_NR_writev) &&
                     (fd == STDOUT_FILENO ||
                      (fd == STDERR_FILENO && direct_stderr && result >= 0) ||
-                     (getenv("PATCH_FD") != NULL &&
-                      fd == atoi(getenv("PATCH_FD"))) ||
-                     (getenv("PATCH_CACHED_FD") != NULL &&
-                      fd == atoi(getenv("PATCH_CACHED_FD"))))) break;
+                     snapshot_patch_output_fd(fd))) break;
                 reason = snapshot_replay_input_invalid(input, NULL);
                 supported = reason == NULL;
                 if (supported && (input->flags & O_ACCMODE) == O_RDONLY) {
@@ -5948,7 +5974,7 @@ static void snapshot_plan_attempt_log(
 static bool snapshot_replay_capture_input(int fd)
 {
     SnapshotReplayInput input = {.fd = fd};
-    if (snapshot_diagnostic_fd(fd)) return false;
+    if (snapshot_private_fd(fd)) return false;
     if (snapshot_replay_input(fd) != NULL) return true;
     if (snapshot_guest_fds)
         input.description = GPOINTER_TO_SIZE(g_hash_table_lookup(
@@ -5969,22 +5995,43 @@ static bool snapshot_replay_capture_input(int fd)
     return true;
 }
 
-/* Resident replay audit: record which inherited guest descriptors and
- * syscall families can be reproduced by another fork from this parent.  The
- * check is conservative: anything it cannot isolate marks the boundary
- * unsupported instead of promising a repeatable external state. */
+/* A fork shares its open-file descriptions with the snapshot parent. Record
+ * the actual readable, seekable FDs, including launch-time inheritance and
+ * O_RDWR inputs, without tracking every open and dup during the prefix. */
+static void snapshot_replay_capture_offset(int fd)
+{
+    if (snapshot_private_fd(fd)) return;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) == O_WRONLY) return;
+    off_t offset = lseek(fd, 0, SEEK_CUR);
+    if (offset < 0) return;
+    SnapshotReplayInput input = { .fd = fd, .offset = offset };
+    g_array_append_val(snapshot_replay_inputs, input);
+}
+
+static void snapshot_replay_capture_offsets(void)
+{
+    DIR *fds = opendir("/proc/self/fd");
+    if (!fds) {
+        /* procfs can be absent in a minimal chroot. */
+        int limit = getdtablesize();
+        for (int fd = 0; fd < limit; fd++) snapshot_replay_capture_offset(fd);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(fds))) {
+        if (!g_ascii_isdigit(entry->d_name[0])) continue;
+        int fd = atoi(entry->d_name);
+        if (fd != dirfd(fds)) snapshot_replay_capture_offset(fd);
+    }
+    closedir(fds);
+}
+
+/* Strict diagnostics additionally bind inherited state to the prefix. */
 static void snapshot_replay_audit(void)
 {
     snapshot_vpid = getpid();
     snapshot_vtid = syscall(SYS_gettid);
-    const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
-    if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") == 0 &&
-        snapshot_replay_named_stat(name, &snapshot_replay_testcase.identity) &&
-        S_ISREG(snapshot_replay_testcase.identity.st_mode))
-        snapshot_replay_testcase.name = name;
-    if (snapshot_replay_named_stat("/dev/null", &snapshot_replay_null.identity) &&
-        snapshot_replay_is_null(&snapshot_replay_null.identity))
-        snapshot_replay_null.name = "/dev/null";
     snapshot_replay_plans = g_array_new(FALSE, FALSE, sizeof(SnapshotReplayPlan));
     snapshot_replay_inputs = g_array_new(FALSE, FALSE, sizeof(SnapshotReplayInput));
     snapshot_replay_external = mmap(NULL, sizeof(*snapshot_replay_external),
@@ -5993,6 +6040,20 @@ static void snapshot_replay_audit(void)
         snapshot_replay_external = NULL;
         exit_with_status(1);
     }
+    if (!snapshot_replay_strict) {
+        snapshot_replay_capture_offsets();
+        log_msg("[replay] [audit] [inputs %u] [unsupported false] [strict false]\n",
+                snapshot_replay_inputs->len);
+        return;
+    }
+    const char *name = getenv("SYMBOLIC_TESTCASE_NAME");
+    if (g_strcmp0(getenv("SYMBOLIC_INJECT_INPUT_MODE"), "FROM_FILE") == 0 &&
+        snapshot_replay_named_stat(name, &snapshot_replay_testcase.identity) &&
+        S_ISREG(snapshot_replay_testcase.identity.st_mode))
+        snapshot_replay_testcase.name = name;
+    if (snapshot_replay_named_stat("/dev/null", &snapshot_replay_null.identity) &&
+        snapshot_replay_is_null(&snapshot_replay_null.identity))
+        snapshot_replay_null.name = "/dev/null";
     if (snapshot_guest_fds != NULL) {
         GHashTableIter iter;
         gpointer key;
@@ -6011,7 +6072,7 @@ static void snapshot_replay_audit(void)
      * streams gain no read/metadata capability and are rejected on use. */
     for (int fd = 0; fd < 3; fd++)
         snapshot_replay_capture_input(fd);
-    log_msg("[replay] [audit] [inputs %u] [unsupported %s]\n",
+    log_msg("[replay] [audit] [inputs %u] [unsupported %s] [strict true]\n",
             snapshot_replay_inputs->len,
             snapshot_replay_boundary_unsupported ? "true" : "false");
 }
@@ -6023,14 +6084,15 @@ static bool snapshot_replay_restore_inputs(void)
     for (guint i = 0; i < snapshot_replay_inputs->len; i++) {
         SnapshotReplayInput *input = &g_array_index(snapshot_replay_inputs,
                                                    SnapshotReplayInput, i);
-        const char *reason = snapshot_replay_input_invalid(input, NULL);
+        const char *reason = snapshot_replay_strict
+            ? snapshot_replay_input_invalid(input, NULL) : NULL;
         if (reason == NULL && !input->null_device &&
             lseek(input->fd, input->offset, SEEK_SET) != input->offset)
             reason = "input-offset-restore-failed";
         if (reason != NULL) {
             log_msg("[replay] [restore-failed] [fd %d] [reason %s]\n",
                     input->fd, reason);
-            supported = false;
+            if (snapshot_replay_strict) supported = false;
         }
     }
     if (!supported) snapshot_replay_boundary_unsupported = true;

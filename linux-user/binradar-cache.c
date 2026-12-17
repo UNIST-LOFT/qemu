@@ -1835,6 +1835,7 @@ typedef struct BinradarReplayRecord {
     char *descriptor;
     char *path;
     char *sha256;
+    guint length;
     BinradarReplayOutcome outcome;
 } BinradarReplayRecord;
 
@@ -1946,8 +1947,10 @@ bool binradar_replay_descriptor(BinradarManager *manager, const char *descriptor
     return true;
 }
 
+/* The parent owns the replay files. Check the original length even for a
+ * truncation on a record boundary. Zero means first admission. */
 static bool binradar_replay_load_capture(BinradarManager *manager,
-                                         const char *path)
+                                         const char *path, guint length)
 {
     struct stat info;
     size_t offset = 0;
@@ -1957,6 +1960,7 @@ static bool binradar_replay_load_capture(BinradarManager *manager,
     fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+        (length && info.st_size != length) ||
         (uint64_t)info.st_size > BRCACHE_MAX_CAPTURE_BYTES) {
         close(fd);
         return false;
@@ -1977,16 +1981,6 @@ static char *binradar_replay_digest(const BinradarManager *manager)
 {
     return g_compute_checksum_for_data(G_CHECKSUM_SHA256,
         manager->cache_bytes->data, manager->cache_bytes->len);
-}
-
-static bool binradar_replay_read_record(BinradarManager *manager,
-                                        const BinradarReplayRecord *record)
-{
-    if (!binradar_replay_load_capture(manager, record->path)) return false;
-    char *digest = binradar_replay_digest(manager);
-    bool match = strcmp(digest, record->sha256) == 0;
-    g_free(digest);
-    return match;
 }
 
 /* Structural validation of a whole capture stream.  Every record must have a
@@ -2094,7 +2088,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     }
     /* Structural validation is required even when the generation child's
      * external-state audit makes its result ineligible for reuse. */
-    if (!binradar_replay_load_capture(manager, path) ||
+    if (!binradar_replay_load_capture(manager, path, 0) ||
         !binradar_replay_check_capture(manager, 0)) {
         log_msg("[replay] [retain] [mutation %u] [error capture]\n", mutation);
         return false;
@@ -2132,6 +2126,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     binradar_replay_ensure_owned(manager);
     record = g_new0(BinradarReplayRecord, 1);
     record->mutation = mutation;
+    record->length = manager->cache_bytes->len;
     record->sha256 = binradar_replay_digest(manager);
     record->selected = 0;
     record->descriptor = g_strdup("p0");
@@ -2178,7 +2173,7 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
     g_free(key);
     if (exact != NULL) {
         GArray *vector = NULL;
-        if (!binradar_replay_read_record(manager, exact) ||
+        if (!binradar_replay_load_capture(manager, exact->path, exact->length) ||
             !binradar_replay_evaluate(manager, exact->selected,
                                       exact->descriptor, 2, true, &vector)) {
             return false;
@@ -2201,7 +2196,8 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
         GArray *candidate = NULL;
         bool equal;
         if (record->mutation != mutation) continue;
-        if (!binradar_replay_read_record(manager, record)) continue;
+        if (!binradar_replay_load_capture(manager, record->path, record->length))
+            continue;
         if (!binradar_replay_evaluate(manager, record->selected,
                                       record->descriptor, 2, true,
                                       &representative)) {
@@ -2326,6 +2322,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     }
     record = g_new0(BinradarReplayRecord, 1);
     record->mutation = mutation;
+    record->length = manager->cache_bytes->len;
     record->sha256 = binradar_replay_digest(manager);
     record->selected = selected;
     record->descriptor = g_strdup(descriptor);

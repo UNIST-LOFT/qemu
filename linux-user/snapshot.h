@@ -228,13 +228,16 @@ void snapshot_memcheck_helper(target_ulong addr, target_ulong size, target_ulong
  * snapshot identity. Sender conversion rewrites only its real host PID. */
 pid_t snapshot_replay_identity(bool thread);
 pid_t snapshot_replay_sender_pid(pid_t host_pid);
-/* Refuse protected replacements, file remaps, execute upgrades and shared
+/* Strict audit: refuse protected replacements, file remaps, execute upgrades and shared
  * file write upgrades before host dispatch. Private writes remain COW. */
 const char *snapshot_replay_mapping_refusal(int nr, abi_ulong addr, abi_ulong len,
                                             abi_ulong arg3, abi_ulong flags,
                                             abi_ulong new_addr);
-/* Host-only diagnostics are not guest file descriptors, even in the prefix. */
-bool snapshot_diagnostic_fd(int fd);
+/* Host channels are private even in the prefix. Only the patch writers
+ * accept guest write/writev; never allow descriptor replacement or aliasing. */
+bool snapshot_private_fd(int fd);
+bool snapshot_patch_output_fd(int fd);
+bool snapshot_replay_auditing(void);
 /* Successful pre-snapshot mapping changes, then one-time installation of
  * runtime ELF/TLS mutation exclusions at the actual snapshot boundary. */
 void snapshot_elf_mapping(CPUArchState *env, uintptr_t nr, uintptr_t a0,
@@ -245,7 +248,7 @@ void snapshot_elf_protect_runtime(CPUArchState *env);
  * in existing shared memory. Never publishes guest evidence. */
 void snapshot_record_host_failure(int host_signal, uintptr_t host_fault_addr);
 
-/* Mark post-snapshot nondeterminism without changing guest execution. */
+/* Strict audit: mark post-snapshot nondeterminism without changing execution. */
 void snapshot_replay_mark_external(void);
 /* Exact marked thunk plus live private pipe identity; never a generic fd exemption. */
 bool snapshot_observation_probe(CPUArchState *env, uintptr_t nr,

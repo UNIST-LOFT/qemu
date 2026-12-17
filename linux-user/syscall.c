@@ -7428,22 +7428,24 @@ static int host_to_target_cpu_mask(const unsigned long *host_mask,
     return 0;
 }
 
-/* Never dispatch guest operations on the private diagnostics stream, even
- * before the snapshot. In particular, dup2/dup3 can replace its destination
+/* Never dispatch guest operations on private channels except patch output,
+ * even before the snapshot. In particular, dup2/dup3 can replace a destination
  * without a close syscall, and splice/sendfile can write without write(2). */
-static bool diagnostic_fd_operation(int nr, int fd, int arg2, int arg3,
+static bool private_fd_operation(int nr, int fd, int arg2, int arg3,
                                      abi_ulong flags, int map_fd)
 {
     switch (nr) {
     case TARGET_NR_dup2: case TARGET_NR_dup3:
     case TARGET_NR_tee: case TARGET_NR_sendfile:
-        return snapshot_diagnostic_fd(fd) || snapshot_diagnostic_fd(arg2);
+        return snapshot_private_fd(fd) || snapshot_private_fd(arg2);
     case TARGET_NR_splice:
-        return snapshot_diagnostic_fd(fd) || snapshot_diagnostic_fd(arg3);
+        return snapshot_private_fd(fd) || snapshot_private_fd(arg3);
     case TARGET_NR_mmap:
-        return !(flags & TARGET_MAP_ANONYMOUS) && snapshot_diagnostic_fd(map_fd);
+        return !(flags & TARGET_MAP_ANONYMOUS) && snapshot_private_fd(map_fd);
+    case TARGET_NR_write: case TARGET_NR_writev:
+        return snapshot_private_fd(fd) && !snapshot_patch_output_fd(fd);
     case TARGET_NR_read: case TARGET_NR_readv: case TARGET_NR_pread64:
-    case TARGET_NR_preadv: case TARGET_NR_write: case TARGET_NR_writev:
+    case TARGET_NR_preadv:
     case TARGET_NR_pwrite64: case TARGET_NR_pwritev: case TARGET_NR_vmsplice:
     case TARGET_NR_close: case TARGET_NR_dup: case TARGET_NR_fcntl:
     case TARGET_NR_fstat: case TARGET_NR_newfstatat: case TARGET_NR_fstatfs:
@@ -7456,7 +7458,7 @@ static bool diagnostic_fd_operation(int nr, int fd, int arg2, int arg3,
     case TARGET_NR_fdatasync: case TARGET_NR_sync_file_range:
     case TARGET_NR_fsetxattr: case TARGET_NR_fremovexattr:
     case TARGET_NR_fgetxattr: case TARGET_NR_flistxattr:
-        return snapshot_diagnostic_fd(fd);
+        return snapshot_private_fd(fd);
     default:
         return false;
     }
@@ -7515,8 +7517,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                             abi_long arg5, abi_long arg6, abi_long arg7,
                             abi_long arg8, const char **replay_refusal)
 {
-    if (diagnostic_fd_operation(num, arg1, arg2, arg3, arg4, arg5)) {
-        *replay_refusal = "host-diagnostic-fd";
+    if (private_fd_operation(num, arg1, arg2, arg3, arg4, arg5)) {
+        *replay_refusal = "host-private-fd";
         return -TARGET_EBADF;
     }
     if (snapshot_replay_identity(false)) {
@@ -9295,7 +9297,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         if (!p) {
             return -TARGET_EFAULT;
         }
-        if (snapshot_replay_identity(false) && arg2 == sizeof(uint64_t) &&
+        if (snapshot_replay_auditing() && arg2 == sizeof(uint64_t) &&
             arg3 == GRND_NONBLOCK && qemu_guest_random_seeded()) {
             /* Advance only this fork's copy of the guest stream. A writable
              * mapping can still fault past EOF: let the kernel perform the
@@ -9306,7 +9308,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             qemu_guest_getrandom_nofail(&bytes, sizeof(bytes));
             ret = get_errno(process_vm_writev(getpid(), &local, 1, &remote, 1, 0));
         } else {
-            *replay_refusal = "host-getrandom";
+            if (snapshot_replay_auditing()) *replay_refusal = "host-getrandom";
             ret = get_errno(getrandom(p, arg2, arg3));
         }
         unlock_user(p, arg1, ret);
@@ -10679,7 +10681,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         }
         /* The guest output may overlap its pathname. Decide on the locked
          * input, not a post-copy re-read of possibly overwritten bytes. */
-        if (arg4 != AT_EMPTY_PATH || *(const char *)p != '\0' || (int)arg1 == AT_FDCWD)
+        if (snapshot_replay_auditing() &&
+            (arg4 != AT_EMPTY_PATH || *(const char *)p != '\0' || (int)arg1 == AT_FDCWD))
             *replay_refusal = "post-snapshot-path-lookup";
         ret = get_errno(fstatat(arg1, path(p), &st, arg4));
         if (!*replay_refusal && !is_error(ret))

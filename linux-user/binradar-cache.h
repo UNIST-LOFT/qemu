@@ -241,7 +241,8 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
 /* Validate a committed generation patch-zero capture, registering it as a
  * representative only when reusable and the immutable oracle is available.
  * A valid but ineligible capture still returns true. Eligible captures are
- * linked into the private replay directory and bound to their original digest. */
+ * linked into the private replay directory. The digest identifies the bytes at
+ * admission; reuse checks framing, original length and vectors, not a new hash. */
 bool binradar_replay_register_capture(BinradarManager *manager,
                                      uint32_t mutation, const char *path,
                                      BinradarReplayOutcome outcome,

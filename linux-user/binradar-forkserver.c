@@ -413,9 +413,7 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
 {
     if (driver == NULL) return BINRADAR_FORKSERVER_STOP_EXHAUSTED;
     driver->attempt_result = (uint32_t)attempt_result;
-    if (attempt_result != BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
-        driver->consecutive_empty_misses = 0;
-    }
+    if (driver->retained_mutations != 0) driver->consecutive_empty_misses = 0;
     if (attempt_result == BINRADAR_FORKSERVER_ATTEMPT_CAPACITY) {
         return BINRADAR_FORKSERVER_STOP_CAPACITY;
     }
@@ -448,12 +446,11 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
                 remaining_plans);
         return BINRADAR_FORKSERVER_STOP_FAILURE_LIMIT;
     }
-    /* A site miss is not an engine failure. Bound only a resident queue
-     * that has never delivered a useful plan; ordinary sweeps and genuinely
-     * exhausted queues retain their existing accounting and disposition. */
+    /* The wire name is historical. Bound work until the first retention,
+     * including completed but unusable or audit-excluded mutations. */
+    if (driver->retained_mutations > 0) driver->consecutive_empty_misses = 0;
     if (driver->replay_mode && driver->no_observation_limit > 0 &&
-        driver->retained_mutations == 0 &&
-        attempt_result == BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION) {
+        driver->retained_mutations == 0 && !baseline_attempt) {
         driver->consecutive_empty_misses++;
         if (remaining_plans > 0 && driver->consecutive_empty_misses >=
                 driver->no_observation_limit) {
@@ -510,4 +507,5 @@ void binradar_forkserver_child_close(const BinradarForkserverDriver *driver)
     if (driver == NULL) return;
     close(driver->control_fd);
     close(driver->status_fd);
+    if (driver->replay_mode) close(driver->cancel_fd);
 }

@@ -4615,17 +4615,14 @@ static void test_replay_cache_neutral_and_eligibility(void)
     representative_path = g_strdup(result.capture);
     g_free(result.capture);
     result.capture = NULL;
-    /* Change an unused register in place without changing the branch vector.
-     * Neither lookup mode may bind the old outcome to the changed bytes. */
-    int fd = open(path, O_WRONLY);
-    uint64_t changed = 99;
-    off_t offset = (uint8_t *)&captures[0].regs[15] - (uint8_t *)captures;
-    CHECK(fd >= 0 && pwrite(fd, &changed, sizeof(changed), offset) == sizeof(changed) &&
+    /* A complete first hit alone still parses, but is not the admitted vector. */
+    CHECK(truncate(representative_path, sizeof(captures[0])) == 0 &&
               !binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
               !binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result),
-          "changed generation bytes invalidate exact and vector replay");
-    CHECK(fd >= 0 && pwrite(fd, &captures[0].regs[15], sizeof(changed), offset) == sizeof(changed) &&
-              close(fd) == 0, "restore the original immutable test capture");
+          "loss of a whole record invalidates exact and vector replay");
+    CHECK(g_file_set_contents(representative_path, (const char *)captures,
+                              sizeof(captures), NULL),
+          "restore the complete generation capture");
     CHECK(binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH,
@@ -5362,7 +5359,8 @@ static void test_first_action_finding_order(void)
             afl_fork_child = 1;
             use_log = 1;
             log_fd = fileno(stream);
-            g_setenv("PATCH_FD", "42", TRUE);
+            snapshot_patch_fd = 42;
+            snapshot_first_patch_row = false;
             snapshot_note_patch_row(41);
             if (!before) snapshot_note_patch_row(42);
             pending->tagged.payload.access_pc = 0x400180;
@@ -5544,6 +5542,32 @@ static void test_request_collection_aggregation(void)
     g_free(path);
 }
 
+static void test_replay_input_offset_restore(void)
+{
+    FILE *input = tmpfile();
+    CHECK(input != NULL, "create seekable O_RDWR replay input");
+    if (!input) return;
+    int fd = fileno(input);
+    CHECK(write(fd, "abc", 3) == 3 && lseek(fd, 1, SEEK_SET) == 1,
+          "prepare a nonzero snapshot input offset");
+    snapshot_replay_inputs = g_array_new(FALSE, FALSE, sizeof(SnapshotReplayInput));
+    int alias = dup(fd);
+    CHECK(alias >= 0, "duplicate input description");
+    if (alias >= 0) {
+        snapshot_replay_capture_offset(alias);
+        snapshot_replay_capture_offset(fd);
+        close(alias);
+        char byte;
+        CHECK(read(fd, &byte, 1) == 1 && byte == 'b' &&
+              snapshot_replay_restore_inputs() && !snapshot_replay_boundary_unsupported &&
+              read(fd, &byte, 1) == 1 && byte == 'b',
+              "failed restore does not block the next input or poison the boundary");
+    }
+    g_array_free(snapshot_replay_inputs, TRUE);
+    snapshot_replay_inputs = NULL;
+    fclose(input);
+}
+
 /* Exact diagnostic negatives do not imply capture/vector equivalence. */
 static void test_replay_failure_memo(void)
 {
@@ -5646,14 +5670,15 @@ static void test_replay_no_observation_limit(const int cancel[2], const char *ke
         CHECK(binradar_forkserver_driver_init(&driver, cancel[0], cancel[1]),
               "short resident limit initializes");
         driver.bad_attempt_limit = 3;
-        CHECK(resident_miss(&driver, 4) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+        CHECK(binradar_forkserver_stop_reason(
+                  &driver, BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, false, false,
+                  false, true, 5) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+              resident_miss(&driver, 4) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
               binradar_forkserver_stop_reason(
                   &driver, result, result != BINRADAR_FORKSERVER_ATTEMPT_COMPLETED,
                   result == BINRADAR_FORKSERVER_ATTEMPT_TIMEOUT, false, false, 3) ==
-                  BINRADAR_FORKSERVER_STOP_CONTINUE &&
-              resident_miss(&driver, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
-              resident_miss(&driver, 1) == BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT,
-              "a different result restarts the entire miss window");
+                  BINRADAR_FORKSERVER_STOP_NO_OBSERVATION_LIMIT,
+              "only mutations count, regardless of why none was retained");
     }
     g_unsetenv(key);
 }
@@ -6657,6 +6682,7 @@ int main(void)
     test_binradar_window_keeps_snapshot_budget();
     test_request_collection_aggregation();
     test_forkserver_continuation_policy();
+    test_replay_input_offset_restore();
     test_replay_failure_memo();
     test_replay_child_deadline();
     test_invalid_patch_result();
