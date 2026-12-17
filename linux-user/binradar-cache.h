@@ -6,7 +6,7 @@
 #include "sbsv.h"
 
 #define BRCACHE_SNAPSHOT_MAGIC 0x48435242u
-#define BRCACHE_SNAPSHOT_VERSION 3u
+#define BRCACHE_SNAPSHOT_VERSION 4u
 #define BRCACHE_FLAG_TRUNCATED 1u
 #define BRCACHE_FLAG_CWE805 2u
 #define BRCACHE_FLAG_INVALID 4u
@@ -116,7 +116,8 @@ typedef struct BinradarPatchSelector {
     char descriptor[];
 } BinradarPatchSelector;
 
-/* Payload: clamps if flagged, registers, stack, padded statuses, u64 values. */
+/* Payload: v3 dense or v4 count/indexed clamps if flagged, registers, stack,
+ * padded statuses, u64 values. V4 clamp entries are packed u32/u64/u64. */
 typedef struct BinradarSnapshotHeader {
     uint32_t magic;
     uint32_t version;

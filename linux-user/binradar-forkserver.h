@@ -87,8 +87,8 @@ typedef enum BinradarForkserverStopReason {
     BINRADAR_FORKSERVER_STOP_BASELINE_UNAVAILABLE = 2,
     /* The bounded consecutive-bad-attempt counter was reached. */
     BINRADAR_FORKSERVER_STOP_FAILURE_LIMIT = 3,
-    /* A child died from an unexplained host signal without publishing: the
-     * engine is broken and must not be forked into again. */
+    /* Host signal on the baseline, or non-local termination (including
+     * resource limits) on a mutation. No further generation is safe. */
     BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE = 4,
     /* Incomplete collection: discard this attempt and never sweep again. */
     BINRADAR_FORKSERVER_STOP_CAPACITY = 5,
@@ -172,12 +172,13 @@ int binradar_forkserver_wait_child(
  * the attempt was discarded (no-observation misses excepted: they are ordinary
  * mutation misses and are cheap) and when a deadline killed a child, because
  * one deadline kill costs a whole child/attempt budget.  It resets only after
- * a usable completed attempt that no deadline interrupted.  engine_failure
- * marks an unexplained host death of the engine itself. */
+ * a usable completed attempt that no deadline interrupted. host_signal is
+ * zero unless a naturally signalled child invalidated the exit record.
+ * Mutation-local faults count once, like other discarded unusable exits. */
 BinradarForkserverStopReason binradar_forkserver_stop_reason(
     BinradarForkserverDriver *driver,
     BinradarForkserverAttemptResult attempt_result, bool discarded,
-    bool deadline_kill, bool engine_failure, bool baseline_attempt,
+    bool deadline_kill, int host_signal, bool baseline_attempt,
     uint32_t remaining_plans);
 bool binradar_forkserver_send_summary(
     BinradarForkserverDriver *driver, uint32_t representative_runs,

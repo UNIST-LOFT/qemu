@@ -6211,6 +6211,11 @@ static void snapshot_replay_commit_plan(
     if (feedback_dir != NULL && feedback_dir[0] == '/') {
         capture = g_strdup_printf("%s/iteration-%08u-patch-%08u.brch",
                                   feedback_dir, attempt, 0u);
+        if (!g_file_test(capture, G_FILE_TEST_EXISTS)) {
+            char *compressed = g_strconcat(capture, ".zlib", NULL);
+            g_free(capture);
+            capture = compressed;
+        }
     }
     BinradarReplayOutcome outcome = diagnostic->patch0_exit.crashed
         ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH : BINRADAR_REPLAY_OUTCOME_NORMAL;
@@ -6637,7 +6642,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
          * publishes evidence; every other result discards the attempt. */
         BinradarForkserverAttemptResult attempt_result =
             BINRADAR_FORKSERVER_ATTEMPT_COMPLETED;
-        bool engine_failure = false;
+        int host_signal = 0;
         bool attempt_discarded = false;
         /* Set when any child of this attempt was killed by the child or
          * aggregate deadline.  Counted once per attempt, not once per child. */
@@ -6796,8 +6801,9 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 symbolic_advisor_child_uses++;
             }
 
-            if (binradar_mode)
-                engine_failure = snapshot_host_failure(wait_rc, child_status);
+            if (binradar_mode && snapshot_host_failure(wait_rc, child_status)) {
+                host_signal = WTERMSIG(child_status);
+            }
             SnapshotExitInfo *exit_info = snapshot_exit_info_ptr();
             bool exit_valid = exit_info != NULL &&
                 __atomic_load_n(&exit_info->valid, __ATOMIC_ACQUIRE) != 0;
@@ -7136,8 +7142,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
         BinradarForkserverStopReason stop_reason =
             binradar_forkserver_stop_reason(
                 &driver, attempt_result, attempt_discarded, deadline_kill,
-                binradar_mode && engine_failure,
-                binradar_mode && attempt == 1, remaining_plans);
+                host_signal, binradar_mode && attempt == 1, remaining_plans);
         /* Only a committed artifact baseline establishes the immutable
          * oracle. Do not override discarded baselines or engine failures.
          * Keep the actual queue size and stay at the FINISH boundary. */

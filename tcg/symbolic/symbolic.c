@@ -1251,9 +1251,13 @@ static inline uint64_t make_mem_op_offset(uint32_t op, uint32_t idx)
 
 #define DISP_VALID_MASK (1ULL << 63)
 
-static inline uint64_t pack_disp(int32_t disp, int valid)
+/* Never save a TCG temp index in an address hint. Its last use may be the
+ * address calculation itself, before the instrumented load/store. Keep the
+ * exact displacement and recover the base from the actual address instead. */
+static inline uint64_t pack_disp(uintptr_t disp)
 {
-    return ((uint64_t)(uint32_t)disp) | (valid ? DISP_VALID_MASK : 0);
+    return disp == (uintptr_t)(int32_t)disp
+        ? DISP_VALID_MASK | (uint32_t)disp : 0;
 }
 
 static inline int32_t unpack_disp(uint64_t value)
@@ -1463,11 +1467,13 @@ static inline void add_void_call_6(void* f, TCGTemp* arg0, TCGTemp* arg1,
         *op_out = op;
 }
 
-// see tcg_gen_callN in tgc.c
-static inline void add_void_call_7(void* f, TCGTemp* arg0, TCGTemp* arg1,
+/* Load observations follow the real access and consume only private copies.
+ * A store observation precedes it: the original pointer and value still have
+ * users and must keep the deaths assigned to the store by TCG. */
+static inline void add_memory_call(void* f, TCGTemp* arg0, TCGTemp* arg1,
                                    TCGTemp* arg2, TCGTemp* arg3, TCGTemp* arg4,
                                    TCGTemp* arg5, TCGTemp* arg6, TCGOp* op_in,
-                                   TCGOp** op_out, TCGContext* tcg_ctx)
+                                   bool load, TCGContext* tcg_ctx)
 {
     assert(arg0->temp_allocated);
     assert(arg1->temp_allocated);
@@ -1477,9 +1483,8 @@ static inline void add_void_call_7(void* f, TCGTemp* arg0, TCGTemp* arg1,
     assert(arg5->temp_allocated);
     assert(arg6->temp_allocated);
 
-    // FixMe: check 32 bit, check other archs
-    TCGOpcode opc   = INDEX_op_call;
-    TCGOp*    op    = tcg_op_insert_before(tcg_ctx, op_in, opc);
+    TCGOp *op = load ? tcg_op_insert_after(tcg_ctx, op_in, INDEX_op_call)
+                     : tcg_op_insert_before(tcg_ctx, op_in, INDEX_op_call);
     op->args[0]     = temp_arg(arg0);
     op->args[1]     = temp_arg(arg1);
     op->args[2]     = temp_arg(arg2);
@@ -1491,43 +1496,10 @@ static inline void add_void_call_7(void* f, TCGTemp* arg0, TCGTemp* arg1,
     op->args[8]     = 0; // flags
     TCGOP_CALLI(op) = 7; // input args
     TCGOP_CALLO(op) = 0; // ret args
-
-    if (op_out)
-        *op_out = op;
-}
-
-// see tcg_gen_callN in tgc.c
-static inline void add_void_call_8(void* f, TCGTemp* arg0, TCGTemp* arg1,
-                                   TCGTemp* arg2, TCGTemp* arg3, TCGTemp* arg4,
-                                   TCGTemp* arg5, TCGTemp* arg6, TCGTemp* arg7, TCGOp* op_in,
-                                   TCGOp** op_out, TCGContext* tcg_ctx)
-{
-    assert(arg0->temp_allocated);
-    assert(arg1->temp_allocated);
-    assert(arg2->temp_allocated);
-    assert(arg3->temp_allocated);
-    assert(arg4->temp_allocated);
-    assert(arg5->temp_allocated);
-    assert(arg6->temp_allocated);
-    assert(arg7->temp_allocated);
-    // FixMe: check 32 bit, check other archs
-    TCGOpcode opc   = INDEX_op_call;
-    TCGOp*    op    = tcg_op_insert_before(tcg_ctx, op_in, opc);
-    op->args[0]     = temp_arg(arg0);
-    op->args[1]     = temp_arg(arg1);
-    op->args[2]     = temp_arg(arg2);
-    op->args[3]     = temp_arg(arg3);
-    op->args[4]     = temp_arg(arg4);
-    op->args[5]     = temp_arg(arg5);
-    op->args[6]     = temp_arg(arg6);
-    op->args[7]     = temp_arg(arg7);
-    op->args[8]     = (uintptr_t)f;
-    op->args[9]     = 0; // flags
-    TCGOP_CALLI(op) = 8; // input args
-    TCGOP_CALLO(op) = 0; // ret args
-
-    if (op_out)
-        *op_out = op;
+    op->life = DEAD_ARG * ((1u << TCGOP_CALLI(op)) - 1);
+    if (!load) {
+        op->life &= ~((DEAD_ARG << 1) | (DEAD_ARG << 5));
+    }
 }
 
 /* Instrumentation runs after liveness. Transfer a dead output's last use to
@@ -1565,42 +1537,6 @@ static inline TCGOp *add_movi_after(TCGTemp *dest, uintptr_t value,
     op->args[0] = temp_arg(dest);
     op->args[1] = value;
     return op;
-}
-
-/* Insert a helper after the operation whose result it consumes.  The main
- * translation walk snapshots each original operation's successor, so this
- * generated call is not instrumented a second time. */
-static inline void add_void_call_8_after(
-    void *f, TCGTemp *arg0, TCGTemp *arg1, TCGTemp *arg2, TCGTemp *arg3,
-    TCGTemp *arg4, TCGTemp *arg5, TCGTemp *arg6, TCGTemp *arg7,
-    TCGOp *op_in, TCGOp **op_out, TCGContext *tcg_ctx)
-{
-    assert(arg0->temp_allocated);
-    assert(arg1->temp_allocated);
-    assert(arg2->temp_allocated);
-    assert(arg3->temp_allocated);
-    assert(arg4->temp_allocated);
-    assert(arg5->temp_allocated);
-    assert(arg6->temp_allocated);
-    assert(arg7->temp_allocated);
-
-    TCGOp *op = tcg_op_insert_after(tcg_ctx, op_in, INDEX_op_call);
-    op->args[0] = temp_arg(arg0);
-    op->args[1] = temp_arg(arg1);
-    op->args[2] = temp_arg(arg2);
-    op->args[3] = temp_arg(arg3);
-    op->args[4] = temp_arg(arg4);
-    op->args[5] = temp_arg(arg5);
-    op->args[6] = temp_arg(arg6);
-    op->args[7] = temp_arg(arg7);
-    op->args[8] = (uintptr_t)f;
-    op->args[9] = 0;
-    TCGOP_CALLI(op) = 8;
-    TCGOP_CALLO(op) = 0;
-
-    if (op_out) {
-        *op_out = op;
-    }
 }
 
 static inline bool check_pool_expr_capacity(size_t count)
@@ -3706,8 +3642,7 @@ static void add_consistency_check_load(Expr* e, uintptr_t addr, size_t size)
 
 static inline void qemu_load_helper(CPUArchState *env, uintptr_t orig_addr,
                                     uintptr_t mem_op_offset, uintptr_t packed_idx,
-                                    uintptr_t load_pc, uintptr_t base_val,
-                                    uintptr_t disp_pack,
+                                    uintptr_t load_pc, uintptr_t disp_pack,
                                     uintptr_t loaded_value)
 {
     uintptr_t addr_idx = UNPACK_0(packed_idx);
@@ -4033,6 +3968,7 @@ load_observation:;
         const char *reg_name = snapshot_mem_region_str(mr);
         if (disp_is_valid(disp_pack)) {
             int32_t disp = unpack_disp(disp_pack);
+            uintptr_t base_val = orig_addr - disp;
             trace_mem("[loadh] [val] [reg %s] [pc 0x%lx] [addr 0x%lx] [base 0x%lx] [disp %d] [reg-base 0x%lx] [size 0x%lx] [val %lx] [is-ptr %d]\n",
                       reg_name, current_tb_pc, addr, base_val, disp, mr->base,
                       size, val, is_ptr);
@@ -4479,8 +4415,7 @@ static inline void qemu_store_helper(CPUArchState *env,
                                      uintptr_t addr_idx, 
                                      uintptr_t val_idx, 
                                      uintptr_t concrete_val,
-                                     uintptr_t base_val,
-                                    uintptr_t disp_pack)
+                                     uintptr_t disp_pack)
 {
     TCGMemOp  mem_op = get_mem_op(mem_op_offset);
     uintptr_t offset = get_mem_offset(mem_op_offset);
@@ -4525,6 +4460,7 @@ static inline void qemu_store_helper(CPUArchState *env,
         const char *reg_name = snapshot_mem_region_str(mr);
         if (disp_is_valid(disp_pack)) {
             int32_t disp = unpack_disp(disp_pack);
+            uintptr_t base_val = orig_addr - disp;
             trace_mem("[storeh] [val] [reg %s] [pc 0x%lx] [addr 0x%lx] [base 0x%lx] [disp %d] [reg-base 0x%lx] [size 0x%lx] [val %lx] [is-ptr %d]\n", reg_name, current_tb_pc, addr, base_val, disp, mr->base, size, concrete_val, is_ptr);
         } else {
             uintptr_t base_fallback = 0;
@@ -6861,13 +6797,6 @@ typedef struct {
     uintptr_t const_value;
 } TCGTempStaticState;
 
-typedef struct {
-    uint8_t  is_valid;
-    uint8_t  base_is_named;
-    int32_t  disp;
-    uintptr_t base_temp_idx;
-} TempAddrHint;
-
 static inline int detect_load_loop(TCGContext* tcg_ctx)
 {
     uintptr_t first_instr   = 0;
@@ -7458,6 +7387,7 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
 #endif
     if (symbolic_mode == 0)
         return 0;
+    memset(used_temps_idxs, 0, sizeof(used_temps_idxs));
     /* The entrypoint itself may be a model/PLT address (e.g. malloc@plt).
      * Its TB is translated while mode == 2 (post-dispatch re-lookup), so the
      * mode-2 gate below would skip the entrypoint instrumentation entirely
@@ -7522,7 +7452,7 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
     }
 
     TCGTempStaticState temp_static_state[TCG_MAX_TEMPS] = {0};
-    TempAddrHint temp_addr_hint[TCG_MAX_TEMPS] = {0};
+    uint64_t temp_disp[TCG_MAX_TEMPS] = {0};
 
     if (instrument && 0) {
         detect_load_loop(tcg_ctx);
@@ -7554,7 +7484,9 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
         next_original_op = QTAILQ_NEXT(op, link);
         /* Scratch tracking walks only original ops. A last use transferred
          * to inserted instrumentation still ends before next_original_op. */
-        unsigned life = op->life / DEAD_ARG;
+        const unsigned deaths = op->life / DEAD_ARG;
+        const size_t outputs = tcg_op_first_iarg(op);
+        uint64_t output_disp = 0;
 #if 0
         for (size_t idx = 0; idx < op_to_add_size; idx++) {
             tcg_op_insert_before_op(tcg_ctx, op, op_to_add[idx]);
@@ -7692,11 +7624,6 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                                     tcg_ctx);
                     tcg_temp_free_internal(t_idx);
 #endif
-                    // static analysis
-                    temp_static_state[temp_idx(t)].is_alive    = 1;
-                    temp_static_state[temp_idx(t)].is_const    = 1;
-                    temp_static_state[temp_idx(t)].const_value = op->args[1];
-                    temp_addr_hint[temp_idx(t)].is_valid = 0;
                 }
                 break;
 
@@ -7749,8 +7676,9 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                     tcg_temp_free_internal(t_to_idx);
                     tcg_temp_free_internal(t_from_idx);
 #endif
-                    temp_addr_hint[temp_idx(to)] =
-                        temp_addr_hint[temp_idx(from)];
+                    if (op->opc == INDEX_op_mov_i64) {
+                        output_disp = temp_disp[temp_idx(from)];
+                    }
                 }
                 break;
 
@@ -7786,7 +7714,6 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                     TCGTemp* t_out      = arg_temp(op->args[0]);
                     TCGTemp* t_a        = arg_temp(op->args[1]);
                     TCGTemp* t_b        = arg_temp(op->args[2]);
-                    temp_addr_hint[temp_idx(t_out)].is_valid = 0;
 
                     size_t size;
                     if (t_a->type == TCG_TYPE_I32) {
@@ -7822,50 +7749,16 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                     tcg_temp_free_internal(t_opkind);
                     tcg_temp_free_internal(t_packed_idx);
 #endif
-                    if (op->opc == INDEX_op_add_i64 || op->opc == INDEX_op_add_i32 ||
-                        op->opc == INDEX_op_sub_i64 || op->opc == INDEX_op_sub_i32) {
-                        size_t out_idx = temp_idx(t_out);
-                        TempAddrHint hint = {0};
-                        size_t a_idx = temp_idx(t_a);
-                        size_t b_idx = temp_idx(t_b);
-                        int a_const = temp_static_state[a_idx].is_alive &&
-                                      temp_static_state[a_idx].is_const;
-                        int b_const = temp_static_state[b_idx].is_alive &&
-                                      temp_static_state[b_idx].is_const;
-
-                        if (a_const ^ b_const) {
-                            TCGTemp* t_base = a_const ? t_b : t_a;
-                            intptr_t disp = (intptr_t)(a_const
-                                ? temp_static_state[a_idx].const_value
-                                : temp_static_state[b_idx].const_value);
-
-                            if (op->opc == INDEX_op_sub_i64 ||
-                                op->opc == INDEX_op_sub_i32) {
-                                if (!a_const && b_const) {
-                                    disp = -disp;
-                                } else {
-                                    t_base = NULL;
-                                }
-                            }
-
-                            if (t_base) {
-                                size_t base_idx = temp_idx(t_base);
-                                TempAddrHint *base_hint =
-                                    &temp_addr_hint[base_idx];
-
-                                if (base_hint->is_valid) {
-                                    hint = *base_hint;
-                                    hint.disp = (int32_t)(hint.disp + disp);
-                                } else if (!temp_static_state[base_idx].is_const) {
-                                    hint.is_valid = 1;
-                                    hint.base_is_named = t_base->name != NULL;
-                                    hint.base_temp_idx = base_idx;
-                                    hint.disp = (int32_t)disp;
-                                }
-                            }
+                    if (op->opc == INDEX_op_add_i64 || op->opc == INDEX_op_sub_i64) {
+                        size_t a = temp_idx(t_a), b = temp_idx(t_b);
+                        bool a_const = temp_static_state[a].is_alive && temp_static_state[a].is_const;
+                        bool b_const = temp_static_state[b].is_alive && temp_static_state[b].is_const;
+                        if (a_const != b_const && (b_const || op->opc == INDEX_op_add_i64)) {
+                            uintptr_t disp = temp_static_state[a_const ? a : b].const_value;
+                            if (op->opc == INDEX_op_sub_i64) disp = -disp;
+                            disp += unpack_disp(temp_disp[a_const ? b : a]);
+                            output_disp = pack_disp(disp);
                         }
-
-                        temp_addr_hint[out_idx] = hint;
                     }
                 }
                 break;
@@ -7884,7 +7777,8 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                                     tcg_ctx);
                     tcg_temp_free_internal(t_idx);
 #endif
-                    temp_addr_hint[temp_idx(t)].is_valid = 0;
+                    temp_disp[temp_idx(t)] = 0;
+                    temp_static_state[temp_idx(t)].is_alive = 0;
                 }
                 break;
 
@@ -7938,30 +7832,15 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                             get_memop(op->args[2]), get_mmuidx(op->args[2]));
                         uintptr_t packed_idx = PACK_0(0, temp_idx(t_ptr));
                         packed_idx = PACK_1(packed_idx, temp_idx(t_val));
-                        uintptr_t disp_pack_value = 0;
+                        uint64_t disp_pack_value = temp_disp[temp_idx(t_ptr)];
                         TCGTemp* t_mem_op =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
                         TCGTemp* t_packed_idx =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
                         TCGTemp* t_load_pc =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
-                        TCGTemp* t_base_val =
-                            new_non_conflicting_temp(TCG_TYPE_PTR);
                         TCGTemp* t_disp_pack =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
-                        bool base_value_copied = false;
-                        TempAddrHint *addr_hint =
-                            &temp_addr_hint[temp_idx(t_ptr)];
-                        if (addr_hint->is_valid &&
-                            addr_hint->base_temp_idx < TCG_MAX_TEMPS) {
-                            TCGTemp* t_base =
-                                &tcg_ctx->temps[addr_hint->base_temp_idx];
-                            MARK_TEMP_AS_ALLOCATED(t_base);
-                            tcg_mov(t_base_val, t_base, 0, 0, op, NULL, tcg_ctx);
-                            MARK_TEMP_AS_NOT_ALLOCATED(t_base);
-                            base_value_copied = true;
-                            disp_pack_value = pack_disp(addr_hint->disp, 1);
-                        }
                         TCGTemp *t_cpu_env =
                             new_non_conflicting_temp(TCG_TYPE_PTR);
                         TCGTemp *t_loaded_value =
@@ -7976,23 +7855,18 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                         post_op = add_movi_after(
                             t_packed_idx, packed_idx, post_op, tcg_ctx);
                         post_op = add_movi_after(t_load_pc, pc, post_op, tcg_ctx);
-                        if (!base_value_copied) {
-                            post_op = add_movi_after(
-                                t_base_val, 0, post_op, tcg_ctx);
-                        }
                         post_op = add_movi_after(
                             t_disp_pack, disp_pack_value, post_op, tcg_ctx);
-                        add_void_call_8_after(
-                            qemu_load_helper, t_cpu_env, t_addr_copy, t_mem_op,
-                            t_packed_idx, t_load_pc, t_base_val, t_disp_pack,
-                            t_loaded_value, post_op, NULL, tcg_ctx);
+                        add_memory_call(qemu_load_helper, t_cpu_env, t_addr_copy,
+                                        t_mem_op, t_packed_idx, t_load_pc,
+                                        t_disp_pack, t_loaded_value, post_op,
+                                        true, tcg_ctx);
                         MARK_TEMP_AS_NOT_ALLOCATED(t_val);
                         tcg_temp_free_internal(t_loaded_value);
                         tcg_temp_free_internal(t_addr_copy);
                         tcg_temp_free_internal(t_mem_op);
                         tcg_temp_free_internal(t_packed_idx);
                         tcg_temp_free_internal(t_load_pc);
-                        tcg_temp_free_internal(t_base_val);
                         tcg_temp_free_internal(t_disp_pack);
                         tcg_temp_free_internal(t_cpu_env);
 #endif
@@ -8059,38 +7933,22 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                             new_non_conflicting_temp(TCG_TYPE_PTR);
                         tcg_movi(t_val_idx, (uintptr_t)temp_idx(t_val), 0, op,
                                  NULL, tcg_ctx);
-                        TCGTemp* t_base_val =
-                                new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_base_val, 0, 0, op, NULL, tcg_ctx);
                         TCGTemp* t_disp_pack =
-                                new_non_conflicting_temp(TCG_TYPE_PTR);
-                        tcg_movi(t_disp_pack, 0, 0, op, NULL, tcg_ctx);
-                        TempAddrHint *addr_hint =
-                            &temp_addr_hint[temp_idx(t_ptr)];
-                        if (addr_hint->is_valid &&
-                            addr_hint->base_temp_idx < TCG_MAX_TEMPS) {
-                            TCGTemp* t_base =
-                                &tcg_ctx->temps[addr_hint->base_temp_idx];
-                            MARK_TEMP_AS_ALLOCATED(t_base);
-                            tcg_mov(t_base_val, t_base, 0, 0, op, NULL, tcg_ctx);
-                            MARK_TEMP_AS_NOT_ALLOCATED(t_base);
-                            tcg_movi(t_disp_pack,
-                                     pack_disp(addr_hint->disp, 1), 0, op, NULL,
-                                     tcg_ctx);
-                        }
+                            new_non_conflicting_temp(TCG_TYPE_PTR);
+                        tcg_movi(t_disp_pack, temp_disp[temp_idx(t_ptr)], 0,
+                                 op, NULL, tcg_ctx);
                         TCGTemp *t_cpu_env = new_non_conflicting_temp(TCG_TYPE_PTR);
                         tcg_movi(t_cpu_env, (uintptr_t)cpu_env, 0, op, NULL, tcg_ctx);
                         MARK_TEMP_AS_ALLOCATED(t_ptr);
                         MARK_TEMP_AS_ALLOCATED(t_val);
-                        add_void_call_8(qemu_store_helper, t_cpu_env, t_ptr, t_mem_op,
-                                        t_ptr_idx, t_val_idx, t_val, t_base_val, t_disp_pack,
-                                        op, NULL, tcg_ctx);
+                        add_memory_call(qemu_store_helper, t_cpu_env, t_ptr, t_mem_op,
+                                        t_ptr_idx, t_val_idx, t_val, t_disp_pack,
+                                        op, false, tcg_ctx);
                         MARK_TEMP_AS_NOT_ALLOCATED(t_val);
                         MARK_TEMP_AS_NOT_ALLOCATED(t_ptr);
                         tcg_temp_free_internal(t_mem_op);
                         tcg_temp_free_internal(t_ptr_idx);
                         tcg_temp_free_internal(t_val_idx);
-                        tcg_temp_free_internal(t_base_val);
                         tcg_temp_free_internal(t_disp_pack);
                         tcg_temp_free_internal(t_cpu_env);
 #endif
@@ -8171,8 +8029,6 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
                             TCGTemp* t_load_pc =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
-                            TCGTemp* t_base_val =
-                                new_non_conflicting_temp(TCG_TYPE_PTR);
                             TCGTemp* t_disp_pack =
                                 new_non_conflicting_temp(TCG_TYPE_PTR);
                             TCGTemp *t_cpu_env =
@@ -8195,21 +8051,17 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                                 post_op, tcg_ctx);
                             post_op = add_movi_after(t_load_pc, pc, post_op, tcg_ctx);
                             post_op = add_movi_after(
-                                t_base_val, 0, post_op, tcg_ctx);
-                            post_op = add_movi_after(
                                 t_disp_pack, 0, post_op, tcg_ctx);
-                            add_void_call_8_after(
-                                qemu_load_helper, t_cpu_env, t_addr_copy,
-                                t_mem_op, t_packed_idx, t_load_pc, t_base_val,
-                                t_disp_pack, t_loaded_value, post_op, NULL,
-                                tcg_ctx);
+                            add_memory_call(qemu_load_helper, t_cpu_env, t_addr_copy,
+                                            t_mem_op, t_packed_idx, t_load_pc,
+                                            t_disp_pack, t_loaded_value, post_op,
+                                            true, tcg_ctx);
                             MARK_TEMP_AS_NOT_ALLOCATED(t_val);
                             tcg_temp_free_internal(t_loaded_value);
                             tcg_temp_free_internal(t_addr_copy);
                             tcg_temp_free_internal(t_mem_op);
                             tcg_temp_free_internal(t_packed_idx);
                             tcg_temp_free_internal(t_load_pc);
-                            tcg_temp_free_internal(t_base_val);
                             tcg_temp_free_internal(t_disp_pack);
                             tcg_temp_free_internal(t_cpu_env);
 
@@ -9813,16 +9665,30 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                 }
         }
 
-        // mark as free any temp that was dead at this instruction
-        if (life) {
-            for (int i = 0; life; ++i, life >>= 1) {
-                if (life & 1) {
-                    mark_temp_as_free(arg_temp(op->args[i]));
-                    temp_static_state[temp_idx(arg_temp(op->args[i]))]
-                        .is_alive = 0;
-                    temp_addr_hint[temp_idx(arg_temp(op->args[i]))]
-                        .is_valid = 0;
-                }
+        /* An input death kills the old value, not a live output that uses
+         * the same temp. Process deaths before installing new definitions,
+         * just as the register allocator does. Otherwise the very next
+         * helper can take the still-live result as scratch. */
+        unsigned life = deaths;
+        for (size_t i = 0; life; ++i, life >>= 1) {
+            if (life & 1) {
+                TCGTemp *t = arg_temp(op->args[i]);
+                mark_temp_as_free(t);
+                temp_static_state[temp_idx(t)].is_alive = 0;
+                temp_disp[temp_idx(t)] = 0;
+            }
+        }
+        for (size_t i = 0; i < outputs; ++i) {
+            if (deaths & (1u << i)) continue;
+            TCGTemp *t = arg_temp(op->args[i]);
+            mark_temp_as_in_use(t);
+            if (instrument) {
+                size_t idx = temp_idx(t);
+                bool constant = op->opc == INDEX_op_movi_i64 || op->opc == INDEX_op_movi_i32;
+                temp_static_state[idx].is_alive = constant;
+                temp_static_state[idx].is_const = constant;
+                if (constant) temp_static_state[idx].const_value = op->args[1];
+                temp_disp[idx] = output_disp;
             }
         }
 

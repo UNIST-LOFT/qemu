@@ -4071,7 +4071,8 @@ static bool predicate_branch_matches(BinradarManager *manager,
 {
     BinradarSnapshotHeader header = {
         .magic = BRCACHE_SNAPSHOT_MAGIC,
-        .version = BRCACHE_SNAPSHOT_VERSION,
+        .version = manager->cache_family == BRCACHE_FAMILY_CWE805
+            ? 3u : BRCACHE_SNAPSHOT_VERSION, /* dense clamps */
         .patch_id = 1,
         .branch = branch,
         .stack_size = manager->cache_stack_size,
@@ -4299,6 +4300,7 @@ static void test_observation_predicate_native(void)
     uint64_t clamps[256][2] = {{0}};
     clamps[0][0] = 100; clamps[0][1] = 110;
     clamps[255][0] = 0; clamps[255][1] = 100;
+    record.header.version = 3u; /* legacy dense clamp table */
     record.header.flags |= BRCACHE_FLAG_CWE805;
     record.values[0] = 105; record.values[1] = 20; record.status[1] = 0;
     record.regs[3] = 20;
@@ -4556,7 +4558,7 @@ static void test_replay_cache_neutral_and_eligibility(void)
     for (unsigned i = 0; i < 2; i++) {
         captures[i].header = (BinradarSnapshotHeader){
             .magic = BRCACHE_SNAPSHOT_MAGIC,
-            .version = BRCACHE_SNAPSHOT_VERSION,
+            .version = 3u, /* legacy dense clamp table */
             .stack_size = 8,
             .flags = BRCACHE_FLAG_CWE805,
         };
@@ -5793,11 +5795,29 @@ static void test_forkserver_continuation_policy(void)
                      BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION),
                  "no-observation") == 0,
           "attempt-result names are stable for logs");
-    /* An engine failure outranks every other classification. */
     CHECK(binradar_forkserver_stop_reason(
               &fresh, BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT, true, false,
-              true, false, 3) == BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE,
-          "an unexplained engine death reports resource-failure");
+              SIGABRT, true, 0) == BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE,
+          "a baseline engine abort is fatal");
+    BinradarForkserverDriver mutations = {.bad_attempt_limit = 2};
+    CHECK(binradar_forkserver_stop_reason(
+              &mutations, BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT, true,
+              false, SIGABRT, false, 3) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+          mutations.consecutive_bad_attempts == 1,
+          "an isolated mutation abort consumes one bad attempt");
+    CHECK(binradar_forkserver_stop_reason(
+              &mutations, BINRADAR_FORKSERVER_ATTEMPT_COMPLETED, false,
+              false, 0, false, 2) == BINRADAR_FORKSERVER_STOP_CONTINUE &&
+          mutations.consecutive_bad_attempts == 0,
+          "a healthy mutation clears the abort streak");
+    CHECK(binradar_forkserver_stop_reason(
+              &mutations, BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT, true,
+              false, SIGSEGV, false, 0) == BINRADAR_FORKSERVER_STOP_EXHAUSTED,
+          "an isolated final mutation fault respects exhaustion");
+    CHECK(binradar_forkserver_stop_reason(
+              &mutations, BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT, true,
+              false, SIGKILL, false, 3) == BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE,
+          "a resource kill remains fatal even at the bad-attempt limit");
     /* Capacity is an explicit incomplete terminal, not a bad baseline or an
      * engine failure, and never advances the consecutive failure counter. */
     fresh.consecutive_bad_attempts = 7;

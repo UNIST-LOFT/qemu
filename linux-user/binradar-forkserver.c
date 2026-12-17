@@ -408,7 +408,7 @@ int binradar_forkserver_wait_child(
 BinradarForkserverStopReason binradar_forkserver_stop_reason(
     BinradarForkserverDriver *driver,
     BinradarForkserverAttemptResult attempt_result, bool discarded,
-    bool deadline_kill, bool engine_failure, bool baseline_attempt,
+    bool deadline_kill, int host_signal, bool baseline_attempt,
     uint32_t remaining_plans)
 {
     if (driver == NULL) return BINRADAR_FORKSERVER_STOP_EXHAUSTED;
@@ -425,11 +425,20 @@ BinradarForkserverStopReason binradar_forkserver_stop_reason(
                     BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION)) {
         driver->consecutive_bad_attempts++;
     }
-    if (engine_failure) {
-        log_msg("[forkserver] [resource-failure] [attempt %u] "
-                "[consecutive-bad %d] [remaining %u]\n", driver->attempt,
-                driver->consecutive_bad_attempts, remaining_plans);
-        return BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE;
+    if (host_signal) {
+        /* A reaped mutation child can fault during translation without
+         * damaging the snapshot parent. Never retry a failed baseline or
+         * treat a resource/termination signal (e.g. SIGKILL) as local. */
+        bool isolated = !baseline_attempt &&
+            (host_signal == SIGABRT || host_signal == SIGSEGV ||
+             host_signal == SIGBUS || host_signal == SIGILL ||
+             host_signal == SIGFPE || host_signal == SIGTRAP);
+        log_msg("[forkserver] [%s] [attempt %u] [consecutive-bad %d] "
+                "[remaining %u] [signal %d]\n",
+                isolated ? "mutation-child-fault" : "resource-failure",
+                driver->attempt, driver->consecutive_bad_attempts,
+                remaining_plans, host_signal);
+        if (!isolated) return BINRADAR_FORKSERVER_STOP_RESOURCE_FAILURE;
     }
     if (baseline_attempt && discarded) {
         log_msg("[forkserver] [baseline-unavailable] [attempt %u] "

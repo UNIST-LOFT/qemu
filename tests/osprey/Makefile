@@ -407,6 +407,11 @@ cache-manifest: $(WORK)/cache_manifest
 $(WORK)/cache_manifest: cache_manifest_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) | $(WORK)
 	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< -lglib-2.0
 
+.PHONY: cache-capture
+cache-capture: $(WORK)/cache_capture
+$(WORK)/cache_capture: cache_capture_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) | $(WORK)
+	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< -lglib-2.0 -lz
+
 # GQueue frees links through GLib's slice allocator. Debug blocks makes an
 # allocator-family mismatch fail at the first queue pop instead of corrupting
 # the forkserver parent's heap after hundreds of mutation epochs.
@@ -427,7 +432,7 @@ $(MUTATION_UNIT_BIN): stage7_mutation_test.c stage7_mutation_reference.c \
 		stage7_mutation_reference.c $(MUTATION_CORE_SRC) \
 		$(OBSERVATION_SRC) $(OSPREY_ADAPTER_SRC) $(CACHE_SESSION_SRC) \
 		$(FORKSERVER_SRC) $(E9_RANGES_SRC) \
-		$(OSPREY_OBJS) $(SBSV_OBJS) -lglib-2.0 -lpthread -lm
+		$(OSPREY_OBJS) $(SBSV_OBJS) -lglib-2.0 -lpthread -lm -lz
 
 unit-stage7-mutation-asan: $(MUTATION_ASAN_BIN)
 	@ASAN_OPTIONS=detect_leaks=1 $(MUTATION_ASAN_BIN)
@@ -451,7 +456,7 @@ $(MUTATION_ASAN_BIN): stage7_mutation_test.c stage7_mutation_reference.c \
 		stage7_mutation_reference.c $(MUTATION_CORE_SRC) \
 		$(OBSERVATION_SRC) $(OSPREY_ADAPTER_SRC) $(CACHE_SESSION_SRC) \
 		$(FORKSERVER_SRC) $(E9_RANGES_SRC) \
-		$(OSPREY_ASAN_OBJS) $(SBSV_ASAN_OBJS) -lglib-2.0 -lpthread -lm
+		$(OSPREY_ASAN_OBJS) $(SBSV_ASAN_OBJS) -lglib-2.0 -lpthread -lm -lz
 
 $(SBSV_OBJS) $(SBSV_ASAN_OBJS): ../../linux-user/sbsv.h ../../linux-user/sbsv_internal.h
 
