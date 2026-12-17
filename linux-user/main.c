@@ -972,8 +972,10 @@ int main(int argc, char **argv, char **envp)
         _exit(EXIT_FAILURE);
     }
 
+    /* load_bias may now describe the interpreter. code_offset retains the
+     * main ELF bias used to load its symbols and executable segments. */
     binradar_trace_after_load(info->entry, info->start_code, info->end_code,
-                              exec_path);
+                              info->code_offset, exec_path);
 
     for (wrk = target_environ; *wrk; wrk++) {
         g_free(*wrk);

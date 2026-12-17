@@ -25,7 +25,9 @@ char *binradar_trace_rewrite_arg(const char *arg);
 int binradar_trace_suppress_write_fd(int fd);
 
 void binradar_trace_after_load(target_ulong entry, target_ulong start_code,
-                               target_ulong end_code, const char *binary);
+                               target_ulong end_code, target_ulong load_bias,
+                               const char *binary);
+target_ulong binradar_trace_image_address(target_ulong relative);
 /* ELF evidence is collected once at load time, never from guest memory. */
 void binradar_trace_load_elf(int fd, target_ulong load_bias);
 void binradar_trace_add_function(target_ulong entry, target_ulong size);

@@ -46,6 +46,7 @@
 #include "internal.h"
 
 #include "qemuafl/common.h"
+#include "qemuafl/binradar-trace.h"
 #include "qemuafl/imported/snapshot-inl.h"
 
 #include <string.h>
@@ -400,6 +401,10 @@ void afl_setup(void) {
       } else {
         n->start = strtoull(pt2, NULL, 16);
         n->end = strtoull(pt3, NULL, 16);
+        if (binradar_trace_is_enabled()) {
+          n->start = binradar_trace_image_address(n->start);
+          n->end = binradar_trace_image_address(n->end);
+        }
         n->name = NULL;
       }
       

@@ -427,28 +427,52 @@ static BinradarAddrHit *get_addr_hit(BinradarAddrHit **items, size_t *len,
     return &(*items)[(*len)++];
 }
 
+static target_ulong image_bias;
+
+/* E9 jumps and ranges may have signed offsets below the PIE image base. */
+target_ulong binradar_trace_image_address(target_ulong relative)
+{
+    target_ulong address = image_bias + relative;
+    if (((target_long)relative < 0) != (address < image_bias)) {
+        fprintf(stderr, "qemu: BinRadar image address out of range\n");
+        exit(EXIT_FAILURE);
+    }
+    return address;
+}
+
 void binradar_trace_after_load(target_ulong entry, target_ulong start_code,
-                               target_ulong end_code, const char *binary)
+                               target_ulong end_code, target_ulong load_bias,
+                               const char *binary)
 {
     if (!trace_enabled) {
         return;
     }
 
+    image_bias = load_bias;
     target_start = start_code;
     target_end = end_code;
     g_free(binary_path);
     binary_path = g_strdup(binary ? binary : "");
     patch_hit_loc = patch_loc ? patch_loc : patch_func_entry;
+    for (size_t i = 0; i < e9_relocated_calls_len; i++) {
+        BinradarRelocatedCall *call = &e9_relocated_calls[i];
+        call->jump_addr = binradar_trace_image_address(call->jump_addr);
+        call->call_site = binradar_trace_image_address(call->call_site);
+        call->ret_addr = binradar_trace_image_address(call->ret_addr);
+    }
+    trace_log("[main-image] [load-bias 0x%" PRIx64 "]", (uint64_t)image_bias);
 
     trace_log("[asan] [mode %s]", asan_mode);
     trace_log("[entry] [address 0x%" PRIx64 "]", (uint64_t)entry);
     if (patch_hit_loc) {
         trace_log("[patch-info] [set true] [location 0x%" PRIx64 "]", (uint64_t)patch_hit_loc);
+        patch_hit_loc = binradar_trace_image_address(patch_hit_loc);
     } else {
         trace_log("[patch-info] [set false] [location 0]");
     }
     if (patch_func_entry) {
         trace_log("[patch-func-entry] [set] [set true] [location 0x%" PRIx64 "]", (uint64_t)patch_func_entry);
+        patch_func_entry = binradar_trace_image_address(patch_func_entry);
     } else {
         trace_log("[patch-func-entry] [set] [set false] [location 0]");
     }
@@ -915,7 +939,18 @@ static char *resolve_addr(target_ulong addr)
 
 static bool in_target(target_ulong addr)
 {
-    return target_start && target_end && addr >= target_start && addr < target_end;
+    if (target_start && target_end && addr >= target_start && addr < target_end) {
+        return true;
+    }
+    /* E9 can map code outside the ELF's executable segments. Report that
+     * PC itself: the host's exact E9 map decides whether it has an identity. */
+    for (struct vmrange *range = afl_instr_code; range; range = range->next) {
+        if (!range->exclude && !range->name &&
+            addr >= range->start && addr < range->end) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int cmp_addr_hit(const void *a, const void *b)
@@ -987,7 +1022,7 @@ static void print_stacktrace(target_ulong pc, target_ulong fault_addr)
     if (fault_idx >= 0) {
         symbol = resolve_addr(fault_addr);
         trace_log("[fault-addr] [idx %d] [addr 0x%" PRIx64 "] [symbol %s]",
-                  fault_idx, (uint64_t)fault_addr, symbol);
+                  fault_idx, (uint64_t)(fault_addr - image_bias), symbol);
         g_free(symbol);
     }
 }
@@ -1047,7 +1082,7 @@ static void print_patch_summary(void)
     qsort(func_hits, func_hits_len, sizeof(*func_hits), cmp_func_hit);
     for (i = 0; i < func_hits_len; i++) {
         trace_log("[patch-func] [location 0x%" PRIx64 "] [entry 0x%" PRIx64 "] [hits %" PRIu64 "]",
-                  (uint64_t)patch_hit_loc, (uint64_t)func_hits[i].entry,
+                  (uint64_t)patch_hit_loc, (uint64_t)(func_hits[i].entry - image_bias),
                   func_hits[i].hits);
     }
 }
