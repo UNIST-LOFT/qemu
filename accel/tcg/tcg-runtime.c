@@ -415,7 +415,8 @@ __thread struct shadow_stack qasan_shadow_stack;
 
 void asan_giovese_populate_context(struct call_context* ctx, target_ulong pc) {
 
-  ctx->size = MIN(qasan_shadow_stack.size, qasan_max_call_stack -1) +1;
+  int depth = qasan_shadow_stack.size > 0 ? qasan_shadow_stack.size : 0;
+  ctx->size = MIN(depth, qasan_max_call_stack -1) +1;
   ctx->addresses = calloc(sizeof(void*), ctx->size);
   
 #ifdef __NR_gettid
@@ -429,17 +430,18 @@ void asan_giovese_populate_context(struct call_context* ctx, target_ulong pc) {
 
   ctx->addresses[0] = pc;
   
-  if (qasan_shadow_stack.size <= 0) return; //can be negative when pop does not find nothing
+  if (depth <= 0 || qasan_shadow_stack.first == NULL) return;
   
   int i, j = 1;
-  for (i = qasan_shadow_stack.first->index -1; i >= 0 && j < qasan_max_call_stack; --i)
+  for (i = qasan_shadow_stack.first->index -1; i >= 0 && j < ctx->size; --i)
     ctx->addresses[j++] = qasan_shadow_stack.first->buf[i];
 
   struct shadow_stack_block* b = qasan_shadow_stack.first->next;
-  while (b && j < qasan_max_call_stack) {
+  while (b && j < ctx->size) {
   
-    for (i = SHADOW_BK_SIZE-1; i >= 0; --i)
+    for (i = b->index -1; i >= 0 && j < ctx->size; --i)
       ctx->addresses[j++] = b->buf[i];
+    b = b->next;
   
   }
 
@@ -637,25 +639,40 @@ void HELPER(qasan_shadow_stack_pop)(target_ulong ptr) {
   ptr &= ~1;
 #endif
 
-  struct shadow_stack_block* cur_bk = qasan_shadow_stack.first;
-  if (unlikely(cur_bk == NULL)) return;
+  struct shadow_stack_block *scan_bk = qasan_shadow_stack.first;
+  if (unlikely(scan_bk == NULL)) return;
 
-  do {
-      
-      cur_bk->index--;
-      qasan_shadow_stack.size--;
-      
-      if (cur_bk->index < 0) {
-          
-          struct shadow_stack_block* ns = cur_bk->next;
-          free(cur_bk);
-          cur_bk = ns;
-          if (!cur_bk) break;
-          cur_bk->index--;
+  /* Check whether ptr exists before modifying the shadow stack. An unmatched
+   * ret (such as a smashed return address on stack overflow) must not wipe
+   * caller frames that QASAN needs when reporting the resulting SIGSEGV. */
+  bool found = false;
+  while (scan_bk != NULL) {
+    for (int idx = scan_bk->index - 1; idx >= 0; --idx) {
+      if (scan_bk->buf[idx] == ptr) {
+        found = true;
+        break;
       }
-      
-  } while(cur_bk->buf[cur_bk->index] != ptr);
-  
+    }
+    if (found) break;
+    scan_bk = scan_bk->next;
+  }
+  if (unlikely(!found)) return;
+
+  struct shadow_stack_block *cur_bk = qasan_shadow_stack.first;
+  while (cur_bk != NULL) {
+    if (cur_bk->index <= 0) {
+      struct shadow_stack_block *ns = cur_bk->next;
+      free(cur_bk);
+      cur_bk = ns;
+      continue;
+    }
+    cur_bk->index--;
+    qasan_shadow_stack.size--;
+    if (cur_bk->buf[cur_bk->index] == ptr) {
+      break;
+    }
+  }
+
   qasan_shadow_stack.first = cur_bk;
 
 }
