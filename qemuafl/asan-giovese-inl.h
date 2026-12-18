@@ -1325,9 +1325,11 @@ static void print_alloc_location(target_ulong addr, target_ulong fault_addr) {
 }
 
 int asan_giovese_report_and_crash(int access_type, target_ulong addr, size_t n,
-                                  target_ulong pc, target_ulong bp,
-                                  target_ulong sp) {
+                                  CPUArchState *env) {
 
+  target_ulong pc = PC_GET(env);
+  target_ulong bp = BP_GET(env);
+  target_ulong sp = SP_GET(env);
   target_ulong fault_addr = 0;
   const char*  error_type;
 
@@ -1404,8 +1406,29 @@ int asan_giovese_report_and_crash(int access_type, target_ulong addr, size_t n,
       "==%d==ABORTING\n",
       getpid());
 
+#ifdef CONFIG_USER_ONLY
+  /*
+   * Queue a guest SIGSEGV representing the QASAN fault and break out of the
+   * CPU loop so the guest receives SIGSEGV (exit 139 + DEADLYSIGNAL) instead
+   * of aborting the QEMU host process (exit 134).
+   */
+  target_siginfo_t info = {
+    .si_signo = TARGET_SIGSEGV,
+    .si_errno = 0,
+    .si_code = TARGET_SEGV_MAPERR,
+    ._sifields._sigfault._addr = fault_addr
+  };
+  queue_signal(env, info.si_signo, QEMU_SI_FAULT, &info);
+
+  CPUState *cs = env_cpu(env);
+  cs->exception_index = EXCP_INTERRUPT;
+  cpu_loop_exit(cs);
+#else
   signal(SIGABRT, SIG_DFL);
   abort();
+#endif
+
+  return 0;
 
 }
 
