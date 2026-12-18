@@ -46,6 +46,7 @@ static size_t max_trace_bytes = OBS_EVENT_BYTES, header_bytes;
 static size_t snapshot_compressed_bytes, payload_compressed_bytes;
 #define OBS_TERMINAL_BYTES 16384u
 static bool full_active, deactivation_pending, instrumentation_retired;
+static bool window_suspend_pending, full_ever_activated;
 static bool captured_visit, stop_at_finding, exit_at_finding, finding_suspended;
 static uint64_t snapshot_stride = 1, required_hit = UINT64_MAX;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
@@ -56,7 +57,8 @@ static unsigned saved_epoch = 1;
 static bool saved_used[OBS_DEPS - OBS_SAVED_BASE];
 static ObservationArgs *active_args;
 static unsigned model_address_mask, model_size_mask;
-static size_t shadow_bytes;
+static size_t shadow_bytes, max_shadow_bytes = OBS_BYTES;
+static unsigned max_objects = OBS_OBJECTS;
 static uint64_t hit_id;
 static size_t snapshot_bytes;
 static uint64_t total_visits, snapshot_encodes;
@@ -234,7 +236,9 @@ static void reject_fault_window(void)
         /* A real first finding owns this refused visit. A later patch cannot
          * replace that first-fault history with a different finding. */
         faulted_window = true;
+        window_suspend_pending = false;
         if (full_active) deactivation_pending = true;
+        else if (full_ever_activated) instrumentation_retired = true;
     }
 }
 
@@ -368,13 +372,14 @@ static void diagnostic_refusal(const char *reason, const char *resource,
                       ",\"retained_snapshots\":%u,\"snapshot_bytes\":%zu"
                       ",\"snapshot_compressed_bytes\":%zu,\"event_bytes\":%zu"
                       ",\"trace_limit_bytes\":%zu,\"shadow_bytes\":%zu"
-                      ",\"shadow_limit_bytes\":%u,\"live_objects\":%u,\"init_pages\":%u",
+                      ",\"shadow_limit_bytes\":%zu,\"live_objects\":%u"
+                      ",\"object_limit\":%u,\"init_pages\":%u",
                       (uint64_t)normalized(pc), event_count, max_events,
                       have_finding ? "true" : "false", finding_end,
                       descriptor_count, total_visits, snapshot_count, snapshot_bytes,
                       snapshot_compressed_bytes, events ? events->len : 0,
-                      max_trace_bytes, shadow_bytes, OBS_BYTES,
-                      live_objects ? g_hash_table_size(live_objects) : 0,
+                      max_trace_bytes, shadow_bytes, max_shadow_bytes,
+                      live_objects ? g_hash_table_size(live_objects) : 0, max_objects,
                       init_pages ? g_hash_table_size(init_pages) : 0);
     if (operands) {
         const ObsRefusalOperands *o = operands;
@@ -432,7 +437,19 @@ void observation_analysis_unsupported(const char *reason)
             hard_failure = reason;
         if (hard_failure) failure = hard_failure;
         else if (!failure || window_failed()) failure = reason;
-        if (full_active && (!window_failed() || have_finding)) deactivation_pending = true;
+        if (!window_failed() || have_finding) {
+            if (full_active) {
+                deactivation_pending = true;
+                window_suspend_pending = false;
+            } else if (full_ever_activated) {
+                instrumentation_retired = true;
+                window_suspend_pending = false;
+            }
+        } else if (full_active) {
+            /* A recoverable window overflow only needs lightweight
+             * instrumentation until a later patch restarts full capture. */
+            window_suspend_pending = true;
+        }
     }
 }
 
@@ -614,10 +631,13 @@ static void unknown_at(target_ulong pc, const char *reason,
     }
     invalidate_initialized(addr, size, all_mem);
     if (lifetime && size) {
-        for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
-             !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+        ObsObject key = {.base = addr};
+        GSequenceIter *it = g_sequence_search(object_index, &key, object_compare, NULL);
+        if (!g_sequence_iter_is_begin(it)) it = g_sequence_iter_prev(it);
+        for (; !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
             ObsObject *o = g_sequence_get(it);
-            if (!size || (addr < o->base + o->size && o->base < addr + size))
+            if (o->base >= addr && o->base - addr >= size) break;
+            if (addr < o->base + o->size && o->base < addr + size)
                 o->lifetime_known = false;
         }
         for (GList *it = freed_objects.head; it; it = it->next) {
@@ -693,7 +713,7 @@ static uint8_t *init_page(target_ulong addr, bool create)
     gpointer key = (gpointer)(uintptr_t)(base / OBS_INIT_PAGE + 1);
     uint8_t *bits = g_hash_table_lookup(init_pages, key);
     if (!bits && create) {
-        if (shadow_bytes > OBS_BYTES - OBS_INIT_PAGE / 8) {
+        if (OBS_INIT_PAGE / 8 > max_shadow_bytes - shadow_bytes) {
             const ObsRefusalOperands operands = {
                 .requested_bytes = OBS_INIT_PAGE / 8, .object_base = base
             };
@@ -718,7 +738,7 @@ static uint8_t *init_page(target_ulong addr, bool create)
 
 static bool shadow_charge(size_t bytes)
 {
-    if (bytes <= OBS_BYTES - shadow_bytes) {
+    if (bytes <= max_shadow_bytes - shadow_bytes) {
         shadow_bytes += bytes;
         return true;
     }
@@ -1012,9 +1032,12 @@ static void invalidate_initialized(target_ulong addr, target_ulong size, bool al
         while (g_hash_table_iter_next(&iter, NULL, &value)) memset(value, 0, OBS_INIT_PAGE / 8);
     } else if (size) {
         target_ulong end = addr + size;
-        for (GSequenceIter *it = g_sequence_get_begin_iter(object_index);
-             !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
+        ObsObject range_key = {.base = addr};
+        GSequenceIter *it = g_sequence_search(object_index, &range_key, object_compare, NULL);
+        if (!g_sequence_iter_is_begin(it)) it = g_sequence_iter_prev(it);
+        for (; !g_sequence_iter_is_end(it); it = g_sequence_iter_next(it)) {
             ObsObject *o = g_sequence_get(it);
+            if (o->base >= addr && o->base - addr >= size) break;
             target_ulong lo = MAX(addr, o->base), hi = MIN(end, o->base + o->size);
             if (lo < hi) object_initialized(o, lo - o->base, hi - o->base, false);
         }
@@ -1370,6 +1393,7 @@ static void snapshot(CPUArchState *env)
     }
     /* Only an actual patch boundary recovers a refused event window. */
     failure = NULL;
+    window_suspend_pending = false;
     hit_id = total_visits++;
     hit = true;
     bool previous_captured = captured_visit;
@@ -1810,8 +1834,16 @@ static void record(uint64_t descriptor, uint64_t a, uint64_t b)
 {
     const ObsOp *op = (const ObsOp *)(uintptr_t)descriptor;
     /* sign marks a direct JIT boundary helper, not a nested model call. */
-    if (op->kind == O_INSN && op->sign && deactivation_pending)
-        refusal_boundary(GETPC());
+    if (op->kind == O_INSN && op->sign) {
+        if (deactivation_pending) refusal_boundary(GETPC());
+        else if (window_suspend_pending) {
+            if (op->pc == patch_pc + image_bias && !b) {
+                window_suspend_pending = false;
+            } else {
+                refusal_boundary(GETPC());
+            }
+        }
+    }
     if (collector_stopped()) return;
     CPUArchState *env = thread_cpu->env_ptr;
     if (oracle_only) {
@@ -2363,7 +2395,7 @@ static void lightweight_store(uint64_t width, uint64_t addr, uint64_t unused)
 
 static void refusal_boundary(uintptr_t retaddr)
 {
-    if (!deactivation_pending || instrumentation_retired) return;
+    if ((!deactivation_pending && !window_suspend_pending) || instrumentation_retired) return;
     CPUState *cpu = thread_cpu;
     /* This helper is emitted only at insn_start, never inside a multi-effect
      * instruction or a model/memory helper. Restart its untouched instruction
@@ -2372,9 +2404,10 @@ static void refusal_boundary(uintptr_t retaddr)
         hard_failure = failure = "deactivation-restore-failed";
         return;
     }
-    instrumentation_retired = true;
+    if (deactivation_pending) instrumentation_retired = true;
     full_active = false;
     deactivation_pending = false;
+    window_suspend_pending = false;
     tb_flush(cpu);
     cpu->exception_index = EXCP_INTERRUPT;
     cpu_loop_exit(cpu);
@@ -2396,6 +2429,7 @@ static void patch_entry(uint64_t unused, uint64_t a, uint64_t b)
             return;
         }
         full_active = true;
+        full_ever_activated = true;
         tb_flush(cpu);
         /* tb_flush is queued exclusive work, NOT an immediate invalidation.
          * Leave cpu_exec entirely so linux-user drains it before tb_find.
@@ -2439,7 +2473,8 @@ static void instrument_lightweight(TCGContext *s)
 
 void observation_analysis_instrument(TCGContext *s)
 {
-    if (!observation_analysis_enabled || (collector_stopped() && !deactivation_pending)) return;
+    if (!observation_analysis_enabled || (collector_stopped() &&
+                                          !deactivation_pending && !window_suspend_pending)) return;
     if (s->nb_temps > TCG_MAX_TEMPS - 3) {
         observation_analysis_unsupported("translation-temp-capacity");
         return;
@@ -2448,7 +2483,7 @@ void observation_analysis_instrument(TCGContext *s)
     memcpy(saved, s->free_temps, sizeof(saved));
     /* Never reuse a translator temp still present in the raw op stream. */
     memset(s->free_temps, 0, sizeof(s->free_temps));
-    if (deactivation_pending) {
+    if (deactivation_pending || window_suspend_pending) {
         TCGOp *op;
         QTAILQ_FOREACH(op, &s->ops, link) {
             if (op->opc != INDEX_op_insn_start) continue;
@@ -2906,9 +2941,33 @@ void observation_analysis_alloc(target_ulong base, target_ulong size, target_ulo
 {
     if (!observation_analysis_enabled || oracle_only || collector_stopped()) return;
     ObsObject *old = producer == PROV_PRODUCER_REALLOC_RETURN ? realloc_source : NULL;
-    if (base + size < base || g_hash_table_size(live_objects) >= OBS_OBJECTS) {
-        observation_analysis_unsupported(base + size < base ?
-                                         "object-address-wrap" : "object-metadata-capacity");
+    if (base + size < base) {
+        observation_analysis_unsupported("object-address-wrap");
+        return;
+    }
+    /* A freed object normally leaves live_objects before retirement, but an
+     * unhooked free path can leave a stale entry at a soon-to-be-reused base. */
+    ObsObject *stale = g_hash_table_lookup(live_objects, (gpointer)(uintptr_t)base);
+    if (stale) {
+        g_hash_table_remove(live_objects, (gpointer)(uintptr_t)base);
+        GSequenceIter *stale_it = g_sequence_lookup(object_index, stale,
+                                                    object_compare, NULL);
+        if (stale_it) g_sequence_remove(stale_it);
+        object_cache = NULL;
+        stale->live = false;
+        release_bitmap(stale);
+        g_queue_push_tail(&freed_objects, stale);
+        if (freed_objects.length > OBS_QUARANTINE) {
+            ObsObject *evicted = g_queue_pop_head(&freed_objects);
+            release_bitmap(evicted);
+            shadow_bytes -= OBS_INLINE_BYTES;
+            g_free(evicted);
+        }
+    }
+    if (g_hash_table_size(live_objects) >= max_objects) {
+        diagnostic_refusal("object-metadata-capacity", "object", "live-object-limit",
+                           pc, NULL);
+        observation_analysis_unsupported("object-metadata-capacity");
         return;
     }
     if (!shadow_charge(OBS_INLINE_BYTES)) return;
@@ -3385,7 +3444,7 @@ void observation_analysis_finish(CPUArchState *env)
     }
     fprintf(stderr, "observation-analysis: descriptors=%u activated=%u visits=%" PRIu64
             " retained=%u raw_bytes=%zu event_bytes=%zu retired=%u\n", descriptor_count,
-            full_active || instrumentation_retired, total_visits, snapshot_count,
+            full_ever_activated, total_visits, snapshot_count,
             snapshot_bytes, events->len, instrumentation_retired);
     /* Resolve the saved finding first. Failed captures publish no discarded
      * snapshot/event body, and do not spend time sealing that body. */
@@ -3452,6 +3511,21 @@ void observation_analysis_finish(CPUArchState *env)
     }
 }
 
+static unsigned configured_limit(const char *name, unsigned fallback,
+                                 const char *description)
+{
+    const char *value = getenv(name);
+    if (!value) return fallback;
+    char *end;
+    errno = 0;
+    uint64_t n = strtoull(value, &end, 10);
+    if (errno || *value < '0' || *value > '9' || *end || !n || n > 2147483647u) {
+        fprintf(stderr, "observation-analysis: invalid %s cap\n", description);
+        exit(1);
+    }
+    return n;
+}
+
 void observation_analysis_init(void)
 {
     const char *enabled = getenv("BINRADAR_OBS_ANALYSIS");
@@ -3504,16 +3578,15 @@ void observation_analysis_init(void)
         fprintf(stderr, "observation-analysis: early stop requires a full or oracle target PC\n");
         exit(1);
     }
-    const char *cap = getenv("BINRADAR_OBS_MAX_EVENTS");
-    if (cap) {
-        errno = 0; uint64_t n = strtoull(cap, &end, 10);
-        if (errno || !*cap || *end || !n || n > 2000000) { fprintf(stderr, "observation-analysis: invalid event cap\n"); exit(1); }
-        max_events = n;
-    }
+    max_events = configured_limit("BINRADAR_OBS_MAX_EVENTS", max_events, "event");
+    max_objects = configured_limit("BINRADAR_OBS_MAX_OBJECTS", max_objects, "object");
+    max_shadow_bytes = configured_limit("BINRADAR_OBS_MAX_SHADOW_BYTES",
+                                        max_shadow_bytes, "shadow byte");
     const char *byte_cap = getenv("BINRADAR_OBS_MAX_TRACE_BYTES");
     if (byte_cap) {
         errno = 0; uint64_t n = strtoull(byte_cap, &end, 10);
-        if (errno || !*byte_cap || *end || n < 32768 || n > OBS_EVENT_BYTES) {
+        if (errno || *byte_cap < '0' || *byte_cap > '9' || *end ||
+            n < 32768 || n > 2147483647u) {
             fprintf(stderr, "observation-analysis: invalid trace byte cap\n"); exit(1);
         }
         max_trace_bytes = n;
@@ -3528,10 +3601,11 @@ void observation_analysis_init(void)
             diagnostic_append(&row, ",\"clock\":\"monotonic\",\"monotonic_start_us\":%"
                               PRId64 ",\"mode\":\"%s\",\"event_limit\":%u"
                               ",\"trace_limit_bytes\":%zu,\"snapshot_limit_bytes\":%u"
-                              ",\"shadow_limit_bytes\":%u",
+                              ",\"shadow_limit_bytes\":%zu,\"object_limit\":%u",
                               (int64_t)diagnostic_start,
                               oracle_only ? "oracle" : snapshot_only ? "snapshot" : "full",
-                              max_events, max_trace_bytes, OBS_BYTES, OBS_BYTES);
+                              max_events, max_trace_bytes, OBS_BYTES,
+                              max_shadow_bytes, max_objects);
             diagnostic_end(&row);
         }
     }
