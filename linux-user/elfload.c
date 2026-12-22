@@ -2300,9 +2300,24 @@ static uintptr_t pgb_find_hole(uintptr_t guest_loaddr, uintptr_t guest_size,
             }
         }
 
-        /* Record the lowest successful match. */
+        /* Record the lowest successful match.
+         * For non-identity placements (guest_base != 0) without a negative
+         * commpage offset, keep [guest_base, guest_base + guest_loaddr) inside
+         * this free hole so guest NULL/low-address dereferences do not land in
+         * a preceding host mapping (such as QASAN's HIGH_SHADOW).
+         */
         if (ret < 0) {
-            ret = align_start - guest_loaddr;
+            if (offset == 0 && guest_loaddr > 0 &&
+                (align_start < guest_loaddr ||
+                 align_start - guest_loaddr < this_start)) {
+                uintptr_t base = align_start;
+                if (guest_loaddr <= this_end - base &&
+                    guest_size <= this_end - base - guest_loaddr) {
+                    ret = base;
+                }
+            } else {
+                ret = align_start - guest_loaddr;
+            }
         }
         /* If this hole contains the identity map, select it. */
         if (align_start <= guest_loaddr &&
@@ -2310,7 +2325,7 @@ static uintptr_t pgb_find_hole(uintptr_t guest_loaddr, uintptr_t guest_size,
             ret = 0;
         }
         /* If this hole ends above the identity map, stop looking. */
-        if (this_end >= guest_loaddr) {
+        if (ret >= 0 && this_end >= guest_loaddr) {
             break;
         }
     }
@@ -2365,6 +2380,19 @@ static void pgb_static(const char *image_name, abi_ulong orig_loaddr,
     }
 
     guest_base = addr;
+
+    if (guest_base != 0 && offset == 0 && loaddr > 0) {
+        int flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE |
+                    MAP_FIXED_NOREPLACE;
+        void *guard = g2h_untagged(0);
+        void *res = mmap(guard, loaddr, PROT_NONE, flags, -1, 0);
+        if (res == MAP_FAILED || res != guard) {
+            error_report("%s: Unable to guard guest low address space "
+                         "[0x0, 0x%" PRIxPTR ") at %p (%s)",
+                         image_name, loaddr, guard, strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+    }
 }
 
 static void pgb_dynamic(const char *image_name, long align)
