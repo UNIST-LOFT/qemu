@@ -45,9 +45,9 @@ static inline void set_conditional_instrumentation_label(TCGOp* op, unsigned lab
     op->args[MAX_OPC_PARAM - 1] = (uint64_t)label_id + 1;
 }
 
-static inline uint8_t get_conditional_instrumentation_label(const TCGOp* op)
+static inline unsigned get_conditional_instrumentation_label(const TCGOp* op)
 {
-    return op->args[MAX_OPC_PARAM - 1] - 1;
+    return (unsigned)(op->args[MAX_OPC_PARAM - 1] - 1);
 }
 
 static inline void add_temp_reg_to_restore(TCGTemp* ts, TCGReg reg,

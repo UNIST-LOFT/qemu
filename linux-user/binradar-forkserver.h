@@ -125,6 +125,7 @@ typedef struct BinradarForkserverDriver {
     int consecutive_bad_attempts;
     int bad_attempt_limit;
     int64_t attempt_deadline_us;
+    int64_t baseline_elapsed_ms;
     int64_t replay_child_timeout_ms;
 } BinradarForkserverDriver;
 

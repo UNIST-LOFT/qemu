@@ -2009,7 +2009,7 @@ static inline void instrument_memmove_xmm(TCGOp* op, TCGContext* tcg_ctx)
     MARK_TEMP_AS_NOT_ALLOCATED(t_rsi);
     MARK_TEMP_AS_NOT_ALLOCATED(t_rdi);
     tcg_temp_free_internal(t_size);
-    tcg_temp_free_internal(t_rdx);
+    tcg_temp_free_internal(t_rdx_idx);
 }
 
 #define TEST_OPCODE(pattern, opc, index, failure)                              \

@@ -66,22 +66,46 @@ const char *binradar_forkserver_stop_reason_name(uint32_t reason)
     return "invalid";
 }
 
-static int64_t binradar_forkserver_child_timeout_ms(bool generation,
-                                                    uint32_t attempt)
+static int64_t binradar_parse_timeout_ms(const char *value)
 {
-    /* The full symbolic/OSPREY baseline needs more time than subsequent
-     * observation-only children. A standalone explicit child cap covers
-     * both unless the launcher supplies a separate baseline budget. */
-    const char *value = generation && attempt == 1
-        ? getenv("BINRADAR_FORKSERVER_BASELINE_TIMEOUT") : NULL;
-    if (value == NULL) value = getenv("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
-    if (value == NULL) {
-        if (!generation) return -1;
-        return attempt == 1 ? 900000 : 60000;
-    }
+    if (value == NULL) return -1;
     int64_t seconds = atoll(value);
     if (seconds <= 0 || seconds > INT64_MAX / 1000) return -1;
     return seconds * 1000;
+}
+
+static int64_t binradar_forkserver_child_timeout_ms(
+    const BinradarForkserverDriver *driver, bool generation, uint32_t attempt)
+{
+    /* The full symbolic/OSPREY baseline needs more time than subsequent
+     * observation-only children. A standalone explicit child cap covers
+     * both unless the launcher supplies a separate baseline budget.
+     * When a separate baseline budget is larger than the mutation default
+     * (e.g. default 900s baseline / 60s mutation), scale mutation children
+     * to at least ceil(2 * attempt-1 elapsed) capped by the baseline budget
+     * so slow subjects do not fail every mutation at a fixed 60s cutoff. */
+    const char *baseline_env = getenv("BINRADAR_FORKSERVER_BASELINE_TIMEOUT");
+    const char *child_env = getenv("BINRADAR_FORKSERVER_CHILD_TIMEOUT");
+    if (!generation) {
+        return binradar_parse_timeout_ms(child_env);
+    }
+    int64_t baseline_ms = baseline_env != NULL
+        ? binradar_parse_timeout_ms(baseline_env)
+        : (child_env != NULL ? binradar_parse_timeout_ms(child_env) : 900000);
+    if (attempt == 1) {
+        return baseline_ms;
+    }
+    int64_t child_ms = child_env != NULL
+        ? binradar_parse_timeout_ms(child_env) : 60000;
+    if (driver != NULL && driver->baseline_elapsed_ms > 0 &&
+        child_ms > 0 && baseline_ms > child_ms) {
+        int64_t scaled_ms = driver->baseline_elapsed_ms <= (INT64_MAX - 999) / 2
+            ? ((driver->baseline_elapsed_ms * 2 + 999) / 1000) * 1000
+            : baseline_ms;
+        if (scaled_ms > baseline_ms) scaled_ms = baseline_ms;
+        if (scaled_ms > child_ms) child_ms = scaled_ms;
+    }
+    return child_ms;
 }
 
 static int64_t binradar_forkserver_attempt_deadline(void)
@@ -282,15 +306,16 @@ int binradar_forkserver_wait_child(
     if (driver == NULL || status_out == NULL) return -1;
     bool generation = !driver->replay_case && cache && cache->cache_enabled &&
                       cache->patch_cnt == 0;
+    int64_t wait_start_us = g_get_monotonic_time();
     int64_t child_timeout_ms = binradar_forkserver_child_timeout_ms(
-        generation, driver->attempt);
+        driver, generation, driver->attempt);
     if (driver->replay_case) {
         int64_t replay_timeout_ms = driver->replay_child_timeout_ms;
         if (child_timeout_ms < 0 || replay_timeout_ms < child_timeout_ms)
             child_timeout_ms = replay_timeout_ms;
     }
     int64_t child_deadline = child_timeout_ms >= 0
-        ? g_get_monotonic_time() + child_timeout_ms * 1000 : -1;
+        ? wait_start_us + child_timeout_ms * 1000 : -1;
     struct pollfd poll_fds[2];
     nfds_t count = 0;
 
@@ -396,6 +421,10 @@ int binradar_forkserver_wait_child(
                 binradar_cache_drain_capture(cache);
             }
         }
+    }
+    if (generation && driver->attempt == 1) {
+        int64_t elapsed_ms = (g_get_monotonic_time() - wait_start_us) / 1000;
+        if (elapsed_ms > 0) driver->baseline_elapsed_ms = elapsed_ms;
     }
     if (cache != NULL) {
         binradar_cache_drain_patch(cache, log_patch_results);
