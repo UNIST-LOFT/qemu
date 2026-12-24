@@ -37,8 +37,8 @@ sys.path.insert(0, str(ROOT))
 from binradar import binradar_evidence
 
 
-HANDSHAKE_EXPECTED = 0x41464C04
-# Mirrors the protocol-v5 stop-reason table in binradar-forkserver.h.
+HANDSHAKE_EXPECTED = 0x41464C05
+# Mirrors the protocol-v6 stop-reason table in binradar-forkserver.h.
 STOP_CONTINUE = 0
 STOP_EXHAUSTED = 1
 
@@ -1250,6 +1250,7 @@ BASE_ENV = {
     "E9_TRAMPOLINE_RANGE": "0x0-0x0",
     "E9_LOADER_RANGE": "0x0-0x0",
     "BINRADAR_OSPREY_ENABLE": "1",
+    "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
     # The historical graph/inference fixtures assert full-mode rows.  The
     # production environment defaults to bounded mutation mode; keep this
     # legacy harness explicit so its oracle remains unchanged.

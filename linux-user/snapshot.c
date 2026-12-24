@@ -1259,6 +1259,7 @@ QEMU_NORETURN void snapshot_stop_collection(SymbolicCollectionStopReason reason)
 static bool snapshot_exit_info_should_update(const SnapshotExitInfo *info, bool crashed) {
     if (info == NULL) return false;
     if (!info->valid) return true;
+    if (info->finding_stopped) return false;
     if (!snapshot_is_binradar() &&
         info->collection_stop_reason != SYMBOLIC_COLLECTION_COMPLETE) {
         return false;
@@ -1335,8 +1336,14 @@ static void snapshot_emit_crash_rows(const SnapshotExitInfo *info)
     log_msg("[snapshot] [fault-address] [guest_fault_addr %lx] "
             "[host_fault_addr %lx] [guest_pc %lx]\n",
             info->guest_fault_addr, info->host_fault_addr, info->guest_pc);
-    log_msg("[snapshot] [exit] [crash] [entrypoint-hit %lu]\n",
-             binradar_entrypoint_hit_count);
+    if (info->finding_stopped) {
+        log_msg("[snapshot] [finding-stop] [version 1] "
+                "[process-outcome unknown] [entrypoint-hit %lu]\n",
+                binradar_entrypoint_hit_count);
+    } else {
+        log_msg("[snapshot] [exit] [crash] [entrypoint-hit %lu]\n",
+                binradar_entrypoint_hit_count);
+    }
     snapshot_log_cursor_indices(info);
     log_msg("[snapshot] [crash] [hit-count %lu] [reason %s] "
             "[guest_pc %lx] [guest_cs_base %lx] [fault_addr %lx] "
@@ -1359,6 +1366,11 @@ static void snapshot_emit_crash_rows(const SnapshotExitInfo *info)
             fprintf(stderr, "Failed to open binradar probe file: %s\n",
                     binradar_probe_file);
         } else {
+            if (info->finding_stopped) {
+                fprintf(fp, "[snapshot] [finding-stop] [version 1] "
+                        "[process-outcome unknown] [entrypoint-hit %lu]\n",
+                        binradar_entrypoint_hit_count);
+            }
             fprintf(fp, "[snapshot] [crash] [hit-count %lu] [reason %s] "
                     "[guest_pc %lx] [guest_cs_base %lx] "
                     "[fault_addr %lx] [host_fault_addr %lx]\n",
@@ -1423,34 +1435,55 @@ static void snapshot_record_guest_crash_with_reference(
     snapshot_emit_crash_rows(info);
 }
 
-void snapshot_record_guest_normal_exit(CPUArchState *cpu_env, int exit_code, const char *reason) {
-    /* Deferred provenance finding: finalize as a synthetic crash unless a
-     * real crash already won the exit-info slot. */
-	if (provenance_finalize_fault(cpu_env)) {
-		ProvPublishedFinding fault;
-		if (!provenance_snapshot_pending_finding(&fault)) {
-			/* Finding disappeared between finalize and snapshot. */
-			return;
-		}
-		const char *pf_reason = provenance_fault_reason();
-		/* Emit the structured finding exactly once, even when a real
-		 * crash already won the exit-info slot: §8 requires preserving
-		 * BOTH records (the pending provenance event and the real
-		 * signal), with the real crash selecting the verdict. */
-		provenance_report_pending_finding();
-
-        SnapshotExitInfo *info = snapshot_exit_info_ptr();
-        if (info != NULL && info->valid && info->crashed) {
-            /* Real crash already recorded — the earlier record wins the
-             * verdict; the finding was preserved above. */
-            return;
-        }
-        snapshot_record_guest_crash_with_reference(
-            cpu_env, TARGET_SIGSEGV, 0, SEGV_ACCERR, 0, pf_reason,
-            snapshot_fault_reference_source_for_finding(&fault.payload),
-            fault.payload.access_pc, &fault.payload.site);
+void snapshot_finding_stop_boundary(void)
+{
+    /* Never terminate the snapshot owner. Children inherit its pending slot,
+     * but both fork paths clear that slot before resuming guest execution. */
+    if (!binradar_memcheck_enabled ||
+        (forkserver_installed && !afl_fork_child)) return;
+    CPUArchState *env = current_cpu != NULL ? current_cpu->env_ptr : NULL;
+    if (observation_analysis_enabled) {
+        observation_analysis_finding_boundary(env);
         return;
-	}
+    }
+    SnapshotExitInfo *info = snapshot_exit_info_ptr();
+    if (info == NULL || (__atomic_load_n(&info->valid, __ATOMIC_ACQUIRE) &&
+                         info->crashed)) return;
+    /* Avoid copying a finding on the overwhelmingly common no-finding path. */
+    PendingProvenanceFault *pending = &shared_trace_data->prov_pending_fault;
+    if (!__atomic_load_n(&pending->tagged.ready, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&pending->fallback.ready, __ATOMIC_ACQUIRE)) return;
+    ProvPublishedFinding fault;
+    if (!provenance_snapshot_pending_finding(&fault)) return;
+
+    symbolic_finish_observation();
+    provenance_report_pending_finding();
+    memset(info, 0, sizeof(*info));
+    info->crashed = 1;
+    info->finding_stopped = 1;
+    snapshot_exit_info_capture(info, env);
+    snapshot_exit_info_set_fault_reference(
+        info, snapshot_fault_reference_source_for_finding(&fault.payload),
+        fault.payload.access_pc, &fault.payload.site);
+    g_snprintf(info->description, sizeof(info->description), "oracle violation: %s",
+               provenance_fault_reason());
+    /* Flush every worker-owned stream before authorizing the observation.
+     * Parent-side drains still independently validate BRCH/text agreement. */
+    trace_mem_flush();
+    log_msg_flush();
+    if (fflush(NULL) != 0) _exit(1);
+    __atomic_store_n(&info->valid, 1, __ATOMIC_RELEASE);
+    snapshot_emit_crash_rows(info);
+    log_msg_flush();
+    /* No guest-exit hooks, no parent-owned cleanup, and no invented signal. */
+    _exit(0);
+}
+
+void snapshot_record_guest_normal_exit(CPUArchState *cpu_env, int exit_code, const char *reason) {
+    /* An exit syscall is also a safe boundary. A real signal already recorded
+     * above wins; an admitted finding never becomes a fabricated SIGSEGV. */
+    snapshot_finding_stop_boundary();
+    provenance_report_pending_finding();
 
     SnapshotExitInfo *info = snapshot_exit_info_ptr();
     if (!snapshot_exit_info_should_update(info, false)) return;
@@ -5627,7 +5660,7 @@ static int analyze_collected_data(const ArgumentInfo *arg_info,
     if (exit_info->crashed) {
         const char *host_name = exit_info->host_signal > 0
             ? strsignal(exit_info->host_signal) : NULL;
-        if (exit_info->target_signal == 0) {
+        if (exit_info->target_signal == 0 && !exit_info->finding_stopped) {
             log_msg("[analyze] [host-crash] [exit %d] [addr %lx] "
                     "[reason %s] [name %s] [last %lx] Host crashed!!!\n",
                     exit_info->host_signal, exit_info->host_fault_addr,
@@ -5748,54 +5781,10 @@ static bool report_shared_prov_finding(void *opaque, uint32_t *status_out) {
     if (!provenance_snapshot_pending_finding(&fault)) {
         return false;
     }
-    ProvFindingRecord *f = &fault.payload;
-    /* Emit the structured finding exactly once (dual-record policy). */
+    /* Pending rows salvage diagnostics only. A kill cannot complete capture,
+     * authorize cursors, invent a signal or publish a usable exit record. */
+    (void)status_out;
     provenance_report_pending_finding();
-    /* Synthetic crash verdict (SIGSEGV) so the outer harness sees a crash
-     * rather than a pure timeout. */
-    if (status_out != NULL) {
-        *status_out = 128 + SIGSEGV;
-    }
-    /* Publish the exit record with the child's final solver cursors
-     * (shared pools are attached at the same addresses before fork, so
-     * the child's cursor indices are valid in the parent).  The child was
-     * killed before guest-exit finalization, so this is the only exit
-     * publication for the timeout path. */
-    SnapshotExitInfo *info = snapshot_exit_info_ptr();
-    if (info != NULL && !info->valid) {
-        memset(info, 0, sizeof(*info));
-        info->valid = 0;
-        info->crashed = 1;
-        info->target_signal = TARGET_SIGSEGV;
-        info->host_signal = 0;
-        info->si_code = SEGV_ACCERR;
-        info->exit_code = 139;
-        info->guest_pc = f->access_pc;
-        info->guest_cs_base = 0;
-        snapshot_exit_info_set_fault_reference(
-            info, snapshot_fault_reference_source_for_finding(f),
-            f->access_pc, &f->site);
-        info->host_fault_addr = 0;
-        info->guest_last_translation_block = last_translation_block;
-        info->query_cursor = (fault.finding_query_idx >= 0 &&
-                              snapshot_query_cursor_valid(
-                                  fault.finding_query_idx))
-            ? fault.finding_query_idx
-            : ((next_query != NULL && query_queue != NULL)
-               ? (int64_t)(next_query - query_queue) : -1);
-        info->expr_cursor = (fault.finding_expr_idx >= 0 &&
-                             snapshot_expr_cursor_valid(
-                                 fault.finding_expr_idx))
-            ? fault.finding_expr_idx
-            : ((next_free_expr != NULL && pool != NULL)
-               ? (int64_t)(next_free_expr - pool) : -1);
-        const char *pf_reason = provenance_fault_reason();
-        g_strlcpy(info->description,
-                  pf_reason ? pf_reason : "memcheck: provenance finding",
-                  SNAPSHOT_EXIT_DESC_LEN);
-        __atomic_store_n(&info->valid, 1, __ATOMIC_RELEASE);
-        snapshot_emit_crash_rows(info);
-    }
     return true;
 }
 
@@ -6115,7 +6104,8 @@ static SnapshotReplayPlan *snapshot_replay_plan(uint32_t mutation)
 static bool snapshot_replay_retain_plan(uint32_t mutation,
                                         const SnapshotMutationPlan *plan,
                                         const char *capture,
-                                        BinradarReplayOutcome outcome)
+                                        BinradarReplayOutcome outcome,
+                                        bool finding_stopped)
 {
     SnapshotMutationPlan *copy;
     SnapshotReplayPlan retained = {.mutation = mutation};
@@ -6129,7 +6119,7 @@ static bool snapshot_replay_retain_plan(uint32_t mutation,
      * every request would then report unavailable. */
     if (capture == NULL || binradar_manager == NULL ||
         !binradar_replay_register_capture(binradar_manager, mutation,
-                                          capture, outcome, true)) {
+                                          capture, outcome, finding_stopped, true)) {
         log_msg("[replay] [retain-error] [mutation %u] [reason capture]\n",
                 mutation);
         return false;
@@ -6216,9 +6206,15 @@ static void snapshot_replay_commit_plan(
             capture = compressed;
         }
     }
-    BinradarReplayOutcome outcome = diagnostic->patch0_exit.crashed
-        ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH : BINRADAR_REPLAY_OUTCOME_NORMAL;
-    if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome)) {
+    const SnapshotExitInfo *observed = &diagnostic->patch0_exit;
+    BinradarReplayOutcome outcome = !observed->crashed
+        ? BINRADAR_REPLAY_OUTCOME_NORMAL
+        : snapshot_fault_reference_equal(observed->fault_addr, &observed->fault_site,
+              binradar_manager->poc_fault_addr, &binradar_manager->poc_fault_site)
+            ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH
+            : BINRADAR_REPLAY_OUTCOME_OTHER_CRASH;
+    if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome,
+                                     diagnostic->patch0_exit.finding_stopped != 0)) {
         g_free(capture);
         log_msg("[replay] [retain-error] [mutation %u]\n", attempt);
         exit_with_status(1);
@@ -6284,10 +6280,12 @@ static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
         capture = g_strdup_printf(
             "{\"mutation\":%u,\"path\":%s,\"sha256\":\"%s\","
             "\"descriptor\":%s,\"patch_id\":%u,\"reuse\":\"%s\","
+            "\"finding_stopped\":%s,"
             "\"observation\":{\"schema_version\":1,\"count\":%u,"
             "\"plan_sha256\":\"%s\",\"plan_crc32\":%u}}",
             mutation, path, result->sha256, descriptor, result->selected,
-            result->reuse, binradar_manager->observation_count,
+            result->reuse, result->finding_stopped ? "true" : "false",
+            binradar_manager->observation_count,
             binradar_manager->observation_sha256, binradar_manager->observation_crc32);
         g_free(path);
         g_free(descriptor);

@@ -27,6 +27,7 @@ typedef struct PatchedResult {
     uint32_t representative;
     GArray *br_taken;
     bool is_crash;
+    bool finding_stopped;
     bool fault_reference_valid;
     SnapshotFaultReferenceSource fault_reference_source;
     uint64_t fault_loc;
@@ -181,6 +182,7 @@ typedef struct BinradarManager {
     uint32_t replay_serial;
     uint32_t retained_mutations;
     bool poc_fault_valid;
+    bool poc_finding_stopped;
     SnapshotFaultReferenceSource poc_fault_source;
     target_ulong poc_fault_addr;
     ProvenanceFaultSite poc_fault_site;
@@ -222,6 +224,7 @@ typedef struct BinradarReplayResult {
     BinradarReplaySource source;
     BinradarReplayOutcome outcome;
     BinradarReplayReason reason;
+    bool finding_stopped;
     /* Owned absolute capture path, or NULL when nothing was retained. */
     char *capture;
     /* Borrowed immutable representative identity; never relabel on reuse. */
@@ -254,7 +257,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
 bool binradar_replay_register_capture(BinradarManager *manager,
                                      uint32_t mutation, const char *path,
                                      BinradarReplayOutcome outcome,
-                                     bool reusable);
+                                     bool finding_stopped, bool reusable);
 const char *binradar_replay_outcome_name(BinradarReplayOutcome outcome);
 const char *binradar_replay_reason_name(BinradarReplayReason reason);
 void binradar_replay_release(BinradarManager *manager);
@@ -319,10 +322,10 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind);
 #define BR_EVIDENCE_HEADER_SIZE 16u
 #define BR_EVIDENCE_FRAME_HEADER_SIZE 8u
 #define BR_EVIDENCE_MAGIC "BRDATAB1"
-/* FILTER and VERIFIER retain v1. BINRADAR v4 stores the fault source in
- * each group's former reserved u16, retaining v3 DSO sites and v2 gaps. */
+/* FILTER and VERIFIER retain v1. BINRADAR v5 keeps v4 source/site layout
+ * and authenticates oracle-only termination with FINDING_STOP. */
 #define BR_EVIDENCE_VERSION 1u
-#define BR_EVIDENCE_VERSION_BINRADAR 4u
+#define BR_EVIDENCE_VERSION_BINRADAR 5u
 #define BR_EVIDENCE_KIND_FILTER 1u
 #define BR_EVIDENCE_KIND_BINRADAR 3u
 #define BR_EVIDENCE_RECORD_FILTER 1u
@@ -334,6 +337,7 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind);
 #define BR_EVIDENCE_MAX_FRAME (256u * 1024u * 1024u)
 #define BR_EVIDENCE_GROUP_BRANCH_NULL 1u
 #define BR_EVIDENCE_GROUP_FAULT_SITE 2u
+#define BR_EVIDENCE_GROUP_FINDING_STOP 4u
 #define BR_EVIDENCE_OUTCOME_NORMAL 1u
 #define BR_EVIDENCE_OUTCOME_CRASH 2u
 

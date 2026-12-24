@@ -298,7 +298,7 @@ void provenance_mem_invalidate(target_ulong addr, target_ulong size);
 void provenance_mem_copy(target_ulong src, target_ulong dst, target_ulong size);
 
 /* ---- Access checking ---- */
-#define BINRADAR_MEMCHECK_POLICY "coverage-v7"
+#define BINRADAR_MEMCHECK_POLICY "coverage-v8"
 
 /* File-backed runtime mappings (libc/loader) use logical summaries rather
  * than application-object checks on implementation overfetch/metadata. */

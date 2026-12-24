@@ -17,6 +17,8 @@ typedef enum SnapshotFaultReferenceSource {
 typedef struct SnapshotExitInfo {
     uint32_t valid;
     uint32_t crashed;
+    /* Complete oracle rejection, not observed guest process completion. */
+    uint32_t finding_stopped;
     /* Symbolic completeness is independent of the real BINRADAR guest
      * outcome. Non-BINRADAR capacity records instead mark an early cutoff. */
     uint32_t collection_stop_reason;

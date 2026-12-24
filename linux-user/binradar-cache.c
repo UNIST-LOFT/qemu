@@ -300,7 +300,7 @@ bool binradar_cache_feedback_write(
         ? mutation->write_count : 0;
 
     g_string_append_printf(metadata,
-        "[binradar-feedback] [version 3] [iteration %u] [patch %u] "
+        "[binradar-feedback] [version 4] [iteration %u] [patch %u] "
         "[snapshot-file %s] [snapshot-count %u] [branches ",
         iteration, patch_id, snapshot_name, branches->len);
     if (branches->len == 0) g_string_append(metadata, "none");
@@ -314,7 +314,8 @@ bool binradar_cache_feedback_write(
         "[fault-source %s] [poc-fault-addr %lx] [poc-fault-valid %s] "
         "[poc-fault-source %s] [same-fault %s] [result %s] "
         "[mutation-writes %u] [fault-image %s] [fault-image-offset %" PRIx64 "] "
-        "[poc-fault-image %s] [poc-fault-image-offset %" PRIx64 "]\n",
+        "[poc-fault-image %s] [poc-fault-image-offset %" PRIx64 "] "
+        "[finding-stopped %s] [poc-finding-stopped %s]\n",
         run->is_crash ? "crash" : "normal", run->fault_loc,
         run->fault_reference_valid ? "true" : "false",
         snapshot_fault_reference_source_name(run->fault_reference_source),
@@ -323,7 +324,9 @@ bool binradar_cache_feedback_write(
         same_fault ? "true" : "false", result, mutation_writes,
         fault_image, run->fault_site.valid ? run->fault_site.image_offset : 0,
         poc_fault_image, manager->poc_fault_site.valid
-            ? manager->poc_fault_site.image_offset : 0);
+            ? manager->poc_fault_site.image_offset : 0,
+        run->finding_stopped ? "true" : "false",
+        manager->poc_finding_stopped ? "true" : "false");
 
     for (uint32_t i = 0; mutation != NULL &&
                          i < mutation->write_count; i++) {
@@ -519,6 +522,7 @@ void binradar_cache_record_outcome(BinradarManager *manager,
     result->patch_id = patch_id;
     result->representative = patch_id;
     result->is_crash = info->crashed;
+    result->finding_stopped = info->finding_stopped != 0;
     result->fault_reference_source = info->fault_reference_source;
     result->fault_loc = info->fault_addr;
     result->fault_site = info->fault_site;
@@ -538,6 +542,7 @@ void binradar_cache_materialize(BinradarManager *manager,
         ? NULL : binradar_clone_branch_vector(branches);
     if (info != NULL && info->valid) {
         result->is_crash = info->crashed;
+        result->finding_stopped = info->finding_stopped != 0;
         result->fault_reference_source = info->fault_reference_source;
         result->fault_loc = info->fault_addr;
         result->fault_site = info->fault_site;
@@ -576,6 +581,11 @@ bool binradar_cache_commit(BinradarManager *manager)
         uint32_t representative = result->representative;
         if (result->patch_id != patch ||
             representative > manager->patch_max_id ||
+            result->finding_stopped != (result->is_crash &&
+                (result->fault_reference_source ==
+                     SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS ||
+                 result->fault_reference_source ==
+                     SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST)) ||
             (result->is_crash &&
              (!result->fault_reference_valid ||
               (result->fault_reference_source !=
@@ -596,6 +606,7 @@ bool binradar_cache_commit(BinradarManager *manager)
             &manager->current->patch_results[representative];
         if ((!result->is_crash && result->fault_site.valid) ||
             result->is_crash != representative_result->is_crash ||
+            result->finding_stopped != representative_result->finding_stopped ||
             result->fault_reference_valid !=
                 representative_result->fault_reference_valid ||
             result->fault_reference_source !=
@@ -632,6 +643,7 @@ bool binradar_cache_commit(BinradarManager *manager)
         uint8_t flags = result->br_taken == NULL
             ? BR_EVIDENCE_GROUP_BRANCH_NULL : 0;
         if (result->fault_site.valid) flags |= BR_EVIDENCE_GROUP_FAULT_SITE;
+        if (result->finding_stopped) flags |= BR_EVIDENCE_GROUP_FINDING_STOP;
         uint32_t branch_count = result->br_taken != NULL
             ? result->br_taken->len : 0;
 
@@ -721,6 +733,7 @@ out:
          * the mutation oracle. Later mutations must never replace it. */
         const PatchedResult *baseline = &manager->current->patch_results[0];
         manager->poc_fault_valid = baseline->is_crash;
+        manager->poc_finding_stopped = baseline->finding_stopped;
         manager->poc_fault_source = baseline->is_crash
             ? baseline->fault_reference_source
             : SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
@@ -1922,6 +1935,7 @@ typedef struct BinradarReplayRecord {
     char *sha256;
     guint length;
     BinradarReplayOutcome outcome;
+    bool finding_stopped;
 } BinradarReplayRecord;
 
 static void binradar_replay_record_free(gpointer value)
@@ -2190,7 +2204,7 @@ static bool binradar_replay_copy_capture(const char *source, int destination)
 bool binradar_replay_register_capture(BinradarManager *manager,
                                       uint32_t mutation, const char *path,
                                       BinradarReplayOutcome outcome,
-                                      bool reusable)
+                                      bool finding_stopped, bool reusable)
 {
     BinradarReplayRecord *record;
     if (manager == NULL || !manager->replay_mode || path == NULL ||
@@ -2244,6 +2258,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     /* The representative outcome is the real observation of the child that
      * produced this capture; a mutated patch-zero run may itself crash. */
     record->outcome = outcome;
+    record->finding_stopped = finding_stopped;
     g_ptr_array_add(manager->replay_records, record);
     manager->retained_mutations = manager->replay_records->len;
     log_msg("[replay] [retain] [mutation %u] [retained %u]\n", mutation,
@@ -2258,6 +2273,7 @@ static void binradar_replay_result(const BinradarReplayRecord *record,
 {
     result->source = source;
     result->outcome = record->outcome;
+    result->finding_stopped = record->finding_stopped;
     result->capture = g_strdup(record->path);
     result->descriptor = record->descriptor;
     result->selected = record->selected;
@@ -2439,6 +2455,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     record->selected = selected;
     record->descriptor = g_strdup(descriptor);
     record->path = path;
+    record->finding_stopped = outcome->finding_stopped != 0;
     record->outcome = !outcome->crashed
         ? BINRADAR_REPLAY_OUTCOME_NORMAL
         : snapshot_fault_reference_equal(

@@ -3,7 +3,7 @@
 
 #include "binradar-cache.h"
 
-/* Protocol v5.  The handshake word changes so an old live peer fails before
+/* Protocol v6.  The handshake word changes so an old live peer fails before
  * interpreting packet bytes, and each request is answered with a fixed
  * five-word summary:
  *
@@ -19,10 +19,10 @@
  * a discarded attempt commits nothing, so evidence files may carry gaps.
  * remaining_plans is the number of mutation plans that have not been executed
  * yet, including the plan popped for the next attempt. */
-#define BINRADAR_FORKSERVER_PROTOCOL_V5 0x41464c04u
+#define BINRADAR_FORKSERVER_PROTOCOL_V6 0x41464c05u
 /* Resident patch-zero mode has an independent command protocol so generation
  * completion and service termination are distinct.  Ordinary
- * directed/binradar peers retain v5 and its five-word summary.
+ * directed/binradar peers retain v6 and its five-word summary.
  *
  * Every command starts with command, nonzero increasing request_id.
  * Request payload on the control pipe:
@@ -44,7 +44,7 @@
  */
 /* CASE text is bounded JSON {mutation,capture}; capture preserves the admitted
  * representative's path, SHA-256, descriptor, selector and reuse identity. */
-#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0au
+#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0bu
 #define BINRADAR_REPLAY_CASE_TEXT_MAX 32768u
 #define BINRADAR_REPLAY_GENERATE 0u
 #define BINRADAR_REPLAY_FINISH 1u

@@ -7613,6 +7613,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         if (!snapshot_observation_probe(env, TARGET_NR_write, arg1, arg2, arg3))
 #endif
             memcheck_syscall_request(env, arg2, arg3, syscall_buffer_reg());
+#ifdef SYMBOLIC_INSTRUMENTATION
+        snapshot_finding_stop_boundary();
+#endif
         if (!(p = lock_user(VERIFY_READ, arg2, arg3, 1)))
             return -TARGET_EFAULT;
         if (fd_trans_target_to_host_data(arg1)) {
@@ -10008,6 +10011,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         {
             struct iovec *vec = lock_iovec_checked(env, VERIFY_READ,
                                                    arg2, arg3, 1);
+#ifdef SYMBOLIC_INSTRUMENTATION
+            snapshot_finding_stop_boundary();
+#endif
             if (vec != NULL) {
                 ret = get_errno(safe_writev(arg1, vec, arg3));
                 unlock_iovec(vec, arg3, 0);
@@ -10038,6 +10044,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         {
             struct iovec *vec = lock_iovec_checked(env, VERIFY_READ,
                                                    arg2, arg3, 1);
+#ifdef SYMBOLIC_INSTRUMENTATION
+            snapshot_finding_stop_boundary();
+#endif
             if (vec != NULL) {
                 unsigned long low, high;
 
@@ -10466,6 +10475,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p = 0;
         } else {
             memcheck_syscall_request(env, arg2, arg3, syscall_buffer_reg());
+#ifdef SYMBOLIC_INSTRUMENTATION
+            snapshot_finding_stop_boundary();
+#endif
             p = lock_user(VERIFY_READ, arg2, arg3, 1);
             if (!p) {
                 return -TARGET_EFAULT;

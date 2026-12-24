@@ -307,6 +307,8 @@ extern Expr* next_free_expr;
 
 /* Collection can freeze while BINRADAR concrete observation continues. */
 bool symbolic_collection_active(void);
+/* Finalize committed queries without inventing a guest exit syscall. */
+void symbolic_finish_observation(void);
 /* Irreversible, idempotent. Call in the snapshot parent only after baseline
  * analysis has consumed the local Expr/query records. Their addresses and
  * cursor indices survive, not their contents. External solver IPC is untouched. */

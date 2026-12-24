@@ -174,7 +174,7 @@ bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
 bool binradar_forkserver_handshake(BinradarForkserverDriver *driver)
 {
     const uint32_t version = driver != NULL && driver->replay_mode
-        ? BINRADAR_FORKSERVER_PROTOCOL_REPLAY : BINRADAR_FORKSERVER_PROTOCOL_V5;
+        ? BINRADAR_FORKSERVER_PROTOCOL_REPLAY : BINRADAR_FORKSERVER_PROTOCOL_V6;
     const uint32_t expected = version ^ UINT32_MAX;
     uint32_t reply = 0;
     return driver != NULL &&

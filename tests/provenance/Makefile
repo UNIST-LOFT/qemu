@@ -73,7 +73,8 @@ TESTS := t01_double_free t02_small_double_free t03_uaf_stack t04_uaf_heap \
          t87_prefix_window t88_e9_identity \
          t89_allocator_recycled_realloc t90_realloc_symbolic_payload \
          t91_allocator_saved_alias t92_request_contract t93_raw_first_compare \
-         t94_signal_shadow t95_sparse_shadow t96_prov_propagation
+         t94_signal_shadow t95_sparse_shadow t96_prov_propagation \
+         t97_finding_stop_loop
 
 # t83 reuses the t82 guest: every mutation plan for it is discarded, so
 # draining the whole queue exercises the terminal-discarded-plan case.

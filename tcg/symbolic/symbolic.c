@@ -5711,6 +5711,12 @@ static void end_symbolic_mode(void)
     printf("Number of memory slices: %lu\n", slices_count);
 }
 
+void symbolic_finish_observation(void)
+{
+    if (symbolic_mode && query_queue != NULL && next_query != NULL)
+        end_symbolic_mode();
+}
+
 static Expr** get_expr_addr(uintptr_t addr, size_t size, uint8_t allocate,
                             size_t* n_overflow_bytes)
 {
@@ -7111,16 +7117,30 @@ void memcheck_instrument_tb(TranslationBlock *tb, TCGContext *tcg_ctx,
     uintptr_t pc = tb->pc;
     bool eligible = false;
     bool eligibility_known = false;
+    /* Check at TB entry (covers a finding from the previous TB's last
+     * instruction, a libc model, or a syscall) and after any instruction
+     * with an eligible memory op or helper call; skip pure ALU spans. */
+    bool need_stop_check = true;
 
     QTAILQ_FOREACH(op, &tcg_ctx->ops, link) {
         if (op->opc == INDEX_op_insn_start) {
             /* args[0] is the absolute guest instruction PC
              * (tcg_gen_insn_start(dc->base.pc_next, ...)). */
+            /* The preceding instruction, including raw/tagged promotion,
+             * symbolic roots and collector effects, has finished. Never stop
+             * from the raw or semantic memory helper itself. */
+            if (need_stop_check) {
+                add_void_call_0(snapshot_finding_stop_boundary, op, NULL, tcg_ctx);
+                need_stop_check = false;
+            }
             pc = (uintptr_t)op->args[0];
             eligibility_known = false;
             continue;
         }
         switch (op->opc) {
+        case INDEX_op_call:
+            need_stop_check = true;
+            break;
         case INDEX_op_qemu_ld_i32:
         case INDEX_op_qemu_ld_i64:
         case INDEX_op_qemu_st_i32:
@@ -7130,6 +7150,7 @@ void memcheck_instrument_tb(TranslationBlock *tb, TCGContext *tcg_ctx,
                 eligibility_known = true;
             }
             if (!eligible) break;
+            need_stop_check = true;
             TCGMemOp mem_op = get_memop(op->args[2]);
             size_t size = get_mem_op_size(mem_op);
             uint32_t fused_flags;

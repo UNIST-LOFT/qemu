@@ -89,6 +89,11 @@ SymbolicCollectionStopReason symbolic_get_collection_stop_reason(void)
 {
     return test_collection_reason;
 }
+void symbolic_finish_observation(void)
+{
+    /* This host-only runner owns no symbolic execution stream. */
+    g_assert(symbolic_mode == 0);
+}
 void symbolic_replay_observation_only(void)
 {
     test_collection_reason = SYMBOLIC_COLLECTION_REPLAY_OBSERVATION;
@@ -2916,21 +2921,32 @@ static void test_cached_request_evidence(void)
         .crashed = 1,
         .fault_reference_valid = 1,
         .fault_reference_source = SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST,
+        .finding_stopped = 1,
         .fault_addr = 0x40001234,
         .fault_site = { .valid = true, .image_offset = 0x1234 },
     };
     memset(info.fault_site.image_id, 0xab, sizeof(info.fault_site.image_id));
+    info.finding_stopped = 0;
+    binradar_cache_record_outcome(&manager, 0, &info);
+    CHECK(!binradar_cache_commit(&manager),
+          "an access/request crash without controlled completion cannot commit");
+    info.finding_stopped = 1;
+    info.fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+    binradar_cache_record_outcome(&manager, 0, &info);
+    CHECK(!binradar_cache_commit(&manager),
+          "a genuine guest signal cannot claim finding-stop authentication");
+    info.fault_reference_source = SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST;
     binradar_cache_record_outcome(&manager, 0, &info);
     CHECK(binradar_cache_commit(&manager),
           "a request-source baseline is a usable canonical crash");
     rewind(manager.evidence_file);
     uint8_t encoded[128];
     size_t encoded_size = fread(encoded, 1, sizeof(encoded), manager.evidence_file);
-    CHECK(encoded_size == 101 && br_evidence_read_u16(encoded + 8) == 4 &&
+    CHECK(encoded_size == 101 && br_evidence_read_u16(encoded + 8) == 5 &&
               br_evidence_read_u16(encoded + 38) == 3 &&
-              encoded[36] == BR_EVIDENCE_OUTCOME_CRASH && encoded[37] == 3 &&
+              encoded[36] == BR_EVIDENCE_OUTCOME_CRASH && encoded[37] == 7 &&
               memcmp(encoded + 56, info.fault_site.image_id, 32) == 0,
-          "canonical v4 distinguishes a requested DSO crash from an access");
+          "canonical v5 authenticates a requested DSO finding stop");
     CHECK(fseek(manager.evidence_file, 0, SEEK_END) == 0,
           "request evidence resumes at the committed boundary");
     long committed_end = ftell(manager.evidence_file);
@@ -3012,6 +3028,7 @@ static void test_cached_artifact_fault_oracle(void)
         manager.poc_fault_site.image_offset = 0x77;
         memset(manager.poc_fault_site.image_id, 0xcc, 32);
         baseline.crashed = crash;
+        baseline.finding_stopped = scenario == 2;
         baseline.fault_reference_valid = crash;
         baseline.fault_reference_source = !crash
             ? SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE
@@ -3038,6 +3055,7 @@ static void test_cached_artifact_fault_oracle(void)
         CHECK(binradar_cache_commit(&manager),
               "artifact baseline commits without feedback or branch hits");
         CHECK(manager.poc_fault_valid == crash &&
+                  manager.poc_finding_stopped == baseline.finding_stopped &&
                   manager.poc_fault_source == baseline.fault_reference_source &&
                   manager.poc_fault_addr == baseline.fault_addr &&
                   manager.poc_fault_site.valid == baseline.fault_site.valid &&
@@ -3067,6 +3085,8 @@ static void test_cached_artifact_fault_oracle(void)
                     /* DSO identity matches despite a different load address. */
                     info.fault_addr += 0x100000;
                 }
+                info.finding_stopped = info.fault_reference_source !=
+                    SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
                 binradar_cache_record_outcome(&manager, patch, &info);
                 CHECK(binradar_cache_feedback_write(
                           &manager, iteration, patch, branches, NULL),
@@ -3075,6 +3095,7 @@ static void test_cached_artifact_fault_oracle(void)
             CHECK(binradar_cache_commit(&manager),
                   "mutated attempt commits and publishes its feedback");
             CHECK(manager.poc_fault_valid == crash &&
+                      manager.poc_finding_stopped == baseline.finding_stopped &&
                       manager.poc_fault_source == baseline.fault_reference_source &&
                       manager.poc_fault_addr == baseline.fault_addr &&
                       manager.poc_fault_site.valid == baseline.fault_site.valid &&
@@ -3269,6 +3290,7 @@ static void test_cached_feedback_writer(void)
     manager.feedback_dir = directory;
     manager.poc_fault_valid = true;
     manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST;
+    manager.poc_finding_stopped = true;
     manager.poc_fault_addr = 0x1234;
     manager.cache_bytes = g_byte_array_new();
     const uint8_t snapshot[] = {'B', 'R', 'C', 'H'};
@@ -3304,6 +3326,7 @@ static void test_cached_feedback_writer(void)
         result->patch_id = patch;
         result->representative = patch;
         result->is_crash = crashes[patch - 1];
+        result->finding_stopped = result->is_crash;
         result->fault_reference_valid = result->is_crash;
         result->fault_reference_source = !result->is_crash
             ? SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE
@@ -3329,6 +3352,11 @@ static void test_cached_feedback_writer(void)
                                                     expected_results[patch - 1]);
             CHECK(strstr(metadata, classification) != NULL,
                   "feedback classification matches POC fault location");
+            CHECK(strstr(metadata, "[binradar-feedback] [version 4]") != NULL &&
+                  strstr(metadata, patch == 1
+                      ? "[finding-stopped false] [poc-finding-stopped true]"
+                      : "[finding-stopped true] [poc-finding-stopped true]") != NULL,
+                  "feedback retains independent observed and baseline controlled stops");
             CHECK(strstr(metadata, "[branches 0,1]") != NULL &&
                   strstr(metadata, "[mutation-writes 2]") != NULL &&
                   strstr(metadata, "[index 0] [kind bytes]") != NULL &&
@@ -3393,8 +3421,10 @@ static void test_cached_feedback_writer(void)
         zero->is_crash = true;
         zero->fault_reference_valid = true;
         zero->fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        zero->finding_stopped = false;
         zero->fault_loc = 0;
         manager.poc_fault_valid = true;
+        manager.poc_finding_stopped = false;
         manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
         manager.poc_fault_addr = 0;
         CHECK(binradar_cache_feedback_write(
@@ -3421,7 +3451,46 @@ static void test_cached_feedback_writer(void)
         unlink(zero_path);
         g_free(zero_path);
         g_free(zero_name);
+        /* Spatial equality stays independent of fault source: a real signal at
+         * the same PC as a finding-stopped baseline is still same-fault. */
+        zero->is_crash = true;
+        zero->fault_reference_valid = true;
+        zero->fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        zero->finding_stopped = false;
+        zero->fault_loc = 0x1234;
+        manager.poc_fault_valid = true;
+        manager.poc_finding_stopped = true;
+        manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS;
+        manager.poc_fault_addr = 0x1234;
+        CHECK(binradar_cache_feedback_write(
+                  &manager, 3, 3, branches, &mutation),
+              "feedback writer stages mixed-source same-PC crash");
+        CHECK(binradar_cache_feedback_publish(&manager),
+              "staged mixed-source pair publishes completely");
+        zero_name = g_strdup("iteration-00000003-patch-00000003.sbsv");
+        zero_path = g_build_filename(directory, zero_name, NULL);
+        CHECK(g_file_get_contents(zero_path, &zero_metadata,
+                                  &zero_metadata_size, NULL) &&
+              strstr(zero_metadata, "[same-fault true]") != NULL &&
+              strstr(zero_metadata, "[result malicious]") != NULL &&
+              strstr(zero_metadata, "[finding-stopped false] [poc-finding-stopped true]") != NULL,
+              "mixed-source same-PC crash preserves spatial same-fault equality");
+        g_free(zero_metadata);
+        zero_metadata = NULL;
+        zero_snapshot = g_strdup("iteration-00000003-patch-00000003.brch");
+        {
+            char *snapshot_file = g_build_filename(directory, zero_snapshot,
+                                                   NULL);
+            unlink(snapshot_file);
+            g_free(snapshot_file);
+        }
+        g_free(zero_snapshot);
+        unlink(zero_path);
+        g_free(zero_path);
+        g_free(zero_name);
+        zero->fault_loc = 0;
         manager.poc_fault_valid = false;
+        manager.poc_finding_stopped = false;
         manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
         CHECK(binradar_cache_feedback_write(
                   &manager, 4, 3, branches, &mutation),
@@ -4662,7 +4731,7 @@ static void test_replay_cache_neutral_and_eligibility(void)
     CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
                               NULL), "replay cache writes a complete capture");
     CHECK(binradar_replay_register_capture(&manager, 1, path,
-              BINRADAR_REPLAY_OUTCOME_OTHER_CRASH, true) &&
+              BINRADAR_REPLAY_OUTCOME_OTHER_CRASH, false, true) &&
               manager.retained_mutations == 0 && manager.replay_records == NULL,
           "missing baseline oracle validates but never retains a representative");
     CHECK(!binradar_replay_admit(&manager, 1, 1, "c1p0", &crash, &result) &&
@@ -4673,32 +4742,33 @@ static void test_replay_cache_neutral_and_eligibility(void)
           "missing oracle also prevents reusable normal results");
     manager.poc_fault_valid = true;
     CHECK(binradar_replay_register_capture(&manager, 1, path,
-              BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, false) &&
+              BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, false) &&
               manager.retained_mutations == 0 && manager.replay_records == NULL,
           "an externally ineligible capture validates without cache admission");
     captures[1].header.flags |= BRCACHE_FLAG_TRUNCATED;
     CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
                               NULL) &&
               !binradar_replay_register_capture(&manager, 1, path,
-                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, false),
+                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, false),
           "validation-only mode still rejects a partial capture");
     captures[1].header.flags = BRCACHE_FLAG_CWE805;
     captures[1].header.branch = 2;
     CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
                               NULL) &&
               !binradar_replay_register_capture(&manager, 1, path,
-                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, false),
+                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, false),
           "validation-only mode still rejects a trapped branch");
     captures[1].header.branch = 0;
     CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
                               NULL) &&
               binradar_replay_register_capture(&manager, 1, path,
-                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true) &&
+                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, true) &&
               manager.retained_mutations == 1,
           "an eligible CWE patch-zero capture becomes a representative");
     CHECK(binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH &&
+              result.finding_stopped &&
               result.selected == 0 && g_strcmp0(result.descriptor, "p0") == 0 &&
               g_strcmp0(result.reuse, "full-vector-equivalent") == 0 &&
               strlen(result.sha256) == 64 &&
@@ -5433,6 +5503,8 @@ static void test_capacity_exit_publication(void)
 
 static void test_first_action_finding_order(void)
 {
+    int saved_memcheck = binradar_memcheck_enabled;
+    binradar_memcheck_enabled = 1;
     uint32_t iteration = 9, patch = 1;
     BinradarResult current = {0};
     BinradarManager manager = {.current = &current, .cache_enabled = true,
@@ -5477,12 +5549,126 @@ static void test_first_action_finding_order(void)
         fclose(stream);
         CHECK(markers == before, "only a finding pending at first action gets one timing diagnostic");
         SnapshotExitInfo *info = &shared_trace_data->exit_info;
-        CHECK(info->valid && info->crashed && info->fault_addr == 0x400180 &&
+        CHECK(info->valid && info->crashed && info->finding_stopped &&
+              info->target_signal == 0 && info->host_signal == 0 &&
+              info->fault_addr == 0x400180 &&
               info->fault_reference_source == SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS,
-              "exit(128) cannot erase a deferred access");
+              "exit(128) cannot erase a completed access observation or invent a signal");
     }
     provenance_clear_pending_fault();
     shared_trace_data->exit_info = saved_exit;
+    binradar_memcheck_enabled = saved_memcheck;
+}
+
+/* Synthetic metadata only: production admission reads no guest payload.
+ * Disposable children prove the stop cannot kill the snapshot owner. */
+static void test_finding_stop_boundaries(void)
+{
+    const target_ulong base = 0x93000000, pc = 0x400190;
+    int saved_memcheck = binradar_memcheck_enabled;
+    uint64_t saved_start = symbolic_start_code, saved_end = symbolic_end_code;
+    target_ulong saved_entry = binradar_entrypoint;
+    SnapshotExitInfo saved_exit = shared_trace_data->exit_info;
+    CPUArchState *env = g_new0(CPUArchState, 1);
+    reset_runtime();
+    reset_shared_records();
+    binradar_memcheck_enabled = 1;
+    symbolic_start_code = 0x400000;
+    symbolic_end_code = 0x401000;
+    binradar_entrypoint = (target_ulong)-1;
+    provenance_set_shared_fault_ptr(&shared_trace_data->prov_pending_fault);
+    snapshot_trace_alloc(base, 16, pc);
+    PtrTag tag = provenance_create_object(base, 16, pc,
+                                          PROV_PRODUCER_MALLOC_RETURN);
+    tag.concrete_value = base + 8;
+    tag.concrete_offset = 8;
+    for (unsigned pass = 0; pass < 4; pass++) {
+        provenance_clear_pending_fault();
+        memset(&shared_trace_data->exit_info, 0, sizeof(saved_exit));
+        if (pass != 2) {
+            provenance_check_access(env, base + 8, 16, pc, NULL, -1, 0);
+        }
+        if (pass == 1 || pass == 2) {
+            provenance_check_tagged_access(env, base + 8, 16, pc, &tag,
+                                            -1, base + 8);
+        }
+        ProvPublishedFinding preferred;
+        CHECK(provenance_snapshot_pending_finding(&preferred) &&
+                  preferred.payload.quality == (pass == 1 || pass == 2
+                      ? PROV_FINDING_TAGGED : PROV_FINDING_FALLBACK),
+              "boundary retains direct tagged, promoted tagged and fallback quality");
+        if (pass == 3) {
+            /* A real signal was already published before the safe boundary. */
+            shared_trace_data->exit_info = (SnapshotExitInfo){
+                .valid = 1, .crashed = 1, .target_signal = TARGET_SIGILL,
+                .fault_reference_valid = 1,
+                .fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL,
+                .fault_addr = pc + 4,
+            };
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            afl_fork_child = 1;
+            snapshot_finding_stop_boundary();
+            _exit(47);
+        }
+        int status = 0;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == (pass == 3 ? 47 : 0),
+              "only an unfinished signal-free child exits at the safe finding boundary");
+        SnapshotExitInfo *info = &shared_trace_data->exit_info;
+        CHECK(info->valid && info->crashed &&
+                  info->finding_stopped == (pass != 3) &&
+                  info->target_signal == (pass == 3 ? TARGET_SIGILL : 0) &&
+                  info->host_signal == 0 &&
+                  info->fault_addr == (pass == 3 ? pc + 4 : pc),
+              "complete oracle observation is distinct from a genuine signal outcome");
+        CHECK(!snapshot_exit_info_should_update(info, false) &&
+                  (pass == 3 || !snapshot_exit_info_should_update(info, true)),
+              "normal cleanup and later crash writers cannot erase a finding stop");
+    }
+    memset(&shared_trace_data->exit_info, 0, sizeof(saved_exit));
+    uint32_t status = 0x12345678;
+    CHECK(report_shared_prov_finding(NULL, &status) &&
+              status == 0x12345678 && !shared_trace_data->exit_info.valid,
+          "pending timeout salvage remains diagnostic and does not invent a signal");
+    pid_t child = fork();
+    if (child == 0) {
+        afl_fork_child = 0;
+        snapshot_finding_stop_boundary();
+        _exit(47);
+    }
+    int waited = 0;
+    CHECK(child > 0 && waitpid(child, &waited, 0) == child &&
+              WIFEXITED(waited) && WEXITSTATUS(waited) == 47,
+          "the snapshot parent never takes the controlled worker exit");
+    provenance_clear_pending_fault();
+    memset(&shared_trace_data->exit_info, 0, sizeof(saved_exit));
+    child = fork();
+    if (child == 0) {
+        afl_fork_child = 1;
+        snapshot_finding_stop_boundary();
+        snapshot_record_guest_normal_exit(NULL, 23, "normal next child");
+        _exit(0);
+    }
+    CHECK(child > 0 && waitpid(child, &waited, 0) == child &&
+              WIFEXITED(waited) && !WEXITSTATUS(waited) &&
+              shared_trace_data->exit_info.valid &&
+              !shared_trace_data->exit_info.crashed &&
+              !shared_trace_data->exit_info.finding_stopped &&
+              !shared_trace_data->exit_info.fault_reference_valid &&
+              shared_trace_data->exit_info.exit_code == 23,
+          "the next clean child is normal, with no inherited finding or reference");
+    provenance_clear_pending_fault();
+    provenance_retire_object(base);
+    snapshot_trace_free(base, pc);
+    reset_shared_records();
+    shared_trace_data->exit_info = saved_exit;
+    binradar_memcheck_enabled = saved_memcheck;
+    symbolic_start_code = saved_start;
+    symbolic_end_code = saved_end;
+    binradar_entrypoint = saved_entry;
+    g_free(env);
 }
 
 static void test_binradar_frozen_guest_outcomes(void)
@@ -6745,7 +6931,7 @@ static void test_symbolic_allocation_failure_cleanup(void)
     symbolic_configure(SNAPSHOT_SYMBOLIC_OFF);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     /* The at-cap matrix records thousands of accesses; diagnostics are
      * not assertions and would obscure the focused result. */
@@ -6762,6 +6948,18 @@ int main(void)
     /* Back the guest addresses used by the record-level groups so
      * g2h() dereferences and pointer-target validation resolve. */
     setup_guest_memory();
+
+    if (argc == 2 && strcmp(argv[1], "--finding-stop") == 0) {
+        test_raw_first_real_regions();
+        test_request_metadata_real_regions();
+        test_finding_stop_boundaries();
+        test_first_action_finding_order();
+        test_cached_request_evidence();
+        test_cached_artifact_fault_oracle();
+        test_cached_feedback_writer();
+        test_replay_cache_neutral_and_eligibility();
+        goto cleanup;
+    }
 
     test_capture_matrix();
 
@@ -6790,6 +6988,7 @@ int main(void)
     test_capacity_exit_publication();
     test_binradar_frozen_guest_outcomes();
     test_first_action_finding_order();
+    test_finding_stop_boundaries();
     test_binradar_window_keeps_snapshot_budget();
     test_request_collection_aggregation();
     test_forkserver_continuation_policy();
@@ -6836,6 +7035,7 @@ int main(void)
     test_mutation_schedule_partition();
     test_symbolic_shadow_leaves_queue_unchanged();
 
+cleanup:
     osprey_free_runtime_regions();
     teardown_guest_memory();
     /* Free queued and current plans through the production destructor. */

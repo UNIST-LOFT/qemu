@@ -1,4 +1,4 @@
-/* Symbolic execution must retain a branch query created after a finding. */
+/* A later branch must not extend a completed first-finding observation. */
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>

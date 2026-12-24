@@ -48,6 +48,7 @@ static size_t snapshot_compressed_bytes, payload_compressed_bytes;
 static bool full_active, deactivation_pending, instrumentation_retired;
 static bool window_suspend_pending, full_ever_activated;
 static bool captured_visit, stop_at_finding, exit_at_finding, finding_suspended;
+static bool finding_stop_completed;
 static uint64_t snapshot_stride = 1, required_hit = UINT64_MAX;
 static target_ulong patch_pc, image_bias, code_start, code_end, data_start, data_end;
 static unsigned event_count, max_events = 2000000, branch_count;
@@ -3281,16 +3282,23 @@ static void admit_finding(const ProvFindingRecord *f)
     have_finding = true;
     diagnostic_pc(D_ADMITTED, f->access_pc);
     if (!target_fault_pc || normalized(f->access_pc) != target_fault_pc) return;
-    if (exit_at_finding) {
-        /* The observation worker owns only this exact post-patch window.
-         * Finish the bounded stream, not the guest's exit/signal protocol. */
-        observation_analysis_finish(NULL);
-        _exit(failure ? EXIT_FAILURE : EXIT_SUCCESS);
-    }
     if (stop_at_finding && full_active) {
         finding_suspended = true;
         deactivation_pending = true;
     }
+}
+
+void observation_analysis_finding_boundary(CPUArchState *env)
+{
+    if (!observation_analysis_enabled || ended || !exit_at_finding ||
+        !have_finding || !target_fault_pc ||
+        normalized(admitted_finding.access_pc) != target_fault_pc) return;
+    /* Same-event promotion and all instruction/model effects now exist.
+     * Strict continuation modes 0/1 never take this worker-only exit. */
+    finding_stop_completed = true;
+    observation_analysis_finish(env);
+    fflush(NULL);
+    _exit(failure ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
 void observation_analysis_finding(void)
@@ -3302,7 +3310,7 @@ void observation_analysis_finding(void)
     if (!observation_analysis_accept_finding(f->access_pc)) return;
     diagnostic_pc(D_CANDIDATE, f->access_pc);
     if (have_finding) {
-        /* coverage-v7 admits promotion only for the same origin, actual PC,
+        /* coverage-v8 admits promotion only for the same origin, actual PC,
          * address and width. Never infer a replacement or move its cursor. */
         if (f->origin != admitted_finding.origin ||
             f->actual_pc != admitted_finding.actual_pc ||
@@ -3478,7 +3486,7 @@ void observation_analysis_finish(CPUArchState *env)
                 ",\"actual_pc\":%" PRIu64 ",\"fault_kind\":\"signal-%d\"}\n",
                 (uint64_t)terminal_pc, (uint64_t)terminal_actual_pc, terminal_sig);
     fprintf(out, "{\"kind\":\"end\",\"status\":\"%s\"", failure ? failure : "ok");
-    if (!failure && have_finding && exit_at_finding)
+    if (!failure && have_finding && finding_stop_completed)
         fprintf(out, ",\"stopped_at_finding\":true");
     if (!failure && total_visits > snapshot_count)
         fprintf(out, ",\"sampling\":{\"total_visits\":%" PRIu64
@@ -3503,7 +3511,10 @@ void observation_analysis_finish(CPUArchState *env)
         descriptor_chunks = next;
     }
     if (trace_ok) diagnostic_terminal(D_PUBLISHED);
-    else fprintf(stderr, "observation-analysis: trace-write-failed\n");
+    else {
+        hard_failure = failure = "trace-write-failed";
+        fprintf(stderr, "observation-analysis: trace-write-failed\n");
+    }
     if (diagnostic_output) {
         FILE *out = diagnostic_output;
         diagnostic_output = NULL;

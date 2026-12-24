@@ -174,6 +174,8 @@ bool snapshot_is_binradar(void);
 /* Non-BINRADAR only: called after publishing the capacity terminal/status. */
 QEMU_NORETURN void snapshot_stop_collection(SymbolicCollectionStopReason reason);
 
+/* Only after a whole instruction or synchronous model/request completes. */
+void snapshot_finding_stop_boundary(void);
 void snapshot_record_guest_normal_exit(CPUArchState *cpu_env, int exit_code, const char *reason);
 void snapshot_record_guest_crash(CPUArchState *cpu_env, int target_signal,
                                  int host_signal, int si_code,

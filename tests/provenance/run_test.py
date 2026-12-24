@@ -41,8 +41,8 @@ sys.path.insert(0, ROOT)
 from binradar import binradar_evidence
 
 
-HANDSHAKE_EXPECTED = 0x41464C04
-# Mirrors tracer/linux-user/binradar-forkserver.h (protocol v5 enum table).
+HANDSHAKE_EXPECTED = 0x41464C05
+# Mirrors tracer/linux-user/binradar-forkserver.h (protocol v6 enum table).
 STOP_CONTINUE = 0
 STOP_EXHAUSTED = 1
 STOP_BASELINE_UNAVAILABLE = 2
@@ -72,7 +72,9 @@ LOCAL_SOLVER_MAPPING_SIZES = {
 # Test configuration
 # ---------------------------------------------------------------------------
 # mode: mem | sym | fork
-# exit_verdict: 'normal' | 'crash' | 'signal' — the [snapshot] [exit] verdict
+# verdict: 'normal' | 'crash' — oracle result, not process completion.
+# A v8 access/request rejection requires a distinct finding-stop marker; only
+# a genuine terminal signal may emit [snapshot] [exit] [crash].
 #     'signal' = guest died from an unhandled host/target signal; the exit
 #     record is still [crash] but the reason is unhandled_target_signal and
 #     no [prov] [finalize] finding exists.
@@ -143,13 +145,11 @@ TESTS: list[dict[str, Any]] = [
          finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                       fields={"obj_id": 1, "gen": 1, "size": 8, "offset": 1000}),
          fault_reference=dict(valid="true", source="provenance-access")),
-    dict(name="t21_crash_precedence", mode="sym", rc=(-11, 139), verdict="crash",
+    dict(name="t21_crash_precedence", mode="sym", rc=(0,), verdict="crash",
          finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                       fields={"obj_id": 1, "gen": 1, "size": 8, "offset": 9}),
-         reason="unhandled_target_signal",
-         fault_reference=dict(valid="true", source="guest-signal",
-                              nonzero=True),
-         note="dual-record: pending finding preserved, real crash wins verdict"),
+         fault_reference=dict(valid="true", source="provenance-access"),
+         note="an admitted finding completes before a later-instruction signal"),
     dict(name="t22_region_halfopen", mode="mem", rc=(0,), verdict="crash",
          finding=dict(reason="heap-use-after-free", is_uaf=1,
                       fields={"obj_id": 1, "gen": 1, "size": 8, "offset": 0})),
@@ -167,19 +167,16 @@ TESTS: list[dict[str, Any]] = [
                       fields={"obj_id": 1, "gen": 1, "size": 8, "offset": 0,
                               "width": 1}),
          fault_reference=dict(valid="true", source="provenance-access"),
-         note="timeout transport: deferred UAF surfaces as synthetic 139"),
+         forbid_log="[forkserver] [child-timeout]",
+         note="the child completes its finding without waiting for its loop deadline"),
     dict(name="t79_forkserver_abort", mode="fors", rc=(0,),
-         verdict="crash", fs_binradar=True, fs_abort_count=0,
-         fs_child_timeout=3, timeout=120,
+         verdict=None, fs_binradar=True, fs_abort_count=0,
+         fs_child_timeout=1, timeout=10,
          fs_stop="baseline-unavailable", fs_attempts=1,
          fs_attempt_result=ATTEMPT_TIMEOUT, fs_min_discarded=1,
          fs_discard_reason="timeout", fs_committed=0, fs_evidence_attempts=(),
-         finding=dict(reason="heap-use-after-free", is_uaf=1, count=1,
-                      fields={"obj_id": 1, "gen": 1, "size": 8, "offset": 0,
-                              "width": 1}),
-         note="the deadline-salvaged UAF remains a crash diagnostic, but the "
-              "baseline result stays timeout: no canonical frame, feedback, "
-              "mutation source or reusable replay case may be committed"),
+         finding=None, pending_count=0,
+         note="a no-finding deadline cannot commit a baseline, feedback or replay capture"),
     dict(name="t82_unusable_attempt_recovery", mode="fors", rc=(2,),
          verdict=None, fs_binradar=True, fs_patch_cnt=3, timeout=300,
          fs_max_attempts=8, fs_stop="continue", fs_min_attempts=8,
@@ -290,13 +287,12 @@ TESTS: list[dict[str, Any]] = [
          verdict="normal", finding=None),
     dict(name="t45_post_finding_query", mode="sym", rc=(0,),
          guest_input_env="T45_INPUT",
-         verdict="crash", final_queries=1, final_expr_min=1,
+         verdict="crash", final_queries=0,
          finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                       fields={"obj_id": 1, "gen": 1, "size": 8,
                               "offset": 9, "width": 1}),
-         cursors=dict(query_after=True, expr_after=True),
-         note="post-finding branch query survives and advances the exit "
-              "cursors strictly past the finding-time cursors"),
+         cursors=dict(query_same=True, expr_same=True),
+         note="the later branch is outside the completed first-finding observation"),
     dict(name="t45_compact_fault_reference", guest="t45_post_finding_query",
          guest_input_env="T45_INPUT",
          mode="fors", rc=(2,), verdict="crash", fs_binradar=True,
@@ -304,7 +300,7 @@ TESTS: list[dict[str, Any]] = [
          fs_max_attempts=2, timeout=120, fs_compaction_only=True,
          fault_reference=dict(valid="true", source="provenance-access"),
          note="a real forkserver child publishes its deferred access PC in "
-              "compact v4 evidence; the fixture stops once the baseline "
+              "compact v5 evidence; the fixture stops once the baseline "
               "attempt is committed instead of draining 486 mutation plans"),
     dict(name="t48_sticky_first_finding", mode="mem", rc=(0,),
          verdict="crash",
@@ -488,7 +484,7 @@ BASE_ENV = {
     "BINRADAR_FORKSERVER_ENABLE": "0",
     "E9_EXCLUDE_RANGES": "",
     "BINRADAR_MEMCHECK_ENABLE": "1",
-    "BINRADAR_MEMCHECK_POLICY": "coverage-v7",
+    "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
     "E9_RELOCATED_INSTRUCTIONS": "",
     "E9_RELOCATED_CALL_JUMPS": "",
     "E9_ORIGINAL_ENTRYPOINT": "",
@@ -677,7 +673,7 @@ for case, suffix in enumerate(("overflow", "badfd", "zero", "unmapped",
         access_pc_symbol=("libc_write_return" if case in (13, 14) else
                           "syscall_input_pc") if overflow else None,
         fault_reference=dict(valid="true", source=source) if overflow else None)
-    if expected_result is not None:
+    if expected_result is not None and not overflow:
         spec["required_stdout"] = f"t84 case={case} result={expected_result} errno={9 if case == 14 else 0}"
     TESTS.append(spec)
     if case in (0, 6, 13):
@@ -701,7 +697,7 @@ for mode in ("mem", "sym"):
                 name="t85_library_coverage_" + case + "_" + mode + suffix,
                 guest=("t85_library_coverage_" + case if return_symbol is None
                        else "t85_library_coverage"), args=[case], mode=mode,
-                rc=(-11, 139) if signal else (65,) if case == "no_caller" else (0,),
+                rc=(-11, 139) if signal else (0,),
                 verdict="crash", artifact_suffix=suffix, plt_source_suffix=".orig",
                 finding=None if signal else dict(
                     reason="heap-buffer-overflow", is_uaf=0,
@@ -741,7 +737,8 @@ for case, result, finding in (
                              fields={"size": 16384, "offset": 0,
                                      "width": 0x7ffff001 if case == "vector-clamp" else 16385})
                         if finding else None,
-                required_stdout=f"t92 mode={case} result={result} errno=33 bytes={max(result, 0)}")
+                **({} if finding else dict(required_stdout=
+                    f"t92 mode={case} result={result} errno=33 bytes={max(result, 0)}")))
     if finding:
         spec.update(access_pc_symbol="request_contract_pc",
                     reference_pc_symbol="request_contract_pc",
@@ -755,25 +752,23 @@ for case in ("request-first", "access-first", "prefix", "signal", "timeout"):
     pc = "request_access_pc" if case == "access-first" else "request_contract_pc"
     spec = dict(name="t92_request_" + case, guest="t92_request_contract",
                 args=[case], mode="fors" if case == "timeout" else "mem",
-                rc=(-4, 132) if case == "signal" else (0,), verdict="crash",
+                rc=(0,), verdict="crash",
                 production_models=True, production_model_symbols=("malloc",),
                 finding=dict(reason="heap-buffer-overflow", is_uaf=0, origin=source,
                              fields={"size": 8, "offset": 8 if case == "access-first" else 0,
                                      "width": 1 if case == "access-first" else 12}),
-                access_pc_symbol=pc, reference_pc_symbol=(
-                    "request_signal_pc" if case == "signal" else pc),
-                fault_reference=dict(valid="true", source=(
-                    "guest-signal" if case == "signal" else source)))
+                access_pc_symbol=pc, reference_pc_symbol=pc,
+                fault_reference=dict(valid="true", source=source))
     if case == "prefix":
         spec.update(entrypoint_symbol="request_entry",
                     prefix_finding_symbol="request_prefix_pc")
     if case == "timeout":
-        spec.update(fs_child_timeout=1, required_log="[forkserver] [child-timeout]")
+        spec.update(fs_child_timeout=1, forbid_log="[forkserver] [child-timeout]")
     TESTS.append(spec)
 
 # A standalone SIGKILL never runs finalization. These diagnostics must already
 # exist, but neither the text parser nor probe evidence may admit a reference.
-for case, pending_count in (("timeout", 1), ("clean-timeout", 0)):
+for case, pending_count in (("clean-timeout", 0),):
     TESTS.append(dict(name="t92_standalone_" + case,
                      guest="t92_request_contract", args=[case], mode="mem",
                      rc=(-9,), verdict=None, finding=None, timeout=2,
@@ -826,17 +821,16 @@ for enabled in ("0", "1"):
         TESTS.append(spec)
 for case, mode in (("deferred", "mem"), ("deferred", "sym"),
                    ("precedence", "sym"), ("timeout", "fors")):
-    signal = case == "precedence"
     TESTS.append(dict(name=f"t88_e9_{case}_{mode}", guest="t88_e9_identity",
                      mode=mode, args=[case], e9_identity=True,
-                     rc=(-11, 139) if signal else (0,), verdict="crash",
+                     rc=(0,), verdict="crash",
                      finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                                   fields={"size": 8, "offset": 0, "width": 16}),
                      access_pc_symbol="e9_original_model",
-                     raw_pc_symbol="e9_raw_signal" if signal else "e9_raw_model",
-                     reference_pc_symbol="e9_original_signal" if signal else "e9_original_model",
-                     fault_reference=dict(valid="true", source="guest-signal" if signal else "provenance-access")))
-for policy in ("coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6"):
+                     raw_pc_symbol="e9_raw_model",
+                     reference_pc_symbol="e9_original_model",
+                     fault_reference=dict(valid="true", source="provenance-access")))
+for policy in ("coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"):
     TESTS.append(dict(name="t88_old_policy_rejected_" + policy, guest="t88_e9_identity",
                      mode="mem", args=["signal"], rc=(1,), verdict=None,
                      finding=None, env={"BINRADAR_MEMCHECK_POLICY": policy},
@@ -944,20 +938,33 @@ for mode in ("mem", "sym"):
                      finding=dict(reason="heap-use-after-free", is_uaf=1,
                                   fields={"obj_id": 1, "gen": 1, "size": 16,
                                           "offset": 8, "width": 8}),
-                     access_pc_symbol="raw_first_compare_pc",
-                     required_stdout="same-PC compare completed"))
+                     access_pc_symbol="raw_first_compare_pc"))
     TESTS.append(dict(name="t93_raw_only_compare_" + mode,
                      guest="t93_raw_first_compare", args=["raw"], mode=mode,
                      rc=(0,), verdict="crash",
                      finding=dict(reason="heap-buffer-overflow", is_uaf=0,
                                   fields={"obj_id": 0, "gen": 0, "size": 12,
                                           "offset": 8, "width": 8}),
-                     access_pc_symbol="raw_only_compare_pc",
-                     required_stdout="raw-only compare completed"))
+                     access_pc_symbol="raw_only_compare_pc"))
     TESTS.append(dict(name="t93_faulting_compare_" + mode,
                      guest="t93_raw_first_compare", args=["fault"], mode=mode,
                      rc=(-11, 139), verdict="crash",
                      reason="unhandled_target_signal", finding=None))
+
+# Metadata-only violations must complete without executing the following spin.
+for mode in ("mem", "sym"):
+    for case in ("tagged", "fallback", "blocking", "vector-blocking"):
+        quality = "fallback" if case == "fallback" else "tagged"
+        TESTS.append(dict(name="t97_finding_stop_" + case + "_" + mode,
+                         guest="t97_finding_stop_loop", args=[case], mode=mode,
+                         rc=(0,), verdict="crash", timeout=4,
+                         **({"final_queries": 0} if mode == "sym" else {}),
+                         pending_qualities=[quality],
+                         access_pc_symbol="finding_loop_request_pc",
+                         fault_reference=dict(valid="true", source="syscall-request"),
+                         finding=dict(reason="heap-buffer-overflow", is_uaf=0,
+                                      origin="syscall-request",
+                                      fields={"size": 12, "offset": 8, "width": 8})))
 
 # ---------------------------------------------------------------------------
 # Log parsing
@@ -968,13 +975,17 @@ def parse_exit_line(out):
     exit_match = re.search(
         r"^\[snapshot\] \[exit\] \[(normal|crash)\]"
         r" \[entrypoint-hit [^\]]+\]$", out, re.MULTILINE)
-    if not exit_match:
+    finding_stop = re.search(
+        r"^\[snapshot\] \[finding-stop\] \[version 1\] "
+        r"\[process-outcome unknown\] \[entrypoint-hit [0-9]+\]$",
+        out, re.MULTILINE)
+    if not exit_match and not finding_stop:
         return (None, None, None)
     cursor_match = re.search(
         r"^\[snapshot\] \[cursors\] \[query_cursor (-?[0-9]+)\]"
         r" \[expr_cursor (-?[0-9]+)\]$", out, re.MULTILINE)
     return (
-        exit_match.group(1),
+        "crash" if finding_stop else exit_match.group(1),
         int(cursor_match.group(1)) if cursor_match else None,
         int(cursor_match.group(2)) if cursor_match else None,
     )
@@ -1352,7 +1363,7 @@ def check_local_solver_mapping(pid):
 
 
 def _summarize(summaries):
-    """Reduce raw protocol-v5 replies into the fields ``check`` asserts on."""
+    """Reduce raw protocol-v6 replies into the fields ``check`` asserts on."""
     if not summaries:
         return None
     attempts = len(summaries)
@@ -1515,8 +1526,8 @@ def run_forkserver(test, guest, qemu, workdir):
                 with open(evidence_path, "rb") as stream:
                     _, version, _, _ = binradar_evidence.HEADER_STRUCT.unpack(
                         stream.read(binradar_evidence.HEADER_STRUCT.size))
-                if version != 4:
-                    raise RuntimeError(f"coverage-v7 requires compact v4, got v{version}")
+                if version != 5:
+                    raise RuntimeError(f"coverage-v8 requires compact v5, got v{version}")
                 evidence = list(binradar_evidence.read_binradar(
                     evidence_path))
         return (proc.returncode, child_status, stderr_text, evidence,
@@ -1623,6 +1634,8 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
         problems.append(f"missing guest outcome: {test['required_stdout']}")
     if test.get("required_log") and test["required_log"] not in out:
         problems.append(f"missing required log marker: {test['required_log']}")
+    if test.get("forbid_log") and test["forbid_log"] in out:
+        problems.append(f"unexpected log marker: {test['forbid_log']}")
     if test.get("raw_pc_symbol") or "raw_pc" in test:
         if test["fault_reference"]["source"] in ("guest-signal", "unavailable"):
             raw_pcs = [int(pc, 16) for pc in re.findall(
@@ -1796,6 +1809,17 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
             if "[forkserver] [child-timeout]" not in out:
                 problems.append("missing forkserver child-timeout line")
 
+    stops = [line for line in out.splitlines()
+             if line.startswith("[snapshot] [finding-stop]")]
+    provenance_refs = [reference for reference in parse_fault_references(out)
+                       if reference["source"] in ("provenance-access", "syscall-request")]
+    if len(stops) != len(provenance_refs):
+        problems.append("access/request references require completed finding-stop markers")
+    if stops and any("[process-outcome unknown]" not in row for row in stops):
+        problems.append("finding stop invented a process outcome")
+    if stops and re.search(r"^\[snapshot\] \[exit\] \[crash\]", out, re.MULTILINE) and not any(
+            reference["source"] == "guest-signal" for reference in parse_fault_references(out)):
+        problems.append("finding stop was relabelled as a guest crash")
     verdict, final_query, final_expr = parse_exit_line(out)
     want_verdict = test["verdict"]
     if want_verdict is not None and verdict != want_verdict:
@@ -1870,7 +1894,11 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
             for group in iteration.groups if group.outcome == "crash"
         ]
         if any(source != test["fault_reference"]["source"] for source in compact_sources):
-            problems.append("compact v4 source disagrees with independent expected origin")
+            problems.append("compact v5 source disagrees with independent expected origin")
+        if any(group.finding_stopped != (group.source in (
+                "provenance-access", "syscall-request"))
+               for iteration in (evidence or []) for group in iteration.groups):
+            problems.append("compact v5 stop flag disagrees with source/outcome")
         if test.get("compact_normal_control"):
             # This toy has no patch site: the normal second child is correctly
             # discarded, not committed as invented canonical evidence.
@@ -1989,6 +2017,10 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
             if final_query <= finding_int(got, "query_cursor"):
                 problems.append(
                     "final query cursor did not advance past finding")
+        if cursors.get("query_same") and final_query != finding_int(got, "query_cursor"):
+            problems.append("later instructions advanced the finding query cutoff")
+        if cursors.get("expr_same") and final_expr != finding_int(got, "expr_cursor"):
+            problems.append("later instructions advanced the finding expression cutoff")
         if final_expr is None:
             problems.append("missing final expression cursor")
         elif "expr_cursor" in got and cursors.get("expr_after"):

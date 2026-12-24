@@ -78,6 +78,8 @@ void observation_analysis_signal(CPUArchState *env, int sig,
                                  target_ulong addr);
 void observation_analysis_finish(CPUArchState *env);
 void observation_analysis_finding(void);
+/* Mode 2 only: finish an admitted exact-target window at a safe boundary. */
+void observation_analysis_finding_boundary(CPUArchState *env);
 void observation_analysis_syscall_return(void);
 void observation_analysis_read(CPUArchState *env, target_ulong addr,
                                target_ulong size);
