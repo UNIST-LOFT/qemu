@@ -257,6 +257,10 @@ void cpu_exec_step_atomic(CPUState *cpu)
         /* Since we got here, we know that parallel_cpus must be true.  */
         parallel_cpus = false;
         in_exclusive_region = true;
+        /* The caller already ended cpu_exec. Mark only this exclusive
+         * execution as running so JIT faults retain guest attribution.
+         * cpu_exec_start would wait on our own exclusive region. */
+        atomic_set(&cpu->running, true);
         cc->cpu_exec_enter(cpu);
         /* execute the generated code */
         trace_exec_tb(tb, pc);
@@ -281,6 +285,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
          * execution, so must make sure we only end the exclusive
          * region if we started it.
          */
+        atomic_set(&cpu->running, false);
         parallel_cpus = true;
         end_exclusive();
     }

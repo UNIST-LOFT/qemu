@@ -553,6 +553,7 @@ static inline Expr* build_concat_expr(Expr** exprs, void* addr, size_t size,
 
 void symbolic_clear_mem(uintptr_t addr, uintptr_t size)
 {
+    if (!shadow_range_valid(addr, size)) return;
     size_t overflow_n_bytes = 0;
     Expr** exprs = get_expr_addr((uintptr_t)addr, size, 0, &overflow_n_bytes);
     if (overflow_n_bytes > 0) {
@@ -611,7 +612,8 @@ static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
                                   uintptr_t dst, uintptr_t size,
                                   const uint8_t *loaded)
 {
-    if (size == 0) {
+    if (size == 0 || !shadow_range_valid(src, size) ||
+        !shadow_range_valid(dst, size)) {
         return;
     }
     if (src == dst) {
@@ -760,7 +762,7 @@ static void qemu_xmm_load(CPUArchState *env, uintptr_t src, uintptr_t offset,
 
 static inline void qemu_memset(Expr* value, uintptr_t dst, uintptr_t size)
 {
-    if (!symbolic_collection_active()) return;
+    if (!symbolic_collection_active() || !shadow_range_valid(dst, size)) return;
     if (size == 0) {
         return;
     }
@@ -1347,219 +1349,105 @@ static inline void atomic_fetch_op(uint64_t packed_info, uintptr_t a_ptr,
                                    uintptr_t b_val)
 {
     if (!symbolic_collection_active()) return;
-    uintptr_t t_out_idx         = UNPACK_0(packed_info);
-    uintptr_t t_a_idx           = UNPACK_1(packed_info);
-    uintptr_t t_b_idx           = UNPACK_2(packed_info);
-    uintptr_t size_order_opkind = UNPACK_3(packed_info);
+    uintptr_t t_out_idx = UNPACK_0(packed_info);
+    uintptr_t t_a_idx = UNPACK_1(packed_info);
+    uintptr_t t_b_idx = UNPACK_2(packed_info);
+    uintptr_t info = UNPACK_3(packed_info);
+    uintptr_t opkind = info & 0xFF;
+    uintptr_t order = (info >> 8) & 0xF;
+    size_t size = info >> 12;
+    /* Helper output and input temporaries may alias. */
+    Expr *expr_addr = s_temps[t_a_idx];
+    Expr *expr_b = s_temps[t_b_idx];
+    s_temps[t_out_idx] = NULL;
+    if (!shadow_range_valid(a_ptr, size)) return;
 
-    uintptr_t opkind = size_order_opkind & 0xFF;
-    uintptr_t order  = (size_order_opkind >> 8) & 0xF;
-    uintptr_t size   = size_order_opkind >> 12;
+    Expr *a_exprs[8];
+    bool symbolic_a = symbolic_read_exprs(a_ptr, size, a_exprs);
+    if (!symbolic_a && !expr_b && !expr_addr) return;
 
-#if 0
-    for (size_t i = 0; i < size; i++) {
-        if (a_ptr + i >= 0x4004000028 && a_ptr + i <= 0x4004000028 + 8) {
-            tcg_abort();
-        }
-    }
-#endif
-
-    if (s_temps[t_a_idx]) {
-        // ToDo: memory slice
-        load_concretization(s_temps[t_a_idx], a_ptr);
+    /* Sample once without dereferencing guest memory in the host. Short
+     * copies leave both the fault and any observations to the guest op. */
+    uint64_t a_val = 0;
+    struct iovec local = { &a_val, size };
+    struct iovec remote = { g2h(a_ptr), size };
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) !=
+        (ssize_t)size) return;
+    if (expr_addr) {
+        load_concretization(expr_addr, a_ptr);
         if (!symbolic_collection_active()) return;
     }
+    if (!symbolic_a && !expr_b) return;
 
-    Expr** a_exprs = get_expr_addr(a_ptr, size, 0, NULL);
-
-    if (a_exprs == NULL && s_temps[t_b_idx] == NULL) {
-        s_temps[t_out_idx] = NULL;
-        return;
+    Expr *expr_a = NULL;
+    if (symbolic_a) {
+        expr_a = build_concat_expr(a_exprs, &a_val, size, 0);
+        if (!expr_a) return;
     }
-
-    int a_is_not_null = 0;
-    if (a_exprs) {
-        for (size_t i = 0; i < size && a_is_not_null == 0; i++) {
-            a_is_not_null |= a_exprs[i] != NULL;
-        }
-    }
-
-    if (!a_is_not_null && s_temps[t_b_idx] == NULL) {
-        s_temps[t_out_idx] = NULL;
-        return;
-    }
-
-    Expr*     e_a   = NULL;
-    uintptr_t a_val = 0;
-    if (a_exprs == NULL || !a_is_not_null) {
-        switch (size) {
-            case 1:
-                a_val = *((uint8_t*)a_ptr);
-                break;
-            case 2:
-                a_val = *((uint16_t*)a_ptr);
-                break;
-            case 4:
-                a_val = *((uint32_t*)a_ptr);
-                break;
-            case 8:
-                a_val = *((uint64_t*)a_ptr);
-                break;
-            default:
-                tcg_abort();
-        }
-    } else {
-        e_a = build_concat_expr(a_exprs, (void*)a_ptr, size, 0);
-        if (e_a == NULL) return;
-    }
-#if 0
-    printf("atomic_fetch_op: expr_a=%p expr_b=%p\n", a_exprs, s_temps[t_b_idx]);
-#endif
-    Expr* e   = new_expr();
-    if (e == NULL) return;
+    Expr *e = new_expr();
+    if (!e) return;
     e->opkind = opkind;
-    SET_EXPR_OP(e->op1, e->op1_is_const, e_a, a_val);
-    SET_EXPR_OP(e->op2, e->op2_is_const, s_temps[t_b_idx], b_val);
+    SET_EXPR_OP(e->op1, e->op1_is_const, expr_a, a_val);
+    SET_EXPR_OP(e->op2, e->op2_is_const, expr_b, b_val);
     SET_EXPR_CONST_OP(e->op3, e->op3_is_const, size);
-
-    if (order == 0) {
-        s_temps[t_out_idx] = e_a;
-    } else {
-        s_temps[t_out_idx] = e;
-    }
-
-    if (a_exprs == NULL) {
-        a_exprs = get_expr_addr(a_ptr, size, 1, NULL);
-    }
-    for (size_t i = 0; i < size; i++) {
-        Expr* e_byte   = new_expr();
-        if (e_byte == NULL) return;
-        e_byte->opkind = EXTRACT8;
-        e_byte->op1    = e;
-        SET_EXPR_CONST_OP(e_byte->op2, e_byte->op2_is_const, i);
-        a_exprs[i] = e_byte;
-#if 0
-        if (a_ptr + i >= 0x4004000028 && a_ptr + i <= 0x4004000028 + 8) {
-            tcg_abort();
-        }
-#endif
-    }
+    s_temps[t_out_idx] = order == 0 ? expr_a : e;
+    TCGMemOp mem_op = size == 8 ? MO_64 : size == 4 ? MO_32 :
+                        size == 2 ? MO_16 : MO_8;
+    symbolic_store_expr(a_ptr, size, e, mem_op);
 }
 
 static void cmpxchg_handler(uint64_t packed_info, uintptr_t a_ptr,
                             uintptr_t b_val, uintptr_t pc, uintptr_t addr_to)
 {
     if (!symbolic_collection_active()) return;
-    uintptr_t t_out_idx    = UNPACK_0(packed_info);
-    uintptr_t t_a_idx      = UNPACK_1(packed_info);
-    uintptr_t t_b_idx      = UNPACK_2(packed_info);
-    uintptr_t t_c_idx_size = UNPACK_3(packed_info);
+    uintptr_t t_out_idx = UNPACK_0(packed_info);
+    uintptr_t t_a_idx = UNPACK_1(packed_info);
+    uintptr_t t_b_idx = UNPACK_2(packed_info);
+    uintptr_t info = UNPACK_3(packed_info);
+    size_t size = info & 0xF;
+    uintptr_t t_c_idx = info >> 4;
+    Expr *expr_addr = s_temps[t_a_idx];
+    Expr *expr_b = s_temps[t_b_idx];
+    Expr *expr_c = s_temps[t_c_idx];
+    s_temps[t_out_idx] = NULL;
+    if (!shadow_range_valid(a_ptr, size)) return;
 
-    uintptr_t size    = t_c_idx_size & 0xF;
-    uintptr_t t_c_idx = t_c_idx_size >> 4;
-
-    if (s_temps[t_a_idx]) {
-        // ToDo: memory slice
-        load_concretization(s_temps[t_a_idx], a_ptr);
+    Expr *a_exprs[8];
+    bool symbolic_a = symbolic_read_exprs(a_ptr, size, a_exprs);
+    if (!symbolic_a && !expr_b && !expr_c && !expr_addr) return;
+    uint64_t a_val = 0;
+    struct iovec local = { &a_val, size };
+    struct iovec remote = { g2h(a_ptr), size };
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) !=
+        (ssize_t)size) return;
+    if (expr_addr) {
+        load_concretization(expr_addr, a_ptr);
         if (!symbolic_collection_active()) return;
     }
 
-    Expr** a_exprs = get_expr_addr(a_ptr, size, 0, NULL);
-    Expr*  expr_b  = s_temps[t_b_idx];
-    Expr*  expr_c  = s_temps[t_c_idx];
-
-    int a_is_not_null = 0;
-    if (a_exprs) {
-        for (size_t i = 0; i < size && a_is_not_null == 0; i++) {
-            a_is_not_null |= a_exprs[i] != NULL;
-        }
+    Expr *expr_a = NULL;
+    if (symbolic_a) {
+        expr_a = build_concat_expr(a_exprs, &a_val, size, 0);
+        if (!expr_a) return;
     }
-
-    if ((a_exprs == NULL || !a_is_not_null) && expr_b == NULL &&
-        expr_c == NULL) {
-        s_temps[t_out_idx] = NULL;
-        return;
-    }
-
-    uintptr_t a_val;
-    switch (size) {
-        case 1:
-            a_val = *((uint8_t*)a_ptr);
-            break;
-        case 2:
-            a_val = *((uint16_t*)a_ptr);
-            break;
-        case 4:
-            a_val = *((uint32_t*)a_ptr);
-            break;
-        case 8:
-            a_val = *((uint64_t*)a_ptr);
-            break;
-        default:
-            tcg_abort();
-    }
-
-    Expr* expr_a = NULL;
-    if (a_exprs != NULL && a_is_not_null) {
-        expr_a = build_concat_expr(a_exprs, (void*)a_ptr, size, 0);
-        if (expr_a == NULL) return;
-    }
-
-    if ((a_exprs != NULL && a_is_not_null) || expr_b != NULL) {
-#if 0
-        printf("cmpxchg: a_exprs=%p a_is_not_null=%d expr_b=%p\n", 
-            a_exprs, a_is_not_null, expr_b);
-#endif
-        branch_helper_internal(a_val, b_val, TCG_COND_EQ, expr_a, expr_b, 
-                                size == 8 ? 0 : size, pc, addr_to);
+    if (symbolic_a || expr_b) {
+        branch_helper_internal(a_val, b_val, TCG_COND_EQ, expr_a, expr_b,
+                               size == 8 ? 0 : size, pc, addr_to);
         if (!symbolic_collection_active()) return;
     }
-
 #if DEBUG_EXPR_CONSISTENCY
-    if (expr_a) {
-        // printf("CHECK EXPR_A:\n");
-        // print_expr(expr_a);
-        add_consistency_check(expr_a, a_val, size, CMP_EQ);
-    }
-    if (expr_b) {
-        // printf("CHECK EXPR_B:\n");
-        // print_expr(expr_b);
-        add_consistency_check(expr_b, b_val, size, CMP_EQ);
-    }
+    if (expr_a) add_consistency_check(expr_a, a_val, size, CMP_EQ);
+    if (expr_b) add_consistency_check(expr_b, b_val, size, CMP_EQ);
 #endif
-
     if (!symbolic_collection_active()) return;
+    /* The TCG helper returns the old memory value on both paths. The x86
+     * lowering, not this hook, decides whether to update the accumulator. */
+    s_temps[t_out_idx] = expr_a;
     if (a_val == b_val) {
-        if (expr_c == NULL) {
-            // clear out memory
-            if (a_exprs) {
-                for (size_t i = 0; i < size; i++) {
-                    a_exprs[i] = NULL;
-                }
-            }
-        } else {
-            // write memory
-            if (a_exprs == NULL) {
-                a_exprs = get_expr_addr(a_ptr, size, 1, NULL);
-            }
-            for (size_t i = 0; i < size; i++) {
-                Expr* e_byte   = new_expr();
-                if (e_byte == NULL) return;
-                e_byte->opkind = EXTRACT8;
-                e_byte->op1    = expr_c;
-                SET_EXPR_CONST_OP(e_byte->op2, e_byte->op2_is_const, i);
-                a_exprs[i] = e_byte;
-            }
-
-#if 0
-            if (a_ptr == 0x4004000028) {
-                printf("\nWriting at %lx pc=%lx:\n", a_ptr, pc);
-                print_expr(expr_c);
-            }
-#endif
-        }
-    } else {
-        s_temps[t_b_idx] = expr_a;
+        TCGMemOp mem_op = size == 8 ? MO_64 : size == 4 ? MO_32 :
+                            size == 2 ? MO_16 : MO_8;
+        symbolic_store_expr(a_ptr, size, normalize_store_expr(expr_c, size),
+                            mem_op);
     }
 }
 
@@ -1567,57 +1455,35 @@ static void xchg_handler(uint64_t packed_info, uintptr_t a_ptr)
 {
     if (!symbolic_collection_active()) return;
     uintptr_t t_out_idx = UNPACK_0(packed_info);
-    uintptr_t t_a_idx   = UNPACK_1(packed_info);
-    uintptr_t t_b_idx   = UNPACK_2(packed_info);
-    uintptr_t size      = UNPACK_3(packed_info);
+    uintptr_t t_a_idx = UNPACK_1(packed_info);
+    uintptr_t t_b_idx = UNPACK_2(packed_info);
+    size_t size = UNPACK_3(packed_info);
+    Expr *expr_addr = s_temps[t_a_idx];
+    Expr *expr_b = s_temps[t_b_idx];
+    s_temps[t_out_idx] = NULL;
+    if (!shadow_range_valid(a_ptr, size)) return;
 
-    if (s_temps[t_a_idx]) {
-        // ToDo: memory slice
-        load_concretization(s_temps[t_a_idx], a_ptr);
+    Expr *a_exprs[8];
+    bool symbolic_a = symbolic_read_exprs(a_ptr, size, a_exprs);
+    if (!symbolic_a && !expr_b && !expr_addr) return;
+    uint64_t a_val = 0;
+    struct iovec local = { &a_val, size };
+    struct iovec remote = { g2h(a_ptr), size };
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) !=
+        (ssize_t)size) return;
+    if (expr_addr) {
+        load_concretization(expr_addr, a_ptr);
         if (!symbolic_collection_active()) return;
     }
-
-    Expr** a_exprs = get_expr_addr(a_ptr, size, 0, NULL);
-    Expr*  expr_b  = s_temps[t_b_idx];
-
-    int a_is_not_null = 0;
-    if (a_exprs) {
-        for (size_t i = 0; i < size && a_is_not_null == 0; i++) {
-            a_is_not_null |= a_exprs[i] != NULL;
-        }
-    }
-
-    if ((a_exprs == NULL || !a_is_not_null) && expr_b == NULL) {
-        s_temps[t_out_idx] = NULL;
-        return;
-    }
-
-    Expr* expr_a = NULL;
-    if (a_exprs != NULL && a_is_not_null) {
-        expr_a = build_concat_expr(a_exprs, (void*)a_ptr, size, 0);
-        if (expr_a == NULL) return;
+    Expr *expr_a = NULL;
+    if (symbolic_a) {
+        expr_a = build_concat_expr(a_exprs, &a_val, size, 0);
+        if (!expr_a) return;
     }
     s_temps[t_out_idx] = expr_a;
-
-    if (s_temps[t_b_idx] != NULL) {
-        if (a_exprs == NULL) {
-            a_exprs = get_expr_addr(a_ptr, size, 1, NULL);
-        }
-        for (size_t i = 0; i < size; i++) {
-            Expr* e_byte   = new_expr();
-            if (e_byte == NULL) return;
-            e_byte->opkind = EXTRACT8;
-            e_byte->op1    = s_temps[t_b_idx];
-            SET_EXPR_CONST_OP(e_byte->op2, e_byte->op2_is_const, i);
-            a_exprs[i] = e_byte;
-        }
-    } else {
-        if (a_exprs != NULL && a_is_not_null) {
-            for (size_t i = 0; i < size; i++) {
-                a_exprs[i] = NULL;
-            }
-        }
-    }
+    TCGMemOp mem_op = size == 8 ? MO_64 : size == 4 ? MO_32 :
+                        size == 2 ? MO_16 : MO_8;
+    symbolic_store_expr(a_ptr, size, normalize_store_expr(expr_b, size), mem_op);
 }
 
 #define XO(X) offsetof(X86XSaveArea, X)
