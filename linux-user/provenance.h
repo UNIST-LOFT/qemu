@@ -90,6 +90,7 @@ typedef struct {
  * both the table and its lookup cache inherit copy-on-write across fork. */
 typedef struct PtrRegShadow {
     PtrTag       gpr[CPU_NB_REGS];
+    PtrTag       xmm[CPU_NB_REGS][2];
     target_ulong last_writer_pc[CPU_NB_REGS];
     /* Current instruction PC scratch: set by helper_prov_set_pc before
      * transfer helpers whose argument list is full (LEA), so producer
@@ -245,6 +246,9 @@ void provenance_set_reg_tag(CPUArchState *env, int reg_idx, PtrTag tag);
 void provenance_addsub_reg(CPUArchState *env, int dst_idx, int src_idx,
                            int is_sub, target_ulong pc,
                            target_ulong dst_val, target_ulong src_val);
+void provenance_addsub_mem(CPUArchState *env, int dst_idx,
+                           target_ulong mem_addr, int is_sub, target_ulong pc,
+                           target_ulong dst_val, target_ulong mem_val);
 /* Get a register's tag (returns valid=false if UNKNOWN). */
 PtrTag provenance_get_reg_tag(CPUArchState *env, int reg_idx);
 /* Propagate tag from src to dst (full 64-bit mov). */
@@ -262,6 +266,27 @@ void provenance_addsub_imm(CPUArchState *env, int reg_idx, int64_t delta,
 /* Invalidate all caller-saved registers (ABI clobber at call return). */
 void provenance_clobber_caller_saved(CPUArchState *env);
 
+typedef enum {
+    PROV_XMM_INVALIDATE_ALL = 0,
+    PROV_XMM_INVALIDATE_LANE,
+    PROV_XMM_COPY_LANE,
+    PROV_XMM_COPY_FULL,
+    PROV_XMM_FROM_GPR,
+    PROV_XMM_TO_GPR,
+    PROV_XMM_LOAD_LANE,
+    PROV_XMM_LOAD_FULL,
+    PROV_XMM_STORE_LANE,
+    PROV_XMM_STORE_FULL,
+    PROV_XMM_PUNPCKLQDQ_REG,
+    PROV_XMM_PUNPCKLQDQ_MEM,
+    PROV_XMM_PUNPCKHQDQ_REG,
+    PROV_XMM_PUNPCKHQDQ_MEM,
+} ProvenanceXmmOp;
+
+void provenance_xmm_op(CPUArchState *env, uint32_t op_packed,
+                       uint32_t src_packed, target_ulong addr_or_val,
+                       target_ulong pc);
+
 /* ---- Memory shadow operations ---- */
 /* Store a pointer tag at an aligned address. */
 void provenance_mem_store_tag(target_ulong addr, PtrTag tag);
@@ -269,6 +294,8 @@ void provenance_mem_store_tag(target_ulong addr, PtrTag tag);
 PtrTag provenance_mem_load_tag(target_ulong addr);
 /* Invalidate overlapping shadow entries (for non-pointer stores). */
 void provenance_mem_invalidate(target_ulong addr, target_ulong size);
+/* Relocate aligned pointer tags across a completed byte copy. */
+void provenance_mem_copy(target_ulong src, target_ulong dst, target_ulong size);
 
 /* ---- Access checking ---- */
 #define BINRADAR_MEMCHECK_POLICY "coverage-v7"

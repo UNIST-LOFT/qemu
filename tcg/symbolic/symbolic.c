@@ -5714,6 +5714,18 @@ static void end_symbolic_mode(void)
 static Expr** get_expr_addr(uintptr_t addr, size_t size, uint8_t allocate,
                             size_t* n_overflow_bytes)
 {
+    uintptr_t l3_page_idx = addr & 0xFFFF;
+    size_t bytes_in_page = ((size_t)1 << L3_PAGE_BITS) - l3_page_idx;
+
+    /* A missing subtree is concrete only through this leaf boundary.
+     * Report the tail even on non-allocating misses: callers must split it
+     * before copying/filling a newly allocated leaf or visiting later tags. */
+    if (n_overflow_bytes) {
+        *n_overflow_bytes = size > bytes_in_page ? size - bytes_in_page : 0;
+    } else {
+        assert(size <= bytes_in_page && "Cross page access");
+    }
+
     uintptr_t  l1_page_idx = addr >> (L1_PAGE_BITS + L2_PAGE_BITS);
     l2_page_t* l2_page     = s_memory.table.entries[l1_page_idx];
     if (l2_page == NULL) {
@@ -5725,22 +5737,6 @@ static Expr** get_expr_addr(uintptr_t addr, size_t size, uint8_t allocate,
     }
 
     uintptr_t l2_page_idx = (addr >> L2_PAGE_BITS) & 0xFFFF;
-    uintptr_t l3_page_idx = addr & 0xFFFF;
-
-    if ((l3_page_idx + size) > (1 << L3_PAGE_BITS)) {
-        // printf("n_overflow_bytes=%p\n", n_overflow_bytes);
-        if (n_overflow_bytes) {
-            // printf("size=%lu l3_page_idx=%lu\n", size, l3_page_idx);
-            *n_overflow_bytes = size - ((1 << L3_PAGE_BITS) - l3_page_idx);
-        } else {
-            assert(0 && "Cross page access");
-        }
-    } else {
-        if (n_overflow_bytes) {
-            *n_overflow_bytes = 0;
-        }
-    }
-
     l3_page_t* l3_page = l2_page->entries[l2_page_idx];
     if (l3_page == NULL) {
         if (!allocate) {
@@ -9348,6 +9344,7 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                             "sem_reg_copy",
                             "sem_reg_lea", "sem_reg_lea_dyn",
                             "sem_reg_addsub_imm", "sem_reg_addsub_reg",
+                            "sem_reg_addsub_mem", "sem_xmm_op",
                             "sem_reg_xchg", "sem_clobber_caller_saved",
                             "sem_set_pc", "sem_syscall_pc", "sem_set_ea", "sem_set_ea_vals",
                             "sem_set_ea_mode", "sem_mem_access",
@@ -9727,6 +9724,8 @@ typedef struct ModelFrame {
     LIB_MODEL kind;
     bool opaque_seen, observation_declined, stdio_tracked, numeric_saved;
     target_ulong stack_low, old_size, numeric_endptr, stdio_stream;
+    PtrTag ret_ptr_tag;
+    target_ulong ret_ptr_limit;
     GArray *payload_exprs;
     SemCopySnapshot *payload_origins;
 } ModelFrame;
@@ -10136,6 +10135,19 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
         if (!prov_range_readable(rsp, sizeof(target_ulong))) return 0;
         ObservationArgs model_args;
         observation_analysis_save_args(env, &model_args);
+        PtrTag entry_rdi_tag = {0};
+        target_ulong entry_rdx_limit = 0;
+        if (binradar_memcheck_enabled &&
+            (model == MEMSET || model == MEMCPY || model == MEMMOVE ||
+             model == STRCPY || model == STRNCPY || model == MEMCHR)) {
+            PtrTag t = provenance_get_reg_tag(env, R_EDI);
+            if (t.valid && t.concrete_value == env->regs[R_EDI]) {
+                entry_rdi_tag = t;
+                if (model == MEMCHR) {
+                    entry_rdx_limit = env->regs[R_EDX];
+                }
+            }
+        }
         /* Model bounds checks can publish before the frame is pushed. Bind
          * this entry's saved operands now; the frame stack rebinds them below
          * and restores the outer frame at return. No guest body runs here. */
@@ -10480,6 +10492,8 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
             .observation_declined = observation_declined,
             .numeric_endptr = observation_analysis_enabled && model_is_strto(model) &&
                 model_read.valid && model_read.mask != 4 ? env->regs[R_ESI] : 0,
+            .ret_ptr_tag = entry_rdi_tag,
+            .ret_ptr_limit = entry_rdx_limit,
         };
         if (observation_analysis_enabled && model_is_numeric(model) && frame.read.valid) {
             observation_analysis_save_result(&frame.numeric_result,
@@ -10532,6 +10546,34 @@ int is_symbolic_model(uintptr_t pc, CPUArchState *cpu) {
          * RCX, RDX, RSI, RDI, R8-R11) before installing the modeled
          * return; the pending-alloc return tag (below) re-tags RAX. */
         sem_clobber_caller_saved(env);
+        if (binradar_memcheck_enabled && frame.ret_ptr_tag.valid) {
+            target_ulong ret_val = env->regs[R_EAX];
+            if (frame.kind == MEMSET || frame.kind == MEMCPY ||
+                frame.kind == MEMMOVE || frame.kind == STRCPY ||
+                frame.kind == STRNCPY) {
+                if (ret_val == frame.ret_ptr_tag.concrete_value) {
+                    provenance_set_reg_tag(env, R_EAX, frame.ret_ptr_tag);
+                    provenance_get_reg_shadow(env)->last_writer_pc[R_EAX] = pc;
+                }
+            } else if (frame.kind == MEMCHR) {
+                target_ulong base_val = frame.ret_ptr_tag.concrete_value;
+                if (ret_val != 0 && ret_val >= base_val &&
+                    ret_val - base_val < frame.ret_ptr_limit) {
+                    target_ulong diff = ret_val - base_val;
+                    int64_t new_off;
+                    if (diff <= (target_ulong)INT64_MAX &&
+                        !__builtin_add_overflow(frame.ret_ptr_tag.concrete_offset,
+                                                (int64_t)diff, &new_off)) {
+                        PtrTag tag = frame.ret_ptr_tag;
+                        tag.concrete_offset = new_off;
+                        tag.concrete_value = ret_val;
+                        tag.producer_pc = pc;
+                        provenance_set_reg_tag(env, R_EAX, tag);
+                        provenance_get_reg_shadow(env)->last_writer_pc[R_EAX] = pc;
+                    }
+                }
+            }
+        }
         model_stdio_complete(env, &frame);
         if (frame.kind == FTELL || frame.kind == FSEEK) {
             /* A tell may read cached FILE state, and a seek may change it

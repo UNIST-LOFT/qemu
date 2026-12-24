@@ -686,8 +686,8 @@ static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
     // trace_mem("[tmplog] memmove symbolic copy from=%lx to=%lx size=%lu\n", src, dst, size);
 
     if (dst_exprs == NULL) {
-        size_t overflow_n_bytes;
-        dst_exprs = get_expr_addr((uintptr_t)dst, size, 1, &overflow_n_bytes);
+        /* The non-allocating lookup already split at the leaf boundary. */
+        dst_exprs = get_expr_addr((uintptr_t)dst, size, 1, NULL);
     }
 
     for (size_t i = 0; i < size; i++) {
@@ -750,8 +750,8 @@ static inline void qemu_memset(Expr* value, uintptr_t dst, uintptr_t size)
     }
 
     if (dst_exprs == NULL) {
-        size_t overflow_n_bytes;
-        dst_exprs = get_expr_addr((uintptr_t)dst, size, 1, &overflow_n_bytes);
+        /* The non-allocating lookup already split at the leaf boundary. */
+        dst_exprs = get_expr_addr((uintptr_t)dst, size, 1, NULL);
     }
 
 #if 0

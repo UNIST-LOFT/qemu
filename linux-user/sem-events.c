@@ -49,6 +49,12 @@ void helper_sem_reg_addsub_imm(CPUArchState *env, uint32_t reg_idx,
 void helper_sem_reg_addsub_reg(CPUArchState *env, uint32_t dst_idx,
                                uint32_t src_idx, target_ulong pc,
                                target_ulong dst_val, target_ulong src_val);
+void helper_sem_reg_addsub_mem(CPUArchState *env, uint32_t dst_idx,
+                               target_ulong mem_addr, target_ulong pc,
+                               target_ulong dst_val, target_ulong mem_val);
+void helper_sem_xmm_op(CPUArchState *env, uint32_t op_packed,
+                       uint32_t src_packed, target_ulong addr_or_val,
+                       target_ulong pc);
 void helper_sem_reg_xchg(CPUArchState *env, uint32_t dst_idx,
                          uint32_t src_idx, target_ulong dst_val,
                          target_ulong src_val, target_ulong pc);
@@ -295,6 +301,8 @@ const SemHelperClass sem_helper_class_table[] = {
     { "sem_reg_lea_dyn",     SEM_OP_INTEGER },
     { "sem_reg_addsub_imm",  SEM_OP_INTEGER },
     { "sem_reg_addsub_reg",  SEM_OP_INTEGER },
+    { "sem_reg_addsub_mem",  SEM_OP_INTEGER },
+    { "sem_xmm_op",          SEM_OP_SIMD },
     { "sem_reg_xchg",        SEM_OP_INTEGER },
     { "sem_clobber_caller_saved", SEM_OP_INTEGER },
     { "sem_set_pc",          SEM_OP_INTEGER },
@@ -321,6 +329,8 @@ const char *const sem_emittable_helpers[] = {
     "sem_reg_lea_dyn",
     "sem_reg_addsub_imm",
     "sem_reg_addsub_reg",
+    "sem_reg_addsub_mem",
+    "sem_xmm_op",
     "sem_reg_xchg",
     "sem_clobber_caller_saved",
     "sem_set_pc",
@@ -444,7 +454,13 @@ void sem_mem_copy(CPUArchState *env, target_ulong src, target_ulong dst,
     if (valid_class) observation_analysis_copy(env, src, dst, size);
     else observation_analysis_unknown("unknown-copy-semantics", NULL, 0,
                                       0, 0, true, true, true);
-    sem_memory_attempt_invalidate(dst, size);
+    if (binradar_memcheck_enabled) {
+        if (valid_class) {
+            provenance_mem_copy(src, dst, size);
+        } else {
+            provenance_mem_invalidate(dst, size);
+        }
+    }
     if (osprey_collect_enabled && env != NULL) {
         if (valid_class) {
             osprey_on_mem_copy(env, src, dst, size);
@@ -576,6 +592,15 @@ static void sem_prov_reg_addsub_reg(CPUArchState *env, uint32_t dst_idx,
     int is_sub = (dst_idx >> 16) & 1;
     provenance_addsub_reg(env, dst_idx & 0xffff, src_idx, is_sub, pc,
                           dst_val, src_val);
+}
+
+static void sem_prov_reg_addsub_mem(CPUArchState *env, uint32_t dst_idx,
+                                    target_ulong mem_addr, target_ulong pc,
+                                    target_ulong dst_val,
+                                    target_ulong mem_val) {
+    int is_sub = (dst_idx >> 16) & 1;
+    provenance_addsub_mem(env, dst_idx & 0xffff, mem_addr, is_sub, pc,
+                          dst_val, mem_val);
 }
 
 static void sem_prov_reg_xchg(CPUArchState *env, uint32_t dst_idx,
@@ -1227,6 +1252,28 @@ void helper_sem_reg_addsub_reg(CPUArchState *env, uint32_t dst_idx,
         int is_sub = (dst_idx >> 16) & 1;
         osprey_on_reg_addsub_reg(env, dst_idx & 0xffffu, src_idx,
                                  is_sub != 0, dst_val, src_val, pc);
+    }
+}
+
+void helper_sem_reg_addsub_mem(CPUArchState *env, uint32_t dst_idx,
+                               target_ulong mem_addr, target_ulong pc,
+                               target_ulong dst_val, target_ulong mem_val) {
+    if (sem_allocator_body) return;
+    if (binradar_memcheck_enabled) {
+        sem_prov_reg_addsub_mem(env, dst_idx, mem_addr, pc, dst_val,
+                                mem_val);
+    }
+    if (osprey_collect_enabled) {
+        osprey_on_reg_invalidate(env, dst_idx & 0xffffu);
+    }
+}
+
+void helper_sem_xmm_op(CPUArchState *env, uint32_t op_packed,
+                       uint32_t src_packed, target_ulong addr_or_val,
+                       target_ulong pc) {
+    if (sem_allocator_body) return;
+    if (binradar_memcheck_enabled) {
+        provenance_xmm_op(env, op_packed, src_packed, addr_or_val, pc);
     }
 }
 

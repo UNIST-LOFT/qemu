@@ -1,7 +1,7 @@
 /* Memory CMP leaves its loaded value in a temporary until the semantic
  * event, unlike MOV-to-GPR.  It exercises the conservative fusion proof.
  * Reuse the exact instruction while changing object lifetime; the raw-only
- * SIMD load and genuine fault must retain their original checking paths. */
+ * x87 load and genuine fault must retain their original checking paths. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +28,9 @@ int main(int argc, char **argv)
         __asm__ volatile(
             ".globl raw_only_compare_pc\n"
             "raw_only_compare_pc:\n"
-            "movq 8(%0), %%xmm0\n"
-            : : "r"(p) : "xmm0", "memory");
+            "fldl 8(%0)\n\t"
+            "fstp %%st(0)\n"
+            : : "r"(p) : "st", "memory");
         puts("raw-only compare completed");
         return 0;
     }

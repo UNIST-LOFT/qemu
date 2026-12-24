@@ -782,6 +782,7 @@ ADDRESS_TRANSFER_WRAPPERS = (
     ("gen_sem_reg_lea_dyn", "gen_helper_sem_reg_lea_dyn", "lea_scratch"),
     ("gen_sem_reg_addsub_imm", "gen_helper_sem_reg_addsub_imm", "direct"),
     ("gen_sem_reg_addsub_reg", "gen_helper_sem_reg_addsub_reg", "direct"),
+    ("gen_sem_reg_addsub_mem", "gen_helper_sem_reg_addsub_mem", "direct"),
     ("gen_sem_reg_xchg", "gen_helper_sem_reg_xchg", "direct"),
     ("gen_sem_reg_invalidate", "gen_helper_sem_reg_invalidate", "direct"),
 )

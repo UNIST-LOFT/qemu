@@ -320,6 +320,8 @@ void provenance_invalidate_all_regs(CPUArchState *env) {
     PtrRegShadow *shadow = provenance_get_reg_shadow(env);
     for (int i = 0; i < CPU_NB_REGS; i++) {
         shadow->gpr[i].valid = false;
+        shadow->xmm[i][0].valid = false;
+        shadow->xmm[i][1].valid = false;
     }
 }
 
@@ -496,6 +498,83 @@ void provenance_addsub_reg(CPUArchState *env, int dst_idx, int src_idx,
     shadow->last_writer_pc[dst_idx] = pc;
 }
 
+/* ---- reg-mem ADD/SUB provenance propagation ----
+ * Runs AFTER the ALU write-back for full-width 64-bit `add/sub mem, reg`.
+ * dst_val is the post-op register value; mem_val is the loaded 64-bit memory
+ * operand from mem_addr.  The memory shadow at mem_addr is untouched by the
+ * register write-back, so its tag can be checked with value consistency:
+ *   dst tagged, mem untagged: dst = dst ± mem_val (checked signed offset fold).
+ *   dst untagged, mem tagged, ADD: dst = *mem + dst (checked signed offset fold).
+ * Stale memory tags (concrete_value != mem_val) are invalidated and treated as
+ * untagged.  Two valid tags, or SUB of a memory pointer from a non-pointer,
+ * invalidate dst. */
+void provenance_addsub_mem(CPUArchState *env, int dst_idx,
+                           target_ulong mem_addr, int is_sub, target_ulong pc,
+                           target_ulong dst_val, target_ulong mem_val) {
+    if (dst_idx < 0 || dst_idx >= CPU_NB_REGS) return;
+    PtrRegShadow *shadow = provenance_get_reg_shadow(env);
+    PtrTag dst_tag = shadow->gpr[dst_idx];
+    PtrTag mem_tag = provenance_mem_load_tag(mem_addr);
+
+    if (mem_tag.valid && mem_tag.concrete_value != mem_val) {
+        if (provenance_debug) {
+            log_msg("[prov] [consistency] addsub_mem value mismatch [tag %lx] [mem %lx] [addr %lx] [pc %lx]\n",
+                    mem_tag.concrete_value, mem_val, mem_addr, pc);
+        }
+        provenance_mem_invalidate(mem_addr, sizeof(target_ulong));
+        mem_tag.valid = false;
+    }
+
+    target_ulong pre_dst_val = is_sub ? (dst_val + mem_val) : (dst_val - mem_val);
+    if (dst_tag.valid && dst_tag.concrete_value != pre_dst_val) {
+        dst_tag.valid = false;
+    }
+
+    if (dst_tag.valid && !mem_tag.valid) {
+        int64_t signed_mem = (int64_t)mem_val;
+        int64_t delta = signed_mem;
+        if (is_sub && __builtin_sub_overflow((int64_t)0, signed_mem, &delta)) {
+            shadow->gpr[dst_idx].valid = false;
+            shadow->last_writer_pc[dst_idx] = pc;
+            return;
+        }
+        int64_t new_offset;
+        if (__builtin_add_overflow(dst_tag.concrete_offset, delta,
+                                   &new_offset)) {
+            shadow->gpr[dst_idx].valid = false;
+            shadow->last_writer_pc[dst_idx] = pc;
+            return;
+        }
+        dst_tag.concrete_offset = new_offset;
+        dst_tag.concrete_value = dst_val;
+        dst_tag.producer_pc = pc;
+        dst_tag.producer_kind = (delta >= 0) ? PROV_PRODUCER_ADD_IMM
+                                             : PROV_PRODUCER_SUB_IMM;
+        shadow->gpr[dst_idx] = dst_tag;
+        shadow->last_writer_pc[dst_idx] = pc;
+        return;
+    }
+    if (!dst_tag.valid && mem_tag.valid && !is_sub) {
+        int64_t delta = (int64_t)pre_dst_val;
+        int64_t new_offset;
+        if (__builtin_add_overflow(mem_tag.concrete_offset, delta,
+                                   &new_offset)) {
+            shadow->gpr[dst_idx].valid = false;
+            shadow->last_writer_pc[dst_idx] = pc;
+            return;
+        }
+        mem_tag.concrete_offset = new_offset;
+        mem_tag.concrete_value = dst_val;
+        mem_tag.producer_pc = pc;
+        mem_tag.producer_kind = PROV_PRODUCER_ADD_IMM;
+        shadow->gpr[dst_idx] = mem_tag;
+        shadow->last_writer_pc[dst_idx] = pc;
+        return;
+    }
+    shadow->gpr[dst_idx].valid = false;
+    shadow->last_writer_pc[dst_idx] = pc;
+}
+
 void provenance_clobber_caller_saved(CPUArchState *env) {
     /* x86-64 ABI: RAX, RCX, RDX, RSI, RDI, R8-R11 are caller-saved. */
     static const int caller_saved[] = {
@@ -505,6 +584,271 @@ void provenance_clobber_caller_saved(CPUArchState *env) {
     PtrRegShadow *shadow = provenance_get_reg_shadow(env);
     for (size_t i = 0; i < sizeof(caller_saved)/sizeof(caller_saved[0]); i++) {
         shadow->gpr[caller_saved[i]].valid = false;
+    }
+    /* System V x86-64 ABI: all XMM registers are caller-saved. */
+    for (int i = 0; i < CPU_NB_REGS; i++) {
+        shadow->xmm[i][0].valid = false;
+        shadow->xmm[i][1].valid = false;
+    }
+}
+
+static PtrTag prov_load_verified_mem_tag(target_ulong addr, target_ulong pc) {
+    PtrTag mem_tag = provenance_mem_load_tag(addr);
+    if (!mem_tag.valid) {
+        return mem_tag;
+    }
+    if (!access_ok(VERIFY_READ, addr, sizeof(target_ulong))) {
+        mem_tag.valid = false;
+        return mem_tag;
+    }
+    target_ulong actual_val = 0;
+    memcpy(&actual_val, g2h(addr), sizeof(target_ulong));
+    if (mem_tag.concrete_value != actual_val) {
+        if (provenance_debug) {
+            log_msg("[prov] [consistency] xmm mem value mismatch [tag %lx] [mem %lx] [addr %lx] [pc %lx]\n",
+                    mem_tag.concrete_value, actual_val, addr, pc);
+        }
+        provenance_mem_invalidate(addr, sizeof(target_ulong));
+        mem_tag.valid = false;
+        return mem_tag;
+    }
+    mem_tag.producer_pc = pc;
+    mem_tag.producer_kind = PROV_PRODUCER_LOAD;
+    return mem_tag;
+}
+
+static void prov_store_verified_xmm_lane(CPUArchState *env, PtrRegShadow *shadow,
+                                         int xmm_idx, int lane,
+                                         target_ulong addr) {
+    if (xmm_idx < 0 || xmm_idx >= CPU_NB_REGS || (lane != 0 && lane != 1)) {
+        provenance_mem_invalidate(addr, sizeof(target_ulong));
+        return;
+    }
+    PtrTag tag = shadow->xmm[xmm_idx][lane];
+    if (tag.valid && (addr & (sizeof(target_ulong) - 1)) == 0) {
+        target_ulong lane_val = (target_ulong)env->xmm_regs[xmm_idx].ZMM_Q(lane);
+        if (tag.concrete_value == lane_val) {
+            provenance_mem_store_tag(addr, tag);
+            return;
+        }
+        shadow->xmm[xmm_idx][lane].valid = false;
+    }
+    provenance_mem_invalidate(addr, sizeof(target_ulong));
+}
+
+void provenance_xmm_op(CPUArchState *env, uint32_t op_packed,
+                       uint32_t src_packed, target_ulong addr_or_val,
+                       target_ulong pc) {
+    ProvenanceXmmOp op = (ProvenanceXmmOp)(op_packed >> 16);
+    int dst = (int)((op_packed >> 8) & 0xff);
+    int dst_lane = (int)(op_packed & 0xff);
+    int src = (int)((src_packed >> 8) & 0xff);
+    int src_lane = (int)(src_packed & 0xff);
+    PtrRegShadow *shadow = provenance_get_reg_shadow(env);
+
+    switch (op) {
+    case PROV_XMM_INVALIDATE_ALL:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            shadow->xmm[dst][0].valid = false;
+            shadow->xmm[dst][1].valid = false;
+        }
+        break;
+    case PROV_XMM_INVALIDATE_LANE:
+        if (dst >= 0 && dst < CPU_NB_REGS && (dst_lane == 0 || dst_lane == 1)) {
+            shadow->xmm[dst][dst_lane].valid = false;
+        }
+        break;
+    case PROV_XMM_COPY_LANE:
+        if (dst >= 0 && dst < CPU_NB_REGS && (dst_lane == 0 || dst_lane == 1)) {
+            if (src >= 0 && src < CPU_NB_REGS && (src_lane == 0 || src_lane == 1)) {
+                PtrTag tag = shadow->xmm[src][src_lane];
+                target_ulong dst_val =
+                    (target_ulong)env->xmm_regs[dst].ZMM_Q(dst_lane);
+                if (tag.valid && tag.concrete_value == dst_val) {
+                    tag.producer_pc = pc;
+                    tag.producer_kind = PROV_PRODUCER_MOV;
+                    shadow->xmm[dst][dst_lane] = tag;
+                } else {
+                    shadow->xmm[dst][dst_lane].valid = false;
+                }
+            } else {
+                shadow->xmm[dst][dst_lane].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_COPY_FULL:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            for (int l = 0; l < 2; l++) {
+                if (src >= 0 && src < CPU_NB_REGS) {
+                    PtrTag tag = shadow->xmm[src][l];
+                    target_ulong dst_val =
+                        (target_ulong)env->xmm_regs[dst].ZMM_Q(l);
+                    if (tag.valid && tag.concrete_value == dst_val) {
+                        tag.producer_pc = pc;
+                        tag.producer_kind = PROV_PRODUCER_MOV;
+                        shadow->xmm[dst][l] = tag;
+                    } else {
+                        shadow->xmm[dst][l].valid = false;
+                    }
+                } else {
+                    shadow->xmm[dst][l].valid = false;
+                }
+            }
+        }
+        break;
+    case PROV_XMM_FROM_GPR:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            shadow->xmm[dst][1].valid = false;
+            if (src >= 0 && src < CPU_NB_REGS) {
+                PtrTag tag = shadow->gpr[src];
+                target_ulong dst_val =
+                    (target_ulong)env->xmm_regs[dst].ZMM_Q(0);
+                if (tag.valid && tag.concrete_value == addr_or_val &&
+                    tag.concrete_value == dst_val) {
+                    tag.producer_pc = pc;
+                    tag.producer_kind = PROV_PRODUCER_MOV;
+                    shadow->xmm[dst][0] = tag;
+                } else {
+                    shadow->xmm[dst][0].valid = false;
+                }
+            } else {
+                shadow->xmm[dst][0].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_TO_GPR:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            if (src >= 0 && src < CPU_NB_REGS) {
+                PtrTag tag = shadow->xmm[src][0];
+                if (tag.valid && tag.concrete_value == addr_or_val) {
+                    tag.producer_pc = pc;
+                    tag.producer_kind = PROV_PRODUCER_MOV;
+                    shadow->gpr[dst] = tag;
+                    shadow->last_writer_pc[dst] = pc;
+                } else {
+                    shadow->gpr[dst].valid = false;
+                    shadow->last_writer_pc[dst] = pc;
+                }
+            } else {
+                shadow->gpr[dst].valid = false;
+                shadow->last_writer_pc[dst] = pc;
+            }
+        }
+        break;
+    case PROV_XMM_LOAD_LANE:
+        if (dst >= 0 && dst < CPU_NB_REGS && (dst_lane == 0 || dst_lane == 1)) {
+            PtrTag tag = prov_load_verified_mem_tag(addr_or_val, pc);
+            target_ulong dst_val =
+                (target_ulong)env->xmm_regs[dst].ZMM_Q(dst_lane);
+            if (tag.valid && tag.concrete_value == dst_val) {
+                shadow->xmm[dst][dst_lane] = tag;
+            } else {
+                shadow->xmm[dst][dst_lane].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_LOAD_FULL:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            for (int l = 0; l < 2; l++) {
+                target_ulong slot_addr = addr_or_val + (target_ulong)l * 8;
+                PtrTag tag = prov_load_verified_mem_tag(slot_addr, pc);
+                target_ulong dst_val =
+                    (target_ulong)env->xmm_regs[dst].ZMM_Q(l);
+                if (tag.valid && tag.concrete_value == dst_val) {
+                    shadow->xmm[dst][l] = tag;
+                } else {
+                    shadow->xmm[dst][l].valid = false;
+                }
+            }
+        }
+        break;
+    case PROV_XMM_STORE_LANE:
+        prov_store_verified_xmm_lane(env, shadow, dst, dst_lane, addr_or_val);
+        break;
+    case PROV_XMM_STORE_FULL:
+        prov_store_verified_xmm_lane(env, shadow, dst, 0, addr_or_val);
+        prov_store_verified_xmm_lane(env, shadow, dst, 1, addr_or_val + 8);
+        break;
+    case PROV_XMM_PUNPCKLQDQ_REG:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            PtrTag lo = shadow->xmm[dst][0];
+            PtrTag hi = (src >= 0 && src < CPU_NB_REGS)
+                ? shadow->xmm[src][0] : (PtrTag){0};
+            target_ulong lo_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(0);
+            target_ulong hi_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(1);
+            if (!(lo.valid && lo.concrete_value == lo_val)) {
+                shadow->xmm[dst][0].valid = false;
+            }
+            if (hi.valid && hi.concrete_value == hi_val) {
+                hi.producer_pc = pc;
+                hi.producer_kind = PROV_PRODUCER_MOV;
+                shadow->xmm[dst][1] = hi;
+            } else {
+                shadow->xmm[dst][1].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_PUNPCKLQDQ_MEM:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            PtrTag lo = shadow->xmm[dst][0];
+            target_ulong lo_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(0);
+            if (!(lo.valid && lo.concrete_value == lo_val)) {
+                shadow->xmm[dst][0].valid = false;
+            }
+            PtrTag hi = prov_load_verified_mem_tag(addr_or_val, pc);
+            target_ulong hi_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(1);
+            if (hi.valid && hi.concrete_value == hi_val) {
+                shadow->xmm[dst][1] = hi;
+            } else {
+                shadow->xmm[dst][1].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_PUNPCKHQDQ_REG:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            PtrTag lo = shadow->xmm[dst][1];
+            PtrTag hi = (src >= 0 && src < CPU_NB_REGS)
+                ? shadow->xmm[src][1] : (PtrTag){0};
+            target_ulong lo_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(0);
+            target_ulong hi_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(1);
+            if (lo.valid && lo.concrete_value == lo_val) {
+                lo.producer_pc = pc;
+                lo.producer_kind = PROV_PRODUCER_MOV;
+                shadow->xmm[dst][0] = lo;
+            } else {
+                shadow->xmm[dst][0].valid = false;
+            }
+            if (hi.valid && hi.concrete_value == hi_val) {
+                hi.producer_pc = pc;
+                hi.producer_kind = PROV_PRODUCER_MOV;
+                shadow->xmm[dst][1] = hi;
+            } else {
+                shadow->xmm[dst][1].valid = false;
+            }
+        }
+        break;
+    case PROV_XMM_PUNPCKHQDQ_MEM:
+        if (dst >= 0 && dst < CPU_NB_REGS) {
+            PtrTag lo = shadow->xmm[dst][1];
+            target_ulong lo_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(0);
+            if (lo.valid && lo.concrete_value == lo_val) {
+                lo.producer_pc = pc;
+                lo.producer_kind = PROV_PRODUCER_MOV;
+                shadow->xmm[dst][0] = lo;
+            } else {
+                shadow->xmm[dst][0].valid = false;
+            }
+            PtrTag hi = prov_load_verified_mem_tag(addr_or_val + 8, pc);
+            target_ulong hi_val = (target_ulong)env->xmm_regs[dst].ZMM_Q(1);
+            if (hi.valid && hi.concrete_value == hi_val) {
+                shadow->xmm[dst][1] = hi;
+            } else {
+                shadow->xmm[dst][1].valid = false;
+            }
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -600,6 +944,102 @@ void provenance_mem_invalidate(target_ulong addr, target_ulong size) {
         g_hash_table_remove(prov_mem_shadow, GSIZE_TO_POINTER(a));
         if (a == end) break;
         a += align;
+    }
+}
+
+void provenance_mem_copy(target_ulong src, target_ulong dst,
+                         target_ulong size) {
+    if (size == 0) return;
+    if (prov_mem_shadow == NULL) return;
+    guint live_slots = g_hash_table_size(prov_mem_shadow);
+    if (live_slots == 0) return;
+
+    const target_ulong align = sizeof(target_ulong);
+    if (size - 1 > (target_ulong)-1 - src ||
+        size - 1 > (target_ulong)-1 - dst ||
+        size < align ||
+        (src & (align - 1)) != (dst & (align - 1))) {
+        provenance_mem_invalidate(dst, size);
+        return;
+    }
+
+    target_ulong rem = src & (align - 1);
+    target_ulong first_src = rem ? (src + (align - rem)) : src;
+    if (first_src < src || first_src + align < first_src ||
+        first_src + align > src + size) {
+        provenance_mem_invalidate(dst, size);
+        return;
+    }
+    target_ulong last_src = ((src + size) - align) & ~(target_ulong)(align - 1);
+    uint64_t slot_count = (uint64_t)(last_src - first_src) / align + 1;
+
+    PtrMemEntry inline_buf[8];
+    GArray *copied = NULL;
+    size_t inline_count = 0;
+
+    if (slot_count <= PROV_INVALIDATE_PROBE_MAX || slot_count <= live_slots) {
+        for (target_ulong a = first_src;;) {
+            PtrMemEntry *entry = g_hash_table_lookup(
+                prov_mem_shadow, GSIZE_TO_POINTER(a));
+            if (entry != NULL && entry->tag.valid) {
+                PtrMemEntry item = {
+                    .addr = dst + (a - src),
+                    .tag = entry->tag,
+                };
+                if (copied == NULL && inline_count < 8) {
+                    inline_buf[inline_count++] = item;
+                } else {
+                    if (copied == NULL) {
+                        copied = g_array_new(FALSE, FALSE, sizeof(PtrMemEntry));
+                        g_array_append_vals(copied, inline_buf, inline_count);
+                    }
+                    g_array_append_val(copied, item);
+                }
+            }
+            if (a == last_src) break;
+            a += align;
+        }
+    } else {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, prov_mem_shadow);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            target_ulong slot = (target_ulong)GPOINTER_TO_SIZE(key);
+            if (slot < first_src || slot > last_src) continue;
+            PtrMemEntry *entry = value;
+            if (entry == NULL || !entry->tag.valid) continue;
+            PtrMemEntry item = {
+                .addr = dst + (slot - src),
+                .tag = entry->tag,
+            };
+            if (copied == NULL && inline_count < 8) {
+                inline_buf[inline_count++] = item;
+            } else {
+                if (copied == NULL) {
+                    copied = g_array_new(FALSE, FALSE, sizeof(PtrMemEntry));
+                    g_array_append_vals(copied, inline_buf, inline_count);
+                }
+                g_array_append_val(copied, item);
+            }
+        }
+    }
+
+    provenance_mem_invalidate(dst, size);
+
+    const PtrMemEntry *items = copied ? (const PtrMemEntry *)copied->data : inline_buf;
+    size_t count = copied ? copied->len : inline_count;
+    for (size_t i = 0; i < count; i++) {
+        target_ulong dst_slot = items[i].addr;
+        if (access_ok(VERIFY_READ, dst_slot, sizeof(target_ulong))) {
+            target_ulong actual_val = 0;
+            memcpy(&actual_val, g2h(dst_slot), sizeof(target_ulong));
+            if (actual_val == items[i].tag.concrete_value) {
+                provenance_mem_store_tag(dst_slot, items[i].tag);
+            }
+        }
+    }
+    if (copied != NULL) {
+        g_array_free(copied, TRUE);
     }
 }
 
