@@ -569,6 +569,42 @@ void symbolic_clear_mem(uintptr_t addr, uintptr_t size)
     }
 }
 
+/* No byte observations are needed in this lane. Split at both leaf edges
+ * and visit chunks in memmove order, including absent sparse source leaves. */
+static void qemu_shadow_memmove(uintptr_t src, uintptr_t dst, uintptr_t size)
+{
+    if (!symbolic_collection_active()) return;
+    const uintptr_t leaf = (uintptr_t)1 << L3_PAGE_BITS;
+    bool backward = dst > src && dst - src < size;
+    while (size) {
+        uintptr_t n, from, to;
+        if (backward) {
+            n = MIN(size, ((src + size - 1) % leaf) + 1);
+            n = MIN(n, ((dst + size - 1) % leaf) + 1);
+            from = src + size - n;
+            to = dst + size - n;
+        } else {
+            n = MIN(size, leaf - src % leaf);
+            n = MIN(n, leaf - dst % leaf);
+            from = src;
+            to = dst;
+        }
+        Expr **source = get_expr_addr(from, n, 0, NULL);
+        Expr **dest = get_expr_addr(to, n, 0, NULL);
+        if (source && (dest || shadow_has_symbolic_bytes(source, n))) {
+            if (!dest) dest = get_expr_addr(to, n, 1, NULL);
+            memmove(dest, source, n * sizeof(*dest));
+        } else if (dest) {
+            memset(dest, 0, n * sizeof(*dest));
+        }
+        size -= n;
+        if (!backward) {
+            src += n;
+            dst += n;
+        }
+    }
+}
+
 /* A paired guest load supplies its completed bytes, including when the
  * shadow copy is split at a leaf boundary. Other copies have no JIT value. */
 static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
@@ -581,12 +617,13 @@ static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
     if (src == dst) {
         return;
     }
-    /* get_expr_addr() exposes one 64-KiB symbolic-memory leaf at a time.
-     * The ordinary overflow recursion processes the tail first, which is
-     * incorrect for an overlapping move toward a lower address: a tail write
-     * can destroy a source expression needed by the head.  Resolve overlap
-     * one byte at a time in memmove direction; non-overlapping bulk copies
-     * retain the fast leaf-wise path below. */
+    if (!DEBUG_EXPR_CONSISTENCY && !snapshot_mem_trace_enabled() &&
+        !snapshot_shadow_copy_observation_enabled()) {
+        qemu_shadow_memmove(src, dst, size);
+        return;
+    }
+    /* Retain the exact byte observations for overlapping copies when an
+     * observer (or consistency instrumentation) can consume them. */
     if (dst > src && dst - src < size) {
         for (size_t i = size; i > 0; i--) {
             qemu_memmove_internal(cpu_env, src + i - 1, dst + i - 1, 1,
@@ -631,7 +668,11 @@ static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
                               loaded ? loaded + size : NULL);
     }
 
-    // printf("Memmove from=%lx to=%lx size=%lu\n", src, dst, size);
+    /* Small reads are observable even for a concrete source. For a bulk
+     * copy only scan when it can save allocating a destination leaf. */
+    if ((size <= 8 || !dst_exprs) && !shadow_has_symbolic_bytes(src_exprs, size)) {
+        src_exprs = NULL;
+    }
     SnapshotMemAccess mem_access = {
         .symbolic_addr = false,
         .symbolic_value = (src_exprs != NULL),
@@ -660,15 +701,17 @@ static void qemu_memmove_internal(CPUArchState *cpu_env, uintptr_t src,
             (void)snapshot_read_access(cpu_env, &mem_access);
         }
     }
-    target_ulong val = 0;
-    bool is_ptr = false;
-    if (size == sizeof(target_ulong)) {
-        memcpy(&val, mem_access.target, size);
-        is_ptr = is_valid_address(val, false);
+    if (snapshot_mem_trace_enabled()) {
+        target_ulong val = 0;
+        bool is_ptr = false;
+        if (size == sizeof(target_ulong)) {
+            memcpy(&val, mem_access.target, size);
+            is_ptr = is_valid_address(val, false);
+        }
+        SnapshotMemRegion *mr_src = snapshot_mem_region_search_with_size(src, size);
+        SnapshotMemRegion *mr_dst = snapshot_mem_region_search_with_size(dst, size);
+        trace_mem("[memmoveh] [src %lx] [dst %lx] [size %lx] [val %lx] [is-ptr %d] [src-r %s] [src-rb %lx] [dst-r %s] [dst-rb %lx]\n", src, dst, size, val, is_ptr, snapshot_mem_region_str(mr_src), mr_src ? mr_src->base : 0, snapshot_mem_region_str(mr_dst), mr_dst ? mr_dst->base : 0);
     }
-    SnapshotMemRegion *mr_src = snapshot_mem_region_search_with_size(src, size);
-    SnapshotMemRegion *mr_dst = snapshot_mem_region_search_with_size(dst, size);
-    trace_mem("[memmoveh] [src %lx] [dst %lx] [size %lx] [val %lx] [is-ptr %d] [src-r %s] [src-rb %lx] [dst-r %s] [dst-rb %lx]\n", src, dst, size, val, is_ptr, snapshot_mem_region_str(mr_src), mr_src ? mr_src->base : 0, snapshot_mem_region_str(mr_dst), mr_dst ? mr_dst->base : 0);
     // Add snapshot_write_access to dst if needed
 
     if (!symbolic_collection_active()) return;

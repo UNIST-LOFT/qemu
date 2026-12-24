@@ -1,5 +1,6 @@
 #include "symbolic-transport.h"
 
+#include <errno.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
@@ -17,61 +18,68 @@ static void *symbolic_transport_local_mapping(void *replace, size_t size,
     return mapping == MAP_FAILED ? NULL : mapping;
 }
 
-static int symbolic_transport_wait_shm(key_t key, size_t size)
+static void *symbolic_transport_attach(key_t key, size_t size, const void *addr)
 {
-    const struct timespec pause = {.tv_nsec = 50};
-    int id;
-    do {
-        id = shmget(key, size, 0666 | IPC_CREAT);
-        if (id >= 0) return id;
-        nanosleep(&pause, NULL);
-    } while (true);
+    /* IPC_CREAT permits either side to arrive first. A failed allocation
+     * is not a readiness notification; preserve its errno for the caller. */
+    int id = shmget(key, size, 0666 | IPC_CREAT);
+    if (id < 0) return NULL;
+    void *mapping = shmat(id, addr, 0);
+    return mapping == (void *)-1 ? NULL : mapping;
 }
 
 bool symbolic_transport_open(SymbolicTransport *transport,
                              const SymbolicConfig *config, bool forkserver)
 {
-    if (transport == NULL || config == NULL) return false;
+    if (transport == NULL || config == NULL) {
+        errno = EINVAL;
+        return false;
+    }
     memset(transport, 0, sizeof(*transport));
     transport->external_solver = !config->no_external_solver;
     if (!transport->external_solver) {
         transport->shared_baseline = forkserver;
         transport->expression_pool = symbolic_transport_local_mapping(
             NULL, EXPR_BYTES, forkserver);
+        if (!transport->expression_pool) goto fail;
         transport->query_queue = symbolic_transport_local_mapping(
             NULL, QUERY_BYTES, forkserver);
+        if (!transport->query_queue) goto fail;
 #if BRANCH_COVERAGE == FUZZOLIC
         transport->branch_bitmap = symbolic_transport_local_mapping(
             NULL, BRANCH_BITMAP_SIZE, false);
 #endif
     } else {
-        int expression_id = symbolic_transport_wait_shm(
-            (key_t)config->expr_pool_shm_key,
-            sizeof(Expr) * EXPR_POOL_CAPACITY);
-        int query_id = symbolic_transport_wait_shm(
-            (key_t)config->query_shm_key,
-            sizeof(Query) * EXPR_QUERY_CAPACITY);
-        transport->expression_pool = shmat(
-            expression_id, EXPR_POOL_ADDR, 0);
-        transport->query_queue = shmat(query_id, NULL, 0);
+        transport->expression_pool = symbolic_transport_attach(
+            (key_t)config->expr_pool_shm_key, EXPR_BYTES, EXPR_POOL_ADDR);
+        if (!transport->expression_pool) goto fail;
+        transport->query_queue = symbolic_transport_attach(
+            (key_t)config->query_shm_key, QUERY_BYTES, NULL);
+        if (!transport->query_queue) goto fail;
 #if BRANCH_COVERAGE == FUZZOLIC
-        int bitmap_id = symbolic_transport_wait_shm(
-            (key_t)config->bitmap_shm_key,
-            sizeof(uint8_t) * BRANCH_BITMAP_SIZE);
-        transport->branch_bitmap = shmat(bitmap_id, NULL, 0);
+        transport->branch_bitmap = symbolic_transport_attach(
+            (key_t)config->bitmap_shm_key, BRANCH_BITMAP_SIZE, NULL);
 #endif
-        if (transport->expression_pool == (void *)-1 ||
-            transport->query_queue == (void *)-1 ||
-            transport->branch_bitmap == (void *)-1) {
-            return false;
-        }
     }
-    return transport->expression_pool != NULL &&
-           transport->query_queue != NULL
 #if BRANCH_COVERAGE == FUZZOLIC
-           && transport->branch_bitmap != NULL
+    if (!transport->branch_bitmap) goto fail;
 #endif
-           ;
+    return true;
+
+fail: {
+        int saved_errno = errno;
+        void *mappings[] = {transport->expression_pool, transport->query_queue,
+                            transport->branch_bitmap};
+        const size_t sizes[] = {EXPR_BYTES, QUERY_BYTES, BRANCH_BITMAP_SIZE};
+        for (size_t i = 0; i < sizeof(mappings) / sizeof(mappings[0]); ++i) {
+            if (!mappings[i]) continue;
+            if (transport->external_solver) shmdt(mappings[i]);
+            else munmap(mappings[i], sizes[i]);
+        }
+        memset(transport, 0, sizeof(*transport));
+        errno = saved_errno;
+        return false;
+    }
 }
 
 bool symbolic_transport_retire_baseline(SymbolicTransport *transport)
@@ -89,14 +97,27 @@ bool symbolic_transport_retire_baseline(SymbolicTransport *transport)
     return true;
 }
 
-bool symbolic_transport_wait_ready(const SymbolicTransport *transport)
+bool symbolic_transport_wait_ready(const SymbolicTransport *transport,
+                                   unsigned timeout_ms)
 {
-    if (transport == NULL || transport->query_queue == NULL) return false;
+    if (!transport || !transport->query_queue) {
+        errno = EINVAL;
+        return false;
+    }
     if (!transport->external_solver) return true;
-    const struct timespec pause = {.tv_nsec = 50};
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) return false;
+    const struct timespec pause = {.tv_nsec = 1000000};
     while (__atomic_load_n(&transport->query_queue[0].query,
                            __ATOMIC_ACQUIRE) != (void *)SHM_READY) {
-        nanosleep(&pause, NULL);
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return false;
+        int64_t elapsed = (now.tv_sec - start.tv_sec) * INT64_C(1000000000) +
+                          now.tv_nsec - start.tv_nsec;
+        if (elapsed >= (int64_t)timeout_ms * 1000000) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        if (nanosleep(&pause, NULL) < 0 && errno != EINTR) return false;
     }
     return true;
 }

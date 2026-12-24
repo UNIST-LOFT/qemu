@@ -1982,10 +1982,27 @@ static void binradar_replay_ensure_owned(BinradarManager *manager)
         manager->replay_records = g_ptr_array_new_with_free_func(
             binradar_replay_record_free);
     }
+    if (manager->replay_by_mutation == NULL) {
+        manager->replay_by_mutation = g_hash_table_new_full(
+            g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_ptr_array_unref);
+    }
     if (manager->replay_exact == NULL) {
         manager->replay_exact = g_hash_table_new_full(
             g_str_hash, g_str_equal, g_free, NULL);
     }
+}
+
+static void binradar_replay_record_add(BinradarManager *manager,
+                                      BinradarReplayRecord *record)
+{
+    gpointer key = GUINT_TO_POINTER(record->mutation);
+    GPtrArray *records = g_hash_table_lookup(manager->replay_by_mutation, key);
+    if (records == NULL) {
+        records = g_ptr_array_new();
+        g_hash_table_insert(manager->replay_by_mutation, key, records);
+    }
+    g_ptr_array_add(records, record);
+    g_ptr_array_add(manager->replay_records, record);
 }
 
 static void binradar_replay_predicate_clear(BinradarCachePredicate *predicate)
@@ -2034,16 +2051,10 @@ bool binradar_replay_descriptor(BinradarManager *manager, const char *descriptor
     if (manager->cache_predicate_count < BINRADAR_REPLAY_SLOT_COUNT - 1u) {
         manager->cache_predicate_count = BINRADAR_REPLAY_SLOT_COUNT - 1u;
     }
-    /* Only slots 1 and 2 change; the reserved baseline slot stays zero. */
-    if (!binradar_replay_parse(manager, 2, descriptor)) {
-        binradar_replay_predicate_clear(&manager->cache_predicates[1]);
-        return false;
-    }
-    if (!binradar_replay_parse(manager, 1, descriptor)) {
-        binradar_replay_predicate_clear(&manager->cache_predicates[2]);
-        return false;
-    }
-    return true;
+    /* Parse the request once. Slot 2 is populated only from a retained
+     * representative during lookup; never parse the candidate there too. */
+    binradar_replay_predicate_clear(&manager->cache_predicates[2]);
+    return binradar_replay_parse(manager, 1, descriptor);
 }
 
 /* The parent owns the replay files. Check the original length even for a
@@ -2109,64 +2120,63 @@ static char *binradar_replay_digest(const BinradarManager *manager)
         manager->cache_bytes->data, manager->cache_bytes->len);
 }
 
-/* Structural validation of a whole capture stream.  Every record must have a
- * supported header and a complete body, and an ambiguous branch (2) makes the
- * capture unusable for equivalence. */
-static bool binradar_replay_check_capture(const BinradarManager *manager,
-                                          uint32_t selected)
+/* Validate the complete patch-zero generation stream. Every record must
+ * carry the neutral selector and branch, with a supported complete body. */
+static bool binradar_replay_check_neutral_capture(const BinradarManager *manager)
 {
     size_t offset = 0;
     if (manager->cache_bytes == NULL || manager->cache_bytes->len == 0) return false;
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
-        if (binradar_snapshot_decode(manager, offset, selected, &record) != BRCACHE_CAPTURE_OK ||
-            record.header.branch > 1) return false;
+        if (binradar_snapshot_decode(manager, offset, 0, &record) != BRCACHE_CAPTURE_OK ||
+            record.header.branch != 0) return false;
         offset += record.size;
     }
     return offset == manager->cache_bytes->len;
 }
 
-/* Evaluate ``descriptor`` in ``slot`` over the loaded capture.  Returns the
- * complete ordered evaluated vector; every entry must reproduce the header's
- * recorded branch and be 0/1, so a trap or mismatch never compares equal. */
-static bool binradar_replay_evaluate(BinradarManager *manager,
-                                     uint32_t selected, const char *descriptor,
-                                     uint32_t slot, bool match_headers,
-                                     GArray **vector_out)
+/* Authenticate the representative and compare the request in one streaming
+ * decode. Slot 1 stays parsed across representatives, each of which supplies
+ * its own pre-branch states. Exact aliases only revalidate their representative:
+ * their candidate equivalence was established by an earlier complete walk. */
+static bool binradar_replay_matches(BinradarManager *manager,
+                                    const BinradarReplayRecord *representative,
+                                    bool compare_candidate)
 {
     size_t offset = 0;
-    GArray *vector = NULL;
     /* p0 is the reserved neutral baseline, not a family predicate.  In
      * particular the CWE grammar has no p0 descriptor. */
-    const bool neutral = descriptor != NULL && strcmp(descriptor, "p0") == 0;
-    if (vector_out == NULL || descriptor == NULL ||
-        !binradar_replay_check_capture(manager, selected) ||
-        (!neutral && !binradar_replay_parse(manager, slot, descriptor)) ||
-        !binradar_cache_vector(manager, selected, neutral ? 0 : slot, &vector) ||
-        vector->len == 0) {
-        if (vector != NULL) g_array_free(vector, TRUE);
+    uint32_t slot = 2;
+    if (strcmp(representative->descriptor, "p0") == 0) {
+        slot = 0;
+    } else if (strcmp(representative->descriptor,
+                      manager->cache_predicates[1].descriptor) == 0) {
+        slot = 1;
+        compare_candidate = false;
+    }
+    if (manager->cache_bytes == NULL || manager->cache_bytes->len == 0 ||
+        (slot == 2 && !binradar_replay_parse(manager, slot,
+                                              representative->descriptor))) {
         return false;
     }
-    for (guint i = 0; i < vector->len; i++) {
-        int evaluated = g_array_index(vector, int, i);
-        if (evaluated == 2) {
-            g_array_free(vector, TRUE);
-            return false;
-        }
-        /* Only the representative's own recorded descriptor must reproduce
-         * the executed branch labels; a candidate is compared as a vector. */
-        if (match_headers) {
-            BinradarDecodedSnapshot record;
-            if (binradar_snapshot_decode(manager, offset, selected, &record) != BRCACHE_CAPTURE_OK ||
-                evaluated != (int)record.header.branch) {
-                g_array_free(vector, TRUE);
-                return false;
-            }
-            offset += record.size;
-        }
+    while (offset < manager->cache_bytes->len) {
+        BinradarDecodedSnapshot record;
+        int actual, candidate;
+        if (binradar_snapshot_decode(manager, offset, representative->selected,
+                                     &record) != BRCACHE_CAPTURE_OK ||
+            record.header.branch > 1) return false;
+        const BinradarCacheClamp *clamps =
+            manager->cache_family == BRCACHE_FAMILY_CWE805 ? record.clamps : NULL;
+        if (!binradar_eval_cache_predicate(manager, slot, record.regs, clamps,
+                record.stack, manager->cache_stack_size, record.obs, record.status,
+                &actual) || actual != (int)record.header.branch) return false;
+        if (compare_candidate &&
+            (!binradar_eval_cache_predicate(manager, 1, record.regs, clamps,
+                record.stack, manager->cache_stack_size, record.obs, record.status,
+                &candidate) || candidate != actual)) return false;
+        offset += record.size;
     }
-    *vector_out = vector;
-    return true;
+    return offset == manager->cache_bytes->len;
 }
 
 static char *binradar_replay_capture_path(BinradarManager *manager,
@@ -2214,7 +2224,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     /* Structural validation is required even when the generation child's
      * external-state audit makes its result ineligible for reuse. */
     if (!binradar_replay_load_capture(manager, path, 0) ||
-        !binradar_replay_check_capture(manager, 0)) {
+        !binradar_replay_check_neutral_capture(manager)) {
         log_msg("[replay] [retain] [mutation %u] [error capture]\n", mutation);
         return false;
     }
@@ -2259,7 +2269,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
      * produced this capture; a mutated patch-zero run may itself crash. */
     record->outcome = outcome;
     record->finding_stopped = finding_stopped;
-    g_ptr_array_add(manager->replay_records, record);
+    binradar_replay_record_add(manager, record);
     manager->retained_mutations = manager->replay_records->len;
     log_msg("[replay] [retain] [mutation %u] [retained %u]\n", mutation,
             manager->retained_mutations);
@@ -2282,72 +2292,47 @@ static void binradar_replay_result(const BinradarReplayRecord *record,
 }
 
 bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
-                            const char *descriptor,
                             BinradarReplayResult *result)
 {
-    BinradarReplayRecord *exact;
     BinradarReplayRecord *fallback = NULL;
-    char *key;
-    if (manager == NULL || result == NULL || !manager->poc_fault_valid ||
-        manager->replay_records == NULL)
+    if (!manager || !result || !manager->poc_fault_valid || !manager->replay_mode ||
+        !manager->replay_by_mutation || !manager->cache_predicates)
         return false;
     memset(result, 0, sizeof(*result));
-    binradar_replay_ensure_owned(manager);
-    if (!binradar_replay_descriptor(manager, descriptor)) return false;
-    key = g_strdup_printf("%u:%s", mutation, descriptor);
-    exact = g_hash_table_lookup(manager->replay_exact, key);
-    g_free(key);
+    const char *descriptor = manager->cache_predicates[1].descriptor;
+    GPtrArray *records = g_hash_table_lookup(manager->replay_by_mutation,
+                                            GUINT_TO_POINTER(mutation));
+    if (!records || !descriptor) return false;
+    char *key = g_strdup_printf("%u:%s", mutation, descriptor);
+    BinradarReplayRecord *exact = g_hash_table_lookup(manager->replay_exact, key);
     if (exact != NULL) {
-        GArray *vector = NULL;
-        if (!binradar_replay_load_capture(manager, exact->path, exact->length) ||
-            !binradar_replay_evaluate(manager, exact->selected,
-                                      exact->descriptor, 2, true, &vector)) {
-            return false;
+        g_free(key);
+        bool valid = binradar_replay_load_capture(manager, exact->path, exact->length) &&
+                     binradar_replay_matches(manager, exact, false);
+        if (valid) {
+            binradar_replay_result(exact, BINRADAR_REPLAY_SOURCE_CACHE,
+                                   "exact-descriptor", result);
         }
-        g_array_free(vector, TRUE);
-        binradar_replay_result(exact, BINRADAR_REPLAY_SOURCE_CACHE,
-                               "exact-descriptor", result);
         binradar_cache_reset_child(manager);
-        return true;
+        return valid;
     }
-    /* Canonical lowering does not promise algebraic equivalence, so compare
-     * the candidate's complete ordered vector with every representative.  Each
-     * representative owns a distinct pre-branch state, so both vectors must be
-     * decoded from that representative's own capture; one candidate vector
-     * computed once cannot be compared across captures. */
-    for (guint i = 0; i < manager->replay_records->len; i++) {
-        BinradarReplayRecord *record =
-            g_ptr_array_index(manager->replay_records, i);
-        GArray *representative = NULL;
-        GArray *candidate = NULL;
-        bool equal;
-        if (record->mutation != mutation) continue;
-        if (!binradar_replay_load_capture(manager, record->path, record->length))
-            continue;
-        if (!binradar_replay_evaluate(manager, record->selected,
-                                      record->descriptor, 2, true,
-                                      &representative)) {
-            continue;
-        }
-        if (!binradar_replay_evaluate(manager, record->selected, descriptor,
-                                      1, false, &candidate)) {
-            g_array_free(representative, TRUE);
-            continue;
-        }
-        equal = binradar_cache_vectors_equal(representative, candidate);
-        g_array_free(representative, TRUE);
-        g_array_free(candidate, TRUE);
-        if (equal) {
+    /* Canonical lowering does not promise algebraic equivalence. Evaluate the
+     * request over each representative's own complete ordered capture, never
+     * carrying a candidate vector between different pre-branch states. */
+    for (guint i = 0; i < records->len; i++) {
+        BinradarReplayRecord *record = g_ptr_array_index(records, i);
+        if (binradar_replay_load_capture(manager, record->path, record->length) &&
+            binradar_replay_matches(manager, record, true)) {
             fallback = record;
             break;
         }
     }
     if (fallback != NULL) {
-        g_hash_table_insert(manager->replay_exact,
-                            g_strdup_printf("%u:%s", mutation, descriptor),
-                            fallback);
+        g_hash_table_insert(manager->replay_exact, key, fallback);
         binradar_replay_result(fallback, BINRADAR_REPLAY_SOURCE_CACHE,
                                "full-vector-equivalent", result);
+    } else {
+        g_free(key);
     }
     binradar_cache_reset_child(manager);
     return fallback != NULL;
@@ -2463,7 +2448,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
               manager->poc_fault_addr, &manager->poc_fault_site)
             ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH
             : BINRADAR_REPLAY_OUTCOME_OTHER_CRASH;
-    g_ptr_array_add(manager->replay_records, record);
+    binradar_replay_record_add(manager, record);
     g_hash_table_insert(manager->replay_exact,
                         g_strdup_printf("%u:%s", mutation, descriptor),
                         record);
@@ -2478,9 +2463,12 @@ void binradar_replay_release(BinradarManager *manager)
     if (manager == NULL) return;
     if (manager->replay_exact != NULL)
         g_hash_table_destroy(manager->replay_exact);
+    if (manager->replay_by_mutation != NULL)
+        g_hash_table_destroy(manager->replay_by_mutation);
     if (manager->replay_records != NULL)
         g_ptr_array_free(manager->replay_records, TRUE);
     manager->replay_exact = NULL;
+    manager->replay_by_mutation = NULL;
     manager->replay_records = NULL;
     manager->retained_mutations = 0;
 }

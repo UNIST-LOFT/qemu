@@ -2757,13 +2757,17 @@ static struct iovec *lock_iovec(int type, abi_ulong target_addr,
     return lock_iovec_checked(NULL, type, target_addr, count, copy);
 }
 
-static void unlock_iovec(struct iovec *vec, abi_ulong count, int copy)
+static void unlock_iovec(struct iovec *vec, abi_ulong count, abi_long written)
 {
     abi_ulong *guest_bases = (abi_ulong *)(vec + count);
+    abi_ulong left = written > 0 ? written : 0;
 
     for (abi_ulong i = 0; i < count; i++) {
-        unlock_user(vec[i].iov_base, guest_bases[i],
-                    copy ? vec[i].iov_len : 0);
+        abi_ulong n = MIN(left, vec[i].iov_len);
+        /* DEBUG_REMAP must not copy unread bytes back on a short read,
+         * EOF or error. The locked guest bases may have been overwritten. */
+        unlock_user(vec[i].iov_base, guest_bases[i], n);
+        left -= n;
     }
 
     g_free(vec);
@@ -2947,7 +2951,7 @@ static abi_long do_sendrecvmsg_locked(CPUArchState *env, int fd,
                                       struct target_msghdr *msgp,
                                       int flags, int send)
 {
-    abi_long ret, len;
+    abi_long ret, len = 0;
     struct msghdr msg;
     abi_ulong count;
     struct iovec *vec;
@@ -3074,7 +3078,7 @@ static abi_long do_sendrecvmsg_locked(CPUArchState *env, int fd,
     }
 
 out:
-    unlock_iovec(vec, count, !send);
+    unlock_iovec(vec, count, send ? 0 : len);
 out2:
     return ret;
 }
@@ -10001,7 +10005,11 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             if (vec != NULL) {
                 ret = get_errno(safe_readv(arg1, vec, arg3));
                 sem_overwrite_iovec(env, vec, arg3, ret);
-                unlock_iovec(vec, arg3, 1);
+#ifdef SYMBOLIC_INSTRUMENTATION
+                symbolic_readv_result(arg1, vec,
+                    (abi_ulong *)(vec + arg3), arg3, ret, false, 0);
+#endif
+                unlock_iovec(vec, arg3, ret);
             } else {
                 ret = -host_to_target_errno(errno);
             }
@@ -10032,7 +10040,14 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 target_to_host_low_high(arg4, arg5, &low, &high);
                 ret = get_errno(safe_preadv(arg1, vec, arg3, low, high));
                 sem_overwrite_iovec(env, vec, arg3, ret);
-                unlock_iovec(vec, arg3, 1);
+#ifdef SYMBOLIC_INSTRUMENTATION
+                symbolic_readv_result(arg1, vec,
+                    (abi_ulong *)(vec + arg3), arg3, ret, true,
+                    (int64_t)((uint64_t)low |
+                        (((uint64_t)high << (HOST_LONG_BITS / 2)) <<
+                         (HOST_LONG_BITS / 2))));
+#endif
+                unlock_iovec(vec, arg3, ret);
             } else {
                 ret = -host_to_target_errno(errno);
            }
@@ -10463,6 +10478,14 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
         }
         ret = get_errno(pread64(arg1, p, arg3, target_offset64(arg4, arg5)));
+#ifdef SYMBOLIC_INSTRUMENTATION
+        {
+            struct iovec vec = { .iov_base = p, .iov_len = arg3 };
+            abi_ulong base = arg2;
+            symbolic_readv_result(arg1, &vec, &base, 1, ret, true,
+                                  target_offset64(arg4, arg5));
+        }
+#endif
         unlock_user(p, arg2, ret);
         return ret;
     case TARGET_NR_pwrite64:

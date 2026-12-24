@@ -336,19 +336,6 @@ static int model_numeric_observation(CPUX86State *env, bool with_base)
     return 2;
 }
 
-static inline int model_has_symbolic_bytes(Expr** exprs, size_t len)
-{
-    if (exprs == NULL) {
-        return 0;
-    }
-    for (size_t i = 0; i < len; i++) {
-        if (exprs[i] != NULL) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static inline Expr* model_build_return_expr(Expr* input_expr,
                                             uintptr_t concrete_value,
                                             uintptr_t meta)
@@ -777,7 +764,7 @@ static inline int model_atoi_like(CPUX86State* env, uintptr_t pc,
 
     bool exprs_allocated = false;
     Expr** exprs = get_expr_addr_span((uintptr_t)s, span, &exprs_allocated);
-    if (!model_has_symbolic_bytes(exprs, span)) {
+    if (!shadow_has_symbolic_bytes(exprs, span)) {
         if (exprs_allocated) {
             g_free(exprs);
         }
@@ -839,7 +826,7 @@ static inline int model_strtol_like(CPUX86State* env, uintptr_t pc,
     bool exprs_allocated = false;
     Expr** exprs = get_expr_addr_span((uintptr_t)nptr, span,
                                       &exprs_allocated);
-    if (!model_has_symbolic_bytes(exprs, span)) {
+    if (!shadow_has_symbolic_bytes(exprs, span)) {
         if (exprs_allocated) {
             g_free(exprs);
         }

@@ -4,6 +4,14 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+/* QEMU's bundled Linux headers predate pidfd_open. Its syscall number is
+ * fixed for the x86-64 LP64 host ABI; do not apply it to x32 or other hosts. */
+#if !defined(SYS_pidfd_open) && defined(__x86_64__) && !defined(__ILP32__)
+#define SYS_pidfd_open 434
+#endif
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -316,8 +324,20 @@ int binradar_forkserver_wait_child(
     }
     int64_t child_deadline = child_timeout_ms >= 0
         ? wait_start_us + child_timeout_ms * 1000 : -1;
-    struct pollfd poll_fds[2];
-    nfds_t count = 0;
+    enum { PATCH_FD, CAPTURE_FD, CANCEL_FD, CHILD_FD, POLL_FD_COUNT };
+    struct pollfd poll_fds[POLL_FD_COUNT] = {
+        [PATCH_FD] = {.fd = cache != NULL ? cache->patch_fd_r : -1,
+                      .events = POLLIN},
+        [CAPTURE_FD] = {.fd = cache != NULL ? cache->cache_fd_r : -1,
+                        .events = POLLIN},
+        [CANCEL_FD] = {.fd = driver->cancel_fd, .events = POLLIN},
+        [CHILD_FD] = {.fd = -1, .events = POLLIN},
+    };
+    int result = -1;
+    int saved_errno;
+    bool reaped = false;
+    bool drain_patch = false;
+    bool drain_capture = false;
 
     /* Only ordinary verification needs per-hit debug copies. Parsing and
      * authentication still see every byte, including on all final drains. */
@@ -325,27 +345,36 @@ int binradar_forkserver_wait_child(
     log_msg("[forkserver] [wait-child] [pid %d] [cache %p] [timeout-ms %ld]\n",
             (int)child_pid, (void *)cache, (long)child_timeout_ms);
     if (cache != NULL) {
-        if (!binradar_forkserver_set_nonblock(cache->patch_fd_r)) return -1;
-        poll_fds[count++] = (struct pollfd){
-            .fd = cache->patch_fd_r,
-            .events = POLLIN | POLLHUP | POLLERR,
-        };
+        drain_patch = binradar_forkserver_set_nonblock(cache->patch_fd_r);
+        int patch_errno = errno;
         if (cache->cache_fd_r >= 0) {
-            if (!binradar_forkserver_set_nonblock(cache->cache_fd_r)) {
-                return -1;
-            }
-            poll_fds[count++] = (struct pollfd){
-                .fd = cache->cache_fd_r,
-                .events = POLLIN | POLLHUP | POLLERR,
-            };
+            drain_capture = binradar_forkserver_set_nonblock(cache->cache_fd_r);
+        }
+        if (!drain_patch || (cache->cache_fd_r >= 0 && !drain_capture)) {
+            if (!drain_patch) errno = patch_errno;
+            goto done;
         }
     }
+
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    /* pidfd_open needs neither a SIGCHLD handler nor a changed signal mask.
+     * It also covers a child that exited before this syscall. Old kernels,
+     * seccomp filters and fd exhaustion retain the bounded polling fallback.
+     * A successful pidfd is close-on-exec and owned only by this wait. */
+    poll_fds[CHILD_FD].fd = syscall(SYS_pidfd_open, child_pid, 0);
+#endif
 
     for (;;) {
         if (driver->cancel_fd >= 0) {
             ssize_t cancelled = read(driver->cancel_fd,
                 driver->cancel_bytes + driver->cancel_bytes_used,
                 sizeof(uint32_t) - driver->cancel_bytes_used);
+            if (cancelled == 0) {
+                errno = EPIPE;
+                goto done;
+            }
+            if (cancelled < 0 && errno != EINTR &&
+                errno != EAGAIN && errno != EWOULDBLOCK) goto done;
             if (cancelled > 0) driver->cancel_bytes_used += (size_t)cancelled;
             uint32_t cancel_id = 0;
             if (driver->cancel_bytes_used == sizeof(uint32_t)) {
@@ -353,25 +382,22 @@ int binradar_forkserver_wait_child(
                 driver->cancel_bytes_used = 0;
             }
             if (cancel_id != 0 && cancel_id == driver->request_id) {
-                kill(child_pid, SIGKILL);
-                while (waitpid(child_pid, &status, 0) < 0) {
-                    if (errno != EINTR) return -1;
-                }
-                if (cache != NULL) {
-                    binradar_cache_drain_patch(cache, log_patch_results);
-                    binradar_cache_drain_capture(cache);
-                }
-                driver->cancel_requested = true;
-                *status_out = (uint32_t)status;
-                return 3;
+                result = 3;
+                break;
             }
-            if (cancelled == 0 ||
-                (cancelled < 0 && errno != EINTR &&
-                 errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
         }
         pid_t waited = waitpid(child_pid, &status, WNOHANG);
-        if (waited == child_pid) break;
-        if (waited < 0) return -1;
+        if (waited == child_pid) {
+            reaped = true;
+            result = 0;
+            break;
+        }
+        if (waited < 0) {
+            if (errno == EINTR) continue;
+            /* ECHILD means there is no longer a child to kill or reap. */
+            reaped = errno == ECHILD;
+            goto done;
+        }
         int64_t now = g_get_monotonic_time();
         bool attempt_timeout = driver->attempt_deadline_us >= 0 &&
                                now >= driver->attempt_deadline_us;
@@ -381,15 +407,65 @@ int binradar_forkserver_wait_child(
                     ? "[forkserver] [iteration-timeout] killing child %d\n"
                     : "[forkserver] [child-timeout] killing child %d after %ld ms\n",
                     (int)child_pid, (long)child_timeout_ms);
-            kill(child_pid, SIGKILL);
-            /* A CPU-saturated child and a blocked child reach the same
-             * deadline and produce the same stop reason, so record the
-             * killed child's own CPU time.  wait4() reports exactly this
-             * child; RUSAGE_CHILDREN would accumulate every earlier
-             * attempt. */
-            struct rusage child_usage;
-            memset(&child_usage, 0, sizeof(child_usage));
-            if (wait4(child_pid, &status, 0, &child_usage) < 0) return -1;
+            result = attempt_timeout ? 2 : 1;
+            break;
+        }
+
+        /* Without a pidfd, periodically check waitpid even if the inherited
+         * write ends keep both evidence pipes open. Cancellation is polled in
+         * either mode, including DIRECTED waits with no cache channels. */
+        int poll_timeout_ms = poll_fds[CHILD_FD].fd >= 0 ? -1 : 50;
+        int64_t deadline = child_deadline;
+        if (driver->attempt_deadline_us >= 0 &&
+            (deadline < 0 || driver->attempt_deadline_us < deadline)) {
+            deadline = driver->attempt_deadline_us;
+        }
+        if (deadline >= 0) {
+            int64_t remaining_us = deadline - now;
+            int64_t remaining_ms = remaining_us / 1000 +
+                                   (remaining_us % 1000 != 0);
+            if (poll_timeout_ms < 0 || remaining_ms < poll_timeout_ms) {
+                poll_timeout_ms = remaining_ms > INT_MAX
+                    ? INT_MAX : (int)remaining_ms;
+            }
+        }
+        int polled = poll(poll_fds, POLL_FD_COUNT, poll_timeout_ms);
+        if (polled < 0 && errno == EINTR) continue;
+        if (polled < 0) goto done;
+        for (unsigned i = 0; i < POLL_FD_COUNT; i++) {
+            if (poll_fds[i].revents & POLLNVAL) {
+                errno = EBADF;
+                goto done;
+            }
+        }
+        if (poll_fds[PATCH_FD].revents & (POLLIN | POLLHUP | POLLERR)) {
+            binradar_cache_drain_patch(cache, log_patch_results);
+            if (poll_fds[PATCH_FD].revents & POLLHUP)
+                poll_fds[PATCH_FD].fd = -1;
+        }
+        if (poll_fds[CAPTURE_FD].revents & (POLLIN | POLLHUP | POLLERR)) {
+            binradar_cache_drain_capture(cache);
+            if (poll_fds[CAPTURE_FD].revents & POLLHUP)
+                poll_fds[CAPTURE_FD].fd = -1;
+        }
+    }
+
+done:
+    saved_errno = errno;
+    if (!reaped) {
+        kill(child_pid, SIGKILL);
+        /* Keep usage local to the killed child, not cumulative across earlier
+         * attempts. Interrupted blocking reaps must still finish ownership. */
+        struct rusage child_usage;
+        struct rusage *usage = result == 1 || result == 2 ? &child_usage : NULL;
+        pid_t waited;
+        do {
+            waited = wait4(child_pid, &status, 0, usage);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0) {
+            result = -1;
+            saved_errno = errno;
+        } else if (result == 1 || result == 2) {
             log_msg("[forkserver] [child-cpu] [pid %d] [user-ms %ld] "
                     "[sys-ms %ld] [max-rss-kb %ld]\n", (int)child_pid,
                     (long)(child_usage.ru_utime.tv_sec * 1000 +
@@ -397,41 +473,27 @@ int binradar_forkserver_wait_child(
                     (long)(child_usage.ru_stime.tv_sec * 1000 +
                            child_usage.ru_stime.tv_usec / 1000),
                     (long)child_usage.ru_maxrss);
-            if (salvage != NULL) salvage(salvage_opaque, (uint32_t *)&status);
-            if (cache != NULL) {
-                binradar_cache_drain_patch(cache, log_patch_results);
-                binradar_cache_drain_capture(cache);
-            }
-            *status_out = (uint32_t)status;
-            return attempt_timeout ? 2 : 1;
-        }
-        if (count == 0) {
-            g_usleep(50 * 1000);
-            continue;
-        }
-        int polled = poll(poll_fds, count, 50);
-        if (polled < 0 && errno == EINTR) continue;
-        if (polled < 0) return -1;
-        if (polled > 0) {
-            if (poll_fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-                binradar_cache_drain_patch(cache, log_patch_results);
-            }
-            if (count == 2 &&
-                (poll_fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-                binradar_cache_drain_capture(cache);
-            }
         }
     }
-    if (generation && driver->attempt == 1) {
+    if (poll_fds[CHILD_FD].fd >= 0) close(poll_fds[CHILD_FD].fd);
+    if (result == 1 || result == 2) {
+        if (salvage != NULL) salvage(salvage_opaque, (uint32_t *)&status);
+    } else if (result == 3) {
+        driver->cancel_requested = true;
+    } else if (result == 0 && generation && driver->attempt == 1) {
         int64_t elapsed_ms = (g_get_monotonic_time() - wait_start_us) / 1000;
         if (elapsed_ms > 0) driver->baseline_elapsed_ms = elapsed_ms;
     }
-    if (cache != NULL) {
-        binradar_cache_drain_patch(cache, log_patch_results);
-        binradar_cache_drain_capture(cache);
+    /* A failed nonblocking setup must not turn error cleanup into a blocking
+     * read while the parent still owns a pipe's write end. */
+    if (drain_patch) binradar_cache_drain_patch(cache, log_patch_results);
+    if (drain_capture) binradar_cache_drain_capture(cache);
+    if (result < 0) {
+        errno = saved_errno;
+    } else {
+        *status_out = (uint32_t)status;
     }
-    *status_out = (uint32_t)status;
-    return 0;
+    return result;
 }
 
 BinradarForkserverStopReason binradar_forkserver_stop_reason(

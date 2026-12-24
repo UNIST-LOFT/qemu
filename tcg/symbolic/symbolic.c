@@ -1140,7 +1140,9 @@ void init_symbolic_mode(void)
     next_query     = query_queue;
     base_expr_cache_clear();
 
-    if (!symbolic_transport_wait_ready(&symbolic_transport)) {
+    /* Match the launcher's startup ceiling even when run standalone. */
+    if (!symbolic_transport_wait_ready(&symbolic_transport, 1800u * 1000u)) {
+        perror("symbolic transport waiting for SHM_READY");
         exit(EXIT_FAILURE);
     }
 
@@ -3896,7 +3898,6 @@ load_observation:;
     uintptr_t  l1_page_idx = addr >> (L1_PAGE_BITS + L2_PAGE_BITS);
     l2_page_t* l2_page = symbolic_collection_active()
         ? s_memory.table.entries[l1_page_idx] : NULL;
-    bool early_exit = false;
     Expr*   exprs[8]         = {NULL};
     uint8_t expr_is_not_null = 0;
     uintptr_t  l2_page_idx = (addr >> L2_PAGE_BITS) & 0xFFFF;
@@ -3909,15 +3910,12 @@ load_observation:;
             assert(size <= 8);
             for (size_t i = 0; i < size; i++) {
                 exprs[i]         = l3_page->entries[l3_page_idx + i];
-                expr_is_not_null = expr_is_not_null | (exprs[i] != 0);
+                expr_is_not_null |= exprs[i] != NULL;
             }
-        } else {
-            early_exit = true;
         }
-    } else {
-        early_exit = true;
     }
     target_ulong val = 0;
+    const bool mem_trace = snapshot_mem_trace_enabled();
     bool is_ptr = false;
     /* Event token for the retained read at this address, finalized below once
      * the machine-width root and its concretization query are known. */
@@ -3926,7 +3924,7 @@ load_observation:;
     if (size <= 8) {
         SnapshotMemAccess mem_access = {
             .symbolic_addr = (addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx] != NULL),
-            .symbolic_value = (!early_exit),
+            .symbolic_value = expr_is_not_null != 0,
             .observed_valid = false,
             /* This helper runs after the guest load and receives its result.
              * Only this path consumes lane event IDs; helper-copy reads do
@@ -3947,20 +3945,23 @@ load_observation:;
             read_token = snapshot_read_access(env, &mem_access);
         }
         if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
-        if (size == sizeof(target_ulong)) {
+        if (mem_trace && size == sizeof(target_ulong)) {
             memcpy(&val, mem_access.target, size);
             is_ptr = is_valid_address(val, false);
         }
     }
 
-    SnapshotMemRegion *mr = snapshot_mem_region_search_with_size(addr, size);
+    bool heap_bounds = symbolic_collection_active() &&
+        addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx] != NULL &&
+        symbolic_heap_allocs != NULL;
+    SnapshotMemRegion *mr = mem_trace || heap_bounds
+        ? snapshot_mem_region_search_with_size(addr, size) : NULL;
 
-
-    if (mr && mr->is_heap) {
+    if (heap_bounds && mr && mr->is_heap) {
         add_symbolic_heap_bounds_query(addr_idx, mr->base, offset, size);
     }
-    
-    if (mr) {
+
+    if (mem_trace && mr) {
         // size_t len = 0;
         // for (int i = 0; i < CPU_NB_REGS; i++) {
         //     len += snprintf(buf + len, 4096 - len, "[r%d %lx] ", i, env->regs[i]);
@@ -3996,18 +3997,11 @@ load_observation:;
                           reg_name, current_tb_pc, addr, mr->base, size, val, is_ptr);
             }
         }
-    } else {
+    } else if (mem_trace) {
         trace_mem("[loadh-error] [pc %lx] [addr %lx] [size %lx] failed to detect memory region\n", current_tb_pc, addr, size);
     }
-    
-    
-    if (!symbolic_collection_active() || early_exit) {
-        s_temps[val_idx] = NULL;
-        return;
-    }
 
-    if (expr_is_not_null == 0) // early exit
-    {
+    if (!symbolic_collection_active() || !expr_is_not_null) {
         s_temps[val_idx] = NULL;
         return;
     }
@@ -4425,6 +4419,7 @@ static inline void qemu_store_helper(CPUArchState *env,
 
     if (collection_stop_reason == SYMBOLIC_COLLECTION_REPLAY_OBSERVATION) return;
     Expr *value_expr = val_idx < TCG_MAX_TEMPS ? s_temps[val_idx] : NULL;
+    const bool mem_trace = snapshot_mem_trace_enabled();
     bool is_ptr = false;
     if (size <= 8) {
         SnapshotMemAccess mem_access = {
@@ -4440,19 +4435,22 @@ static inline void qemu_store_helper(CPUArchState *env,
         if (is_valid_address(addr, true)) {           
             snapshot_write_access(&mem_access);
         }
-        if (size == sizeof(target_ulong)) {
+        if (mem_trace && size == sizeof(target_ulong)) {
             is_ptr = is_valid_address((target_ulong)concrete_val, false);
         }
     }
 
-    SnapshotMemRegion *mr = snapshot_mem_region_search_with_size(addr, size);
+    bool heap_bounds = symbolic_collection_active() &&
+        addr_idx < TCG_MAX_TEMPS && s_temps[addr_idx] != NULL &&
+        symbolic_heap_allocs != NULL;
+    SnapshotMemRegion *mr = mem_trace || heap_bounds
+        ? snapshot_mem_region_search_with_size(addr, size) : NULL;
 
-
-    if (mr && mr->is_heap) {
+    if (heap_bounds && mr && mr->is_heap) {
         add_symbolic_heap_bounds_query(addr_idx, mr->base, offset, size);
     }
-    
-    if (mr) {
+
+    if (mem_trace && mr) {
         // size_t len = 0;
         // for (int i = 0; i < CPU_NB_REGS; i++) {
         //     len += snprintf(buf + len, 4096 - len, "[r%d %lx] ", i, env->regs[i]);
@@ -4484,11 +4482,9 @@ static inline void qemu_store_helper(CPUArchState *env,
             }
         }
         // trace_mem("[storeh] [reg %s] [pc 0x%lx] [addr 0x%lx] [reg-base 0x%lx] [size 0x%lx] [val %lx] [is-ptr %d]\n", reg_name, current_tb_pc, addr, mr->base, size, concrete_val, is_ptr);
-    } else {
+    } else if (mem_trace) {
         trace_mem("[storeh-error] [pc %lx] [addr %lx] [size %lx] failed to detect memory region\n", current_tb_pc, addr, size);
     }
-
-
 
 #if 0
     printf("Store %lu bytes at %lx\n", size, addr);
@@ -5560,10 +5556,8 @@ static inline void branch(TCGTemp* t_op_a, TCGTemp* t_op_b, TCGCond cond,
 static Expr** get_expr_addr(uintptr_t addr, size_t size, uint8_t allocate,
                             size_t* n_overflow_bytes);
 
-static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
+static void validate_input_span(intptr_t offset, uintptr_t addr, size_t size)
 {
-    if (size == 0 || !symbolic_collection_active()) return;
-
     /* The external solver reserves IDs starting at MAX_INPUT_SIZE for
      * symbolic accesses. Reject the entire span before publishing any byte;
      * local collection needs only a representable next file offset. */
@@ -5575,6 +5569,12 @@ static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
                 "[size %zu] [addr 0x%lx]\n", offset, size, addr);
         exit(EXIT_FAILURE);
     }
+}
+
+static inline void read_from_input(intptr_t offset, uintptr_t addr, size_t size)
+{
+    if (size == 0 || !symbolic_collection_active()) return;
+    validate_input_span(offset, addr, size);
     if (symbolic_mode == 0) {
         symbolic_mode = 1;
     }
@@ -5943,6 +5943,43 @@ static const uint8_t count_class_binary[256] = {
     [0] = 0,          [1] = 1,           [2] = 2,
     [3] = 4,          [4 ... 7] = 8,     [8 ... 15] = 16,
     [16 ... 31] = 32, [32 ... 127] = 64, [128 ... 255] = 128};
+
+void symbolic_readv_result(int fd, const struct iovec *vec,
+                           const target_ulong *guest_bases, size_t count,
+                           intptr_t result, bool positional, int64_t offset)
+{
+    if (!symbolic_mode || !symbolic_collection_active() ||
+        s_config.coverage_tracer || result <= 0) return;
+
+    FileDescriptorStatus *input = input_fd_lookup(fd);
+    if (input) {
+        if (!positional) offset = input->offset;
+        /* Validate the whole successful result before publishing any byte,
+         * including later iovecs that cross the input/shadow limit. */
+        validate_input_span(offset, 0, result);
+        size_t left = result;
+        intptr_t at = offset;
+        for (size_t i = 0; i < count && left; ++i) {
+            size_t n = MIN(left, vec[i].iov_len);
+            if (n) validate_input_span(at, guest_bases[i], n);
+            at += n;
+            left -= n;
+        }
+    }
+
+    size_t left = result;
+    for (size_t i = 0; i < count && left; ++i) {
+        size_t n = MIN(left, vec[i].iov_len);
+        if (input) {
+            read_from_input(offset, guest_bases[i], n);
+            offset += n;
+        } else {
+            clear_mem(guest_bases[i], n);
+        }
+        left -= n;
+    }
+    if (input && !positional) input->offset = offset;
+}
 
 static GHashTable *model_image_fds;
 
@@ -6658,6 +6695,17 @@ static void register_helpers(void)
                         (gpointer)&helper_info_print_reg);
     g_hash_table_insert(helper_table, (gpointer)print_something,
                         (gpointer)&helper_info_print_something);
+}
+
+/* A shadow leaf outlives the tags it once contained. Its allocation is not
+ * evidence that a particular byte range is symbolic. */
+static inline bool shadow_has_symbolic_bytes(Expr *const *exprs, size_t len)
+{
+    if (!exprs) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (exprs[i]) return true;
+    }
+    return false;
 }
 
 #include "symbolic-i386.c"

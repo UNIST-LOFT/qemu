@@ -18,7 +18,7 @@
 #define BRCACHE_MAX_MANIFEST_PREDICATES (1u << 20)
 #define BRCACHE_MAX_DESCRIPTOR 4095u
 #define BRCACHE_MAX_EXPR_DEPTH 256u
-/* Reserved baseline, evaluated candidate, and representative re-evaluation.
+/* Reserved baseline, once-parsed request, and representative re-evaluation.
  * Replay widens the manifest's own predicate table to this minimum. */
 #define BINRADAR_REPLAY_SLOT_COUNT 3u
 
@@ -178,6 +178,8 @@ typedef struct BinradarManager {
     /* Resident replay retains complete admitted plans and their immutable
      * captures for the life of the parent, never for one request only. */
     GPtrArray *replay_records;
+    /* Mutation id -> ordered borrowed representatives; replay_records owns them. */
+    GHashTable *replay_by_mutation;
     GHashTable *replay_exact;
     uint32_t replay_serial;
     uint32_t retained_mutations;
@@ -235,10 +237,9 @@ typedef struct BinradarReplayResult {
 } BinradarReplayResult;
 
 bool binradar_replay_descriptor(BinradarManager *manager, const char *descriptor);
-/* Exact-descriptor or full-vector reuse from previously admitted captures.
- * Returns true on a hit and fills ``result``. */
+/* Look up the current validated slot-1 request from binradar_replay_descriptor.
+ * A miss leaves that same request available for selector publication. */
 bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
-                            const char *descriptor,
                             BinradarReplayResult *result);
 /* Authenticate one real child's complete capture before outcome admission.
  * Returns true for a classified result: either a reusable observation or an

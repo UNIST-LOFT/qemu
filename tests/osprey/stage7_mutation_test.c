@@ -2377,7 +2377,7 @@ static void test_manager_fifo_and_cleanup(void)
 {
     reset_shared_records();
     SnapshotExitInfo exit_info = {0};
-    mod_manager_init(&exit_info);
+    mod_manager_init();
     CHECK(mod_manager != NULL && mutation_analysis_started,
           "manager initialization owns analysis state");
 
@@ -2413,7 +2413,7 @@ static void test_manager_fifo_and_cleanup(void)
     snapshot_modification_manager_reset(false);
 
     for (uint32_t iteration = 0; iteration < 32; iteration++) {
-        mod_manager_init(&exit_info);
+        mod_manager_init();
         source.value[0] = (uint8_t)iteration;
         mod_manager->current = snapshot_mutation_new(
             &source, SNAPSHOT_MUTATION_BYTES, source.value, source.size,
@@ -4513,6 +4513,13 @@ static void test_observation_predicate_native(void)
     g_byte_array_free(manager.cache_bytes, TRUE);
 }
 
+static bool lookup_descriptor(BinradarManager *manager, uint32_t mutation,
+                              const char *descriptor, BinradarReplayResult *result)
+{
+    return binradar_replay_descriptor(manager, descriptor) &&
+           binradar_replay_lookup(manager, mutation, result);
+}
+
 /* Positive trap evidence needs the complete executed request's channels, but
  * not a process outcome or target oracle. It must never enter reusable state. */
 static void test_replay_predicate_trap_admission(void)
@@ -4644,26 +4651,119 @@ static void test_replay_predicate_trap_admission(void)
               size == sizeof(captures) && memcmp(bytes, captures, size) == 0,
           "resident replay preserves both generic stack payloads in hit order");
     g_free(bytes);
-    CHECK(binradar_replay_lookup(&manager, 7, guarded, &result) &&
+    CHECK(lookup_descriptor(&manager, 7, guarded, &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               g_strcmp0(result.reuse, "exact-descriptor") == 0,
           "guarded descriptor can reuse its own authenticated observation");
     g_free(result.capture);
-    CHECK(binradar_replay_lookup(&manager, 7, "!v1p0", &result) &&
+    CHECK(!binradar_replay_descriptor(&manager, "") &&
+              !binradar_replay_lookup(&manager, 7, &result),
+          "an invalid CASE cannot reuse the last parsed request");
+    CHECK(lookup_descriptor(&manager, 7, "!v1p0", &result) &&
               g_strcmp0(result.reuse, "full-vector-equivalent") == 0,
           "a different register-only predicate matches both ordered branches");
     g_free(result.capture);
-    CHECK(!binradar_replay_lookup(&manager, 7, unsafe, &result),
+    CHECK(!lookup_descriptor(&manager, 7, unsafe, &result),
           "a trapping candidate cannot reuse a guarded representative");
+    CHECK(!lookup_descriptor(&manager, 7, "!v1p1", &result),
+          "the same branch multiset in a different order is not equivalent");
+    /* Both exact and uncached requests must authenticate the final hit.
+     * The uncached request agrees with every unmodified representative label. */
+    for (unsigned failure = 0; failure < 13; failure++) {
+        typeof(captures) bad;
+        memcpy(bad, captures, sizeof(bad));
+        gsize bad_size = sizeof(bad);
+        switch (failure) {
+        case 0: bad[1].header.magic = 0; break;
+        case 1: bad[1].header.version = 2; break;
+        case 2: bad[1].header.patch_id = 0; break;
+        case 3: bad[1].header.branch = 2; break;
+        case 4: bad[1].header.branch = 3; break;
+        case 5: bad[1].header.flags = BRCACHE_FLAG_TRUNCATED; break;
+        case 6: bad[1].header.flags = BRCACHE_FLAG_INVALID; break;
+        case 7: bad[1].header.obs_count = 1; break;
+        case 8: bad[1].header.obs_plan_crc32 = 1; break;
+        case 9: bad_size--; break;
+        case 10: bad_size = sizeof(bad[0]); break;
+        case 11: bad[1].header.branch = 1; break;
+        case 12:
+            bad[1].regs[0] = UINT64_C(1) << 63;
+            bad[1].regs[1] = UINT64_MAX;
+            break;
+        }
+        CHECK(g_file_set_contents(capture_path, (const char *)bad,
+                                  bad_size, NULL) &&
+                  !lookup_descriptor(&manager, 7, guarded, &result) &&
+                  !lookup_descriptor(&manager, 7, "A!v1p0p1", &result),
+              "malformed/partial/mislabelled/trapping final hits reject exact and vector reuse");
+    }
     captures[1].header.stack_size--;
     CHECK(capture_path != NULL &&
               g_file_set_contents(capture_path, (const char *)captures,
                                   sizeof(captures), NULL) &&
-              !binradar_replay_lookup(&manager, 7, guarded, &result),
+              !lookup_descriptor(&manager, 7, guarded, &result),
           "resident replay rejects a complete file with a wrong stack size");
+    captures[1].header.stack_size++;
+    CHECK(g_file_set_contents(capture_path, (const char *)captures,
+                              sizeof(captures), NULL) &&
+              !lookup_descriptor(&manager, 7, "+v0p0", &result),
+          "an uncached request matching only the first branch is not reusable");
+
+    /* A different mutation has a matching representative. It must neither
+     * supply mutation 7's result nor supply states for its vector comparison. */
+    captures[1].regs[0] = 0;
+    g_byte_array_set_size(manager.cache_bytes, 0);
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)captures,
+                        sizeof(captures));
+    CHECK(binradar_replay_descriptor(&manager, "v0") &&
+              binradar_cache_publish_selector(&manager, 1, 8) &&
+              binradar_replay_admit(&manager, 8, 1, "v0", &outcome, &result),
+          "a second mutation admits its own executed representative");
+    char *other_capture = result.capture;
+    CHECK(!lookup_descriptor(&manager, 7, "+v0p0", &result),
+          "a matching capture from another mutation cannot hide a final mismatch");
+    CHECK(lookup_descriptor(&manager, 8, "+v0p0", &result) &&
+              g_strcmp0(result.capture, other_capture) == 0 &&
+              g_strcmp0(result.descriptor, "v0") == 0 &&
+              result.selected == 1 &&
+              g_strcmp0(result.reuse, "full-vector-equivalent") == 0,
+          "an interleaved mutation lookup uses its own representative identity");
+    g_free(result.capture);
+
+    g_byte_array_set_size(manager.cache_bytes, 0);
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)captures,
+                        sizeof(captures));
+    CHECK(binradar_replay_descriptor(&manager, "v0") &&
+              binradar_cache_publish_selector(&manager, 1, 7) &&
+              binradar_replay_admit(&manager, 7, 1, "v0", &outcome, &result),
+          "one mutation can admit another distinct executed representative");
+    char *second_capture = result.capture;
+    CHECK(lookup_descriptor(&manager, 7, "+v0p0", &result) &&
+              g_strcmp0(result.capture, second_capture) == 0 &&
+              g_strcmp0(result.descriptor, "v0") == 0 &&
+              result.selected == 1 &&
+              g_strcmp0(result.reuse, "full-vector-equivalent") == 0,
+          "a later representative compares the request over its own complete stream");
+    g_free(result.capture);
+    CHECK(lookup_descriptor(&manager, 7, "+v0p0", &result) &&
+              g_strcmp0(result.capture, second_capture) == 0 &&
+              g_strcmp0(result.descriptor, "v0") == 0 &&
+              g_strcmp0(result.reuse, "exact-descriptor") == 0,
+          "vector-equivalent aliases memoize the actual later representative");
+    g_free(result.capture);
+    captures[1].header.branch = 1;
+    CHECK(g_file_set_contents(second_capture, (const char *)captures,
+                              sizeof(captures), NULL) &&
+              !lookup_descriptor(&manager, 7, "+v0p0", &result) &&
+              !lookup_descriptor(&manager, 7, "Ov0p0", &result),
+          "final representative-label corruption rejects exact aliases and vector reuse");
     binradar_replay_release(&manager);
     if (capture_path != NULL) unlink(capture_path);
+    if (other_capture != NULL) unlink(other_capture);
+    if (second_capture != NULL) unlink(second_capture);
     g_free(capture_path);
+    g_free(other_capture);
+    g_free(second_capture);
     binradar_cache_clear_iteration(&manager);
     g_free(manager.current->patch_results);
     g_free(manager.current);
@@ -4758,6 +4858,12 @@ static void test_replay_cache_neutral_and_eligibility(void)
               !binradar_replay_register_capture(&manager, 1, path,
                   BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, false),
           "validation-only mode still rejects a trapped branch");
+    captures[1].header.branch = 1;
+    CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
+                              NULL) &&
+              !binradar_replay_register_capture(&manager, 1, path,
+                  BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, false),
+          "validation-only mode rejects a nonneutral patch-zero branch");
     captures[1].header.branch = 0;
     CHECK(g_file_set_contents(path, (const char *)captures, sizeof(captures),
                               NULL) &&
@@ -4765,7 +4871,7 @@ static void test_replay_cache_neutral_and_eligibility(void)
                   BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, true) &&
               manager.retained_mutations == 1,
           "an eligible CWE patch-zero capture becomes a representative");
-    CHECK(binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
+    CHECK(lookup_descriptor(&manager, 1, "c1p0", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH &&
               result.finding_stopped &&
@@ -4780,41 +4886,41 @@ static void test_replay_cache_neutral_and_eligibility(void)
     result.capture = NULL;
     /* A complete first hit alone still parses, but is not the admitted vector. */
     CHECK(truncate(representative_path, sizeof(captures[0])) == 0 &&
-              !binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
-              !binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result),
+              !lookup_descriptor(&manager, 1, "c1p0", &result) &&
+              !lookup_descriptor(&manager, 1, "c3Ac1p0c2p1q1", &result),
           "loss of a whole record invalidates exact and vector replay");
     CHECK(g_file_set_contents(representative_path, (const char *)captures,
                               sizeof(captures), NULL),
           "restore the complete generation capture");
-    CHECK(binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
+    CHECK(lookup_descriptor(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH,
           "composite complete-vector parity reuses the real neutral outcome");
     g_free(result.capture);
     result.capture = NULL;
-    CHECK(binradar_replay_lookup(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
+    CHECK(lookup_descriptor(&manager, 1, "c3Ac1p0c2p1q1", &result) &&
               result.selected == 0 && g_strcmp0(result.descriptor, "p0") == 0 &&
               g_strcmp0(result.capture, representative_path) == 0 &&
               g_strcmp0(result.reuse, "exact-descriptor") == 0,
           "composite exact hit retains original representative identity");
     g_free(result.capture);
     result.capture = NULL;
-    CHECK(!binradar_replay_lookup(&manager, 1, "c3Oc1p0c2p2q8", &result),
+    CHECK(!lookup_descriptor(&manager, 1, "c3Oc1p0c2p2q8", &result),
           "composite visited trap prevents resident outcome reuse");
-    CHECK(!binradar_replay_lookup(&manager, 2, "c3Ac1p0c2p1q1", &result),
+    CHECK(!lookup_descriptor(&manager, 2, "c3Ac1p0c2p1q1", &result),
           "composite exact cache remains scoped to retained mutation");
     manager.poc_fault_valid = false;
-    CHECK(!binradar_replay_lookup(&manager, 1, "c1p0", &result) &&
-              !binradar_replay_lookup(&manager, 1, "c2p1q1", &result),
+    CHECK(!lookup_descriptor(&manager, 1, "c1p0", &result) &&
+              !lookup_descriptor(&manager, 1, "c2p1q1", &result),
           "an unavailable oracle refuses exact and vector classification");
     manager.poc_fault_valid = true;
-    CHECK(!binradar_replay_lookup(&manager, 1, "c2p2q8", &result),
+    CHECK(!lookup_descriptor(&manager, 1, "c2p2q8", &result),
           "a trapping CWE candidate cannot reuse the neutral outcome");
     /* Use an uncached descriptor to make the second record decisive. */
     captures[1].regs[1] = 150;
     CHECK(g_file_set_contents(representative_path, (const char *)captures, sizeof(captures),
                               NULL) &&
-              !binradar_replay_lookup(&manager, 1, "c2p1q1", &result),
+              !lookup_descriptor(&manager, 1, "c2p1q1", &result),
           "matching the first branch does not hide a later vector mismatch");
     binradar_replay_release(&manager);
     for (unsigned i = 0; i < BINRADAR_REPLAY_SLOT_COUNT; i++) {
@@ -5741,7 +5847,7 @@ static void test_binradar_window_keeps_snapshot_budget(void)
     binradar_manager = &manager;
     binradar_query_window_file = path;
     binradar_query_window_dumped = 0;
-    snapshot_dump_query_window(queries + 4, expressions + 5);
+    snapshot_dump_query_window(1, 4);
     int status = 0;
     pid_t pid = fork();
     if (pid == 0) {
@@ -5755,9 +5861,21 @@ static void test_binradar_window_keeps_snapshot_budget(void)
           "later BINRADAR child inherits independent allocation cursors");
     binradar_manager = NULL;
     binradar_query_window_dumped = 0;
-    snapshot_dump_query_window(queries + 4, expressions + 5);
+    int64_t saved_start = snapshot_mutation_query_start;
+    snapshot_mutation_query_start = 1;
+    SnapshotExitInfo info = {.valid = 1, .query_cursor = 4, .expr_cursor = 5};
+    snapshot_directed_collection_handoff(&info);
+    snapshot_mutation_query_start = saved_start;
     CHECK(next_query == queries + 4 && next_free_expr == expressions + 5,
           "DIRECTED still adopts the retained child prefix");
+    SnapshotExitInfo finding_stop = {
+        .valid = 1, .crashed = 1, .finding_stopped = 1, .exit_code = 0,
+    };
+    CHECK(snapshot_child_exit_usable(&finding_stop, 0, false),
+          "DIRECTED accepts a finding-stop exit without an invented signal");
+    finding_stop.finding_stopped = 0;
+    CHECK(!snapshot_child_exit_usable(&finding_stop, 0, false),
+          "DIRECTED still rejects a crashed exit lacking signal or finding stop");
     binradar_manager = saved_manager;
     binradar_query_window_file = saved_window;
     binradar_query_window_dumped = saved_dumped;
@@ -6948,6 +7066,14 @@ int main(int argc, char **argv)
     /* Back the guest addresses used by the record-level groups so
      * g2h() dereferences and pointer-target validation resolve. */
     setup_guest_memory();
+
+    if (argc == 2 && strcmp(argv[1], "--replay-cache") == 0) {
+        test_logical_predicate_native();
+        test_observation_predicate_native();
+        test_replay_predicate_trap_admission();
+        test_replay_cache_neutral_and_eligibility();
+        goto cleanup;
+    }
 
     if (argc == 2 && strcmp(argv[1], "--finding-stop") == 0) {
         test_raw_first_real_regions();

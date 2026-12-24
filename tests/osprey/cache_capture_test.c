@@ -21,9 +21,18 @@ int main(int argc, char **argv)
     manager.observation_count = strtoul(argv[5], NULL, 10);
     manager.observation_crc32 = strtoul(argv[6], NULL, 10);
     if (!binradar_replay_load_capture(&manager, argv[1], 0) ||
-        !binradar_replay_check_capture(&manager, 0)) return 1;
+        !binradar_replay_check_neutral_capture(&manager)) return 1;
     GArray *vector = NULL;
-    if (!binradar_replay_evaluate(&manager, 0, argv[7], 2, false, &vector)) return 1;
+    bool neutral = strcmp(argv[7], "p0") == 0;
+    if ((!neutral && !binradar_replay_parse(&manager, 1, argv[7])) ||
+        !binradar_cache_vector(&manager, 0, neutral ? 0 : 1, &vector) ||
+        vector->len == 0) return 1;
+    for (guint i = 0; i < vector->len; i++) {
+        if (g_array_index(vector, int, i) == 2) {
+            g_array_free(vector, TRUE);
+            return 1;
+        }
+    }
     for (guint i = 0; i < vector->len; i++)
         fprintf(stderr, "%d", g_array_index(vector, int, i));
     fputc('\n', stderr);
@@ -35,7 +44,7 @@ int main(int argc, char **argv)
     guint length = manager.cache_bytes->len;
     char *digest = binradar_replay_digest(&manager);
     if (!binradar_replay_load_capture(&manager, path, length) ||
-        !binradar_replay_check_capture(&manager, 0)) return 1;
+        !binradar_replay_check_neutral_capture(&manager)) return 1;
     char *reloaded = binradar_replay_digest(&manager);
     if (strcmp(digest, reloaded)) return 1;
     /* Emit dense v3 to compare every logical slot/register/observation in Python. */

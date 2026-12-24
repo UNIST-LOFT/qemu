@@ -825,32 +825,26 @@ static void snapshot_load_binradar_env(void) {
               binradar_memcheck_enabled);
 }
 
-static void snapshot_dump_query_window(Query* q, Expr *e) {
+static void snapshot_dump_query_window(int64_t start, int64_t end)
+{
     snapshot_load_binradar_env();
-    if (binradar_query_window_dumped || binradar_query_window_file == NULL) {
-        return;
-    }
-    if (q == NULL || e == NULL) {
-        return;
-    }
+    if (binradar_query_window_dumped || binradar_query_window_file == NULL) return;
 
-    int64_t start_index = GET_QUERY_IDX(next_query);
-    int64_t end_index = GET_QUERY_IDX(q);
-    /* Only DIRECTED adopts the child prefix. BINRADAR's later forks must
-     * retain the original snapshot allocation budget. */
-    if (!snapshot_is_binradar()) {
-        next_query = q;
-        next_free_expr = e;
-    }
-
-    FILE *fp = fopen(binradar_query_window_file, "a");
+    /* Convert raw half-open cursors to zero-based query ordinals, excluding
+     * the handshake slot. The on-disk end remains inclusive; an empty suffix
+     * has end == start - 1. The solver starts only after the summary. */
+    FILE *fp = fopen(binradar_query_window_file, "w");
     if (fp == NULL) {
-        fprintf(stderr, "Failed to open binradar query window file: %s\n", binradar_query_window_file);
-        return;
+        perror("opening query window");
+        exit_with_status(1);
     }
-
-    fprintf(fp, "[query-window] [start %ld] [end %ld]\n", start_index, end_index - 1);
-    fclose(fp);
+    bool written = fprintf(fp, "[query-window] [start %lld] [end %lld]\n",
+                           (long long)start - 1, (long long)end - 2) >= 0;
+    if (fclose(fp) != 0) written = false;
+    if (!written) {
+        log_msg("[snapshot] [query-window] [error publication]\n");
+        exit_with_status(1);
+    }
     binradar_query_window_dumped = 1;
 }
 
@@ -949,14 +943,19 @@ static void log_msg_init(void) {
     }
 }
 
-void trace_mem(const char* fmt, ...) {
+bool snapshot_mem_trace_enabled(void)
+{
     trace_mem_init();
-    if (!use_trace)
-        return;
-    if (mutation_analysis_started) {
-        /* Analysis stays complete after the owned manager is destroyed. */
-        return;
-    }
+    return use_trace && !mutation_analysis_started;
+}
+
+bool snapshot_shadow_copy_observation_enabled(void)
+{
+    return forkserver_installed && shared_trace_data != NULL;
+}
+
+void trace_mem(const char* fmt, ...) {
+    if (!snapshot_mem_trace_enabled()) return;
     va_list ap;
     char buf[4096];
     va_start(ap, fmt);
@@ -1131,6 +1130,21 @@ static void snapshot_exit_info_capture(SnapshotExitInfo *info, CPUArchState *env
     info->guest_last_translation_block = last_translation_block;
 }
 
+static bool snapshot_child_exit_usable(const SnapshotExitInfo *info,
+                                       uint32_t status, bool binradar_mode)
+{
+    if (info == NULL || !__atomic_load_n(&info->valid, __ATOMIC_ACQUIRE))
+        return false;
+    if (binradar_mode) return !info->crashed || info->fault_reference_valid;
+
+    /* DIRECTED collects traces, not patch verdicts. Guest signals and
+     * finding stops use an ordinary host exit; a missing or superseded
+     * record must never pass. */
+    return WIFEXITED(status) &&
+        WEXITSTATUS(status) == (info->exit_code & 255) &&
+        (!info->crashed || info->target_signal > 0 || info->finding_stopped);
+}
+
 static int64_t snapshot_query_cursor_index(const SnapshotExitInfo *info) {
     return info != NULL ? info->query_cursor : -1;
 }
@@ -1148,6 +1162,24 @@ static bool snapshot_query_cursor_valid(int64_t cursor) {
 
 static bool snapshot_expr_cursor_valid(int64_t cursor) {
     return cursor >= 0 && (uint64_t)cursor <= (uint64_t)EXPR_POOL_CAPACITY;
+}
+
+static void snapshot_directed_collection_handoff(const SnapshotExitInfo *info)
+{
+    int64_t end = snapshot_query_cursor_index(info);
+    int64_t expr = snapshot_expr_cursor_index(info);
+    if (query_queue == NULL || pool == NULL ||
+        snapshot_mutation_query_start < 1 ||
+        end < snapshot_mutation_query_start || end >= EXPR_QUERY_CAPACITY ||
+        !snapshot_expr_cursor_valid(expr)) {
+        log_msg("[snapshot] [query-window] [error invalid-cursors]\n");
+        exit_with_status(1);
+    }
+    /* Preserve exactly the committed child arena, including capacity and
+     * empty suffixes, without initializing BINRADAR mutation analysis. */
+    next_query = query_queue + end;
+    next_free_expr = pool + expr;
+    snapshot_dump_query_window(snapshot_mutation_query_start, end);
 }
 
 typedef struct SnapshotCollectionStatus {
@@ -1235,6 +1267,16 @@ QEMU_NORETURN void snapshot_stop_collection(SymbolicCollectionStopReason reason)
         log_msg("[snapshot] [collection-stop] [error invalid-reason]\n");
         exit_with_status(1);
         abort();
+    }
+    /* No snapshot parent will publish a suffix on a pre-entry cutoff. The
+     * solver must see the missing-window fallback even in a reused run dir. */
+    if (!forkserver_installed) {
+        snapshot_load_binradar_env();
+        if (binradar_forkserver_enable && binradar_query_window_file &&
+            unlink(binradar_query_window_file) != 0 && errno != ENOENT) {
+            perror("clearing stale query window");
+            exit_with_status(1);
+        }
     }
     SnapshotExitInfo *info = snapshot_exit_info_ptr();
     if (info != NULL) {
@@ -4329,29 +4371,13 @@ static SnapshotMutationPlan *snapshot_mutation_new(
 }
 
 /* Modify guest program's state based on mod_manager. */
-static void mod_manager_init(SnapshotExitInfo *exit_info)
+static void mod_manager_init(void)
 {
     if (mod_manager == NULL && !mutation_analysis_started) {
         mod_manager = g_new0(ModificationManager, 1);
         mod_manager->modifications = g_queue_new();
         mod_manager->current = NULL;
         mutation_analysis_started = true;
-        /* Directed-mode query-window preservation is the only consumer that
-         * needs pool pointers.  Reconstruct them from the child's scalar
-         * cursors after validating both indexes; an unusable cursor drops the
-         * window request instead of publishing a partially valid range. */
-        int64_t query_cursor = snapshot_query_cursor_index(exit_info);
-        int64_t expr_cursor = snapshot_expr_cursor_index(exit_info);
-        if (query_queue != NULL && pool != NULL &&
-            snapshot_query_cursor_valid(query_cursor) &&
-            snapshot_expr_cursor_valid(expr_cursor)) {
-            snapshot_dump_query_window(query_queue + query_cursor,
-                                       pool + expr_cursor);
-        } else if (binradar_query_window_file != NULL) {
-            log_msg("[snapshot] [query-window] [skip] [query-cursor %lld] "
-                    "[expr-cursor %lld]\n", (long long)query_cursor,
-                    (long long)expr_cursor);
-        }
     }
 }
 
@@ -5701,7 +5727,7 @@ static int analyze_collected_data(const ArgumentInfo *arg_info,
      * current immutable plan; they never revisit the child-writable arrays. */
     if (!mutation_analysis_started) {
         SnapshotMutationBaseline *baseline;
-        mod_manager_init(exit_info);
+        mod_manager_init();
         original_exit_info = *exit_info;
         baseline = snapshot_mutation_baseline_build(
             &observations, arg_info, num_arg_regs);
@@ -6089,11 +6115,15 @@ static bool snapshot_replay_restore_inputs(void)
 
 static SnapshotReplayPlan *snapshot_replay_plan(uint32_t mutation)
 {
-    if (snapshot_replay_plans == NULL) return NULL;
-    for (guint i = 0; i < snapshot_replay_plans->len; i++) {
+    /* Retention follows attempt order; discarded attempts leave gaps. */
+    guint lo = 0, hi = snapshot_replay_plans ? snapshot_replay_plans->len : 0;
+    while (lo < hi) {
+        guint mid = lo + (hi - lo) / 2;
         SnapshotReplayPlan *plan = &g_array_index(snapshot_replay_plans,
-                                                  SnapshotReplayPlan, i);
+                                                  SnapshotReplayPlan, mid);
         if (plan->mutation == mutation) return plan;
+        if (plan->mutation < mutation) lo = mid + 1;
+        else hi = mid;
     }
     return NULL;
 }
@@ -6110,8 +6140,13 @@ static bool snapshot_replay_retain_plan(uint32_t mutation,
     SnapshotMutationPlan *copy;
     SnapshotReplayPlan retained = {.mutation = mutation};
     if (snapshot_replay_plans == NULL || plan == NULL || plan->mods == NULL ||
-        plan->num_mods == 0 || snapshot_replay_plan(mutation) != NULL) {
+        plan->num_mods == 0) {
         return true;
+    }
+    guint count = snapshot_replay_plans->len;
+    if (count && mutation <= g_array_index(snapshot_replay_plans,
+                                           SnapshotReplayPlan, count - 1).mutation) {
+        return snapshot_replay_plan(mutation) != NULL;
     }
     /* The representative capture is the only record of the executed
      * pre-branch state.  Without it the plan cannot be replayed from this
@@ -6359,7 +6394,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             BINRADAR_REPLAY_OUTCOME_IGNORED, failure, NULL);
         return false;
     }
-    if (binradar_replay_lookup(manager, mutation, descriptor, &result)) {
+    if (binradar_replay_lookup(manager, mutation, &result)) {
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_CACHE, result.outcome,
             BINRADAR_REPLAY_REASON_NONE, &result);
@@ -6559,11 +6594,12 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
     }
     afl_forksrv_pid = getpid();
     if (!binradar_forkserver_handshake(&driver)) {
-        log_msg("[snapshot] [forkserver] [error] protocol-v5 handshake\n");
+        log_msg("[snapshot] [forkserver] [error] protocol-%s handshake\n",
+                driver.replay_mode ? "replay" : "v6");
         exit_with_status(1);
     }
     log_msg("[forkserver] [start] [protocol %s]\n",
-            driver.replay_mode ? "replay" : "5");
+            driver.replay_mode ? "replay" : "6");
 
     while (driver.replay_mode || !generation_finished) {
         if (driver.replay_mode) {
@@ -6798,19 +6834,19 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 symbolic_advisor_child_uses++;
             }
 
-            if (binradar_mode && snapshot_host_failure(wait_rc, child_status)) {
+            if (snapshot_host_failure(wait_rc, child_status)) {
                 host_signal = WTERMSIG(child_status);
             }
             SnapshotExitInfo *exit_info = snapshot_exit_info_ptr();
             bool exit_valid = exit_info != NULL &&
                 __atomic_load_n(&exit_info->valid, __ATOMIC_ACQUIRE) != 0;
-            if (!binradar_mode && exit_valid &&
+            if (!binradar_mode && wait_rc == 0 && exit_valid &&
                 exit_info->collection_stop_reason !=
                     SYMBOLIC_COLLECTION_COMPLETE) {
                 int64_t query_cursor = exit_info->query_cursor;
                 int64_t expr_cursor = exit_info->expr_cursor;
                 uint32_t reason = exit_info->collection_stop_reason;
-                if (wait_rc != 0 || !WIFEXITED(child_status) ||
+                if (!WIFEXITED(child_status) ||
                     WEXITSTATUS(child_status) != 0 ||
                     (reason != SYMBOLIC_COLLECTION_QUERY_CAPACITY &&
                      reason != SYMBOLIC_COLLECTION_EXPR_CAPACITY) ||
@@ -6831,8 +6867,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 /* Preserve the child's committed terminal and pool high water
                  * even without a query-window file (notably DIRECTED mode).
                  * Never initialize mutation analysis from this partial run. */
-                next_query = query_queue + query_cursor;
-                next_free_expr = pool + expr_cursor;
+                snapshot_directed_collection_handoff(exit_info);
                 attempt_result = BINRADAR_FORKSERVER_ATTEMPT_CAPACITY;
                 attempt_discarded = true;
                 log_msg("[binradar] [attempt-discarded] [iter %u] "
@@ -6874,14 +6909,14 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                             __ATOMIC_ACQUIRE);
                 }
             }
-            bool exit_unusable = exit_info == NULL || !exit_info->valid ||
-                (exit_info->crashed && !exit_info->fault_reference_valid);
+            bool exit_unusable = !snapshot_child_exit_usable(
+                exit_info, child_status, binradar_mode);
             if (binradar_mode) {
                 snapshot_collection_status_observe(
                     &collection_status, exit_info,
                     wait_rc == 0 && !exit_unusable);
             }
-            if (binradar_mode && (wait_rc > 0 || exit_unusable)) {
+            if (wait_rc > 0 || exit_unusable) {
                 if (wait_rc > 0) {
                     /* Salvage preserves deferred-finding diagnostics, not a
                      * naturally completed observation.  Every deadline kill
@@ -7019,7 +7054,13 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 }
             }
 
-            if (!binradar_mode || attempt == 1) break;
+            if (!binradar_mode) {
+                /* Raw cursors delimit the post-entry suffix, including an
+                 * empty suffix. A guest signal can leave collection unknown. */
+                snapshot_directed_collection_handoff(exit_info);
+                break;
+            }
+            if (attempt == 1) break;
             /* A mutation attempt whose patch-0 sub-run never reached the
              * patch site has no usable baseline: it is an ordinary mutation
              * miss, discarded without fabricating an empty branch vector. */
@@ -7146,7 +7187,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
         BinradarForkserverStopReason stop_reason =
             binradar_forkserver_stop_reason(
                 &driver, attempt_result, attempt_discarded, deadline_kill,
-                host_signal, binradar_mode && attempt == 1, remaining_plans);
+                host_signal, attempt == 1, remaining_plans);
         /* Only a committed artifact baseline establishes the immutable
          * oracle. Do not override discarded baselines or engine failures.
          * Keep the actual queue size and stay at the FINISH boundary. */
@@ -7158,7 +7199,10 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 stop_reason = BINRADAR_FORKSERVER_STOP_UNSUPPORTED_BOUNDARY;
             }
         }
-        if (binradar_mode) {
+        /* A failed DIRECTED child may have written its sidecar before
+         * termination. Invalidate it, retaining only real capacity cutoffs. */
+        if (binradar_mode || (attempt_discarded &&
+                attempt_result != BINRADAR_FORKSERVER_ATTEMPT_CAPACITY)) {
             snapshot_collection_status_publish(&collection_status);
         }
         if (!binradar_forkserver_send_summary(

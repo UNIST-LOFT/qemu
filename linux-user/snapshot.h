@@ -13,6 +13,8 @@
 
 #include "../tcg/symbolic/symbolic-struct.h"
 
+bool snapshot_mem_trace_enabled(void);
+bool snapshot_shadow_copy_observation_enabled(void);
 void trace_mem(const char* fmt, ...);
 void log_msg(const char *fmt, ...);
 

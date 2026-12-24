@@ -17,6 +17,13 @@ extern void qemu_syscall_helper(uintptr_t syscall_no, uintptr_t syscall_arg0,
                                 uintptr_t syscall_arg3, uintptr_t syscall_arg4,
                                 uintptr_t syscall_arg5, uintptr_t syscall_arg6,
                                 uintptr_t ret_val);
+struct iovec;
+/* Destinations and lengths must be the locked pre-syscall vector. Only the
+ * positive returned prefix is changed; positional reads preserve shared fd
+ * offsets. Validate every input span before allocating any expressions. */
+void symbolic_readv_result(int fd, const struct iovec *vec,
+                           const target_ulong *guest_bases, size_t count,
+                           intptr_t result, bool positional, int64_t offset);
 void symbolic_clear_mem(uintptr_t addr, uintptr_t size);
 void load_image(char* name, uintptr_t addr);
 extern int is_symbolic_model(uintptr_t pc, CPUArchState *cpu);
