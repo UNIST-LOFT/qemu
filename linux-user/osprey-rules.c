@@ -6,18 +6,17 @@
  * stage delivers the abstract predicates and rule-instance factors the
  * inference stage solves; nothing here computes marginals.
  *
- * Rule semantics follow the corrected reference
- * (agent-docs/info/OSPREY_TYPE_INFERENCE/OSPREY_IMPLEMENTATION.md §4-§7):
+ * Rule semantics:
  *  - R01-R09 deterministic aggregations over committed facts;
  *  - R10-R12 hint instances (DataFlow / UnifiedAccess / PointsTo);
  *  - CD04 closure extends HomoSegment candidates from hints;
- *  - factor convention (§7.1): compile A--p-->B as one factor that
+ *  - factor convention: compile A--p-->B as one factor that
  *    penalizes only the violated assignment by 1-p; split X<->Y into
  *    two directional factors; split multi-head consequents per head;
- *    p_k = min(1, distinct_sample_paths / total_sampled_paths) (§7.2);
+ *    p_k = min(1, distinct_sample_paths / total_sampled_paths);
  *    p_s = p_up; hint-instance counts remain diagnostics only.
  *
- * Candidate discipline (§9):
+ * Candidate discipline:
  *  - addresses only from observed chunks, BaseAddr bases, region bases,
  *    heap bases, or rule endpoints;
  *  - arrays only from CB01-CB05 or canonical intervals, half-open hi,
@@ -64,7 +63,7 @@ static bool chunk_equal(const OspreyChunk *a, const OspreyChunk *b) {
     return address_equal(&a->address, &b->address) && a->size == b->size;
 }
 
-/* p_k per §7.2: distinct supporting samples over total sampled paths. */
+/* p_k: distinct supporting samples over total sampled paths. */
 static bool support_ratio(OspreyContext *ctx, uint32_t sample_support,
                           double *out)
 {

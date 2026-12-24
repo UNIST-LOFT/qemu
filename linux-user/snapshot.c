@@ -1425,8 +1425,7 @@ static void snapshot_record_guest_crash_with_reference(
 
 void snapshot_record_guest_normal_exit(CPUArchState *cpu_env, int exit_code, const char *reason) {
     /* Deferred provenance finding: finalize as a synthetic crash unless a
-     * real crash already won the exit-info slot (deterministic precedence,
-     * FIX_TRACER.md §8 / test 21). */
+     * real crash already won the exit-info slot. */
 	if (provenance_finalize_fault(cpu_env)) {
 		ProvPublishedFinding fault;
 		if (!provenance_snapshot_pending_finding(&fault)) {
@@ -3533,7 +3532,7 @@ void snapshot_syscall(CPUArchState *env, uintptr_t syscall_no,
             }
             snapshot_write_access(&mem_access);
             /* Provenance: kernel wrote into the buffer — stale shadow
-             * entries must not be reloaded (FIX_TRACER.md test 18). */
+             * entries must not be reloaded. */
             sem_mem_overwrite(env, syscall_arg1, ret_val, SEM_OP_SYSCALL);
         }
         break;

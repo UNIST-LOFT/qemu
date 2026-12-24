@@ -3,8 +3,7 @@
  * Regression for the binradar-phase tracer abort where an OSPREY/memcheck
  * semantic-event helper call is emitted between a guest `movss xmm, ea`
  * load and its XMM register store, breaking the symbolic engine's
- * load/store pairing (see
- * problem/TRACER_XMM_STORE_ABORT_OSPREY_SEM_EVENTS.md).
+ * load/store pairing.
  *
  * The constructor runs BEFORE main, i.e. before the forkserver entrypoint
  * TB, and performs an explicit `movss` memory -> XMM -> memory round trip

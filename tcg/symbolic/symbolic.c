@@ -7222,7 +7222,7 @@ void memcheck_instrument_tb(TranslationBlock *tb, TCGContext *tcg_ctx,
  * and the adjacency test no longer sees the load.  The store then hits the
  * "unmodeled XMM store" abort path and the tracer dies during translation,
  * before the forkserver handshake (symptom: `EOF while reading from
- * forkserver`).  See problem/TRACER_XMM_STORE_ABORT_OSPREY_SEM_EVENTS.md.
+ * forkserver`).
  *
  * The matcher below finds the pair by *dataflow* within the current guest
  * instruction: it searches the TCG stream for the op that produces (or

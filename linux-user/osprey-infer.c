@@ -6,7 +6,6 @@
  * exact factor ownership, and running-intersection validation. Stage 4.3
  * adds the atomic exact numerical pass; Stage 5 owns complete-graph BP,
  * message migration, and belief-driven secondary closure.
- * See agent-docs/info/OSPREY_TYPE_INFERENCE/STAGE5.5.md.
  *
  * Generic factor potentials are owned by osprey-graph.c.
  */

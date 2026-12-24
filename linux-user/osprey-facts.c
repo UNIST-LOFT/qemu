@@ -6,7 +6,7 @@
  * records into the shared run.  Parent side: osprey_parent_merge_sample
  * merges a completed sample into the committed context tables.
  *
- * Collection contract (OSPREY_IMPLEMENTATION_PLAN.md §8):
+ * Collection contract:
  *  - hooks commit only after the guest access succeeds;
  *  - sample_support increments at most once per committed sample;
  *  - dynamic_count retains R07's frequency information but is never
@@ -1487,8 +1487,7 @@ void osprey_on_rsp_update(CPUArchState *env, target_ulong new_sp,
 
 /* The origin shadow tracks address-origin and value-origin tags for
  * architectural GPRs plus a sparse aligned native-width memory shadow.
- * Transfer rules are deliberately conservative (see
- * OSPREY_IMPLEMENTATION_PLAN.md §8.3): full-width mov, lea with checked
+ * Transfer is limited to full-width mov, lea with checked
  * constant offset, and aligned spill/reload with matching bytes.
  * Every other register write invalidates. */
 

@@ -4,8 +4,7 @@
  * This is symbolic *value synthesis*, not a solver.  It runs once in the
  * forkserver parent after the baseline patch-0 child exits, borrows the frozen
  * expression and query pools for the duration of the call, and owns nothing
- * afterwards.  See
- * agent-docs/done/plans/BINRADAR_IN_PROCESS_SYMBOLIC_MUTATION_PLAN.md.
+ * afterwards.
  *
  * Pipeline:
  *  1. select eligible retained primitive reads in canonical baseline order;

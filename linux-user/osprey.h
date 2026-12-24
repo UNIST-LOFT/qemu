@@ -4,13 +4,10 @@
 /*
  * OSPREY in-process structural type analysis for the binradar tracer.
  *
- * This is a C reimplementation of the corrected OSPREY reference
- * (agent-docs/info/OSPREY_TYPE_INFERENCE/OSPREY_IMPLEMENTATION.md),
- * replacing the external Python analyzer (fuzzolic/analyze_type.py) with
- * fact collection inside the tracer, deterministic closure, factor-graph
- * inference, and consistent decoding.
+ * The tracer collects facts, computes deterministic closure, runs
+ * factor-graph inference and decodes consistent types.
  *
- * Ownership model (see OSPREY_IMPLEMENTATION_PLAN.md §6):
+ * Ownership model:
  *  - The forkserver parent owns the OspreyContext, committed facts, graph
  *    state, and OspreyModel.
  *  - Each baseline child writes only fixed-layout fact/support records
