@@ -6392,7 +6392,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     trace_mem_flush();
     log_msg_flush();
     if (!snapshot_brobs_drain()) {
-        manager->cache_capture_overflow = true;
+        manager->capture_status = BRCACHE_CAPTURE_INVALID;
         __atomic_store_n(snapshot_replay_external, 1u, __ATOMIC_RELEASE);
     }
     pid_t child = fork();
@@ -6747,7 +6747,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
             }
             if (!snapshot_brobs_drain()) {
                 replay_reusable = false;
-                if (binradar_manager) binradar_manager->cache_capture_overflow = true;
+                if (binradar_manager) binradar_manager->capture_status = BRCACHE_CAPTURE_INVALID;
             }
             pid_t child_pid = fork();
             if (child_pid < 0) exit_with_status(4);
@@ -6774,7 +6774,7 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 report_shared_prov_finding, NULL);
             if (!snapshot_brobs_drain()) {
                 replay_reusable = false;
-                if (binradar_manager) binradar_manager->cache_capture_overflow = true;
+                if (binradar_manager) binradar_manager->capture_status = BRCACHE_CAPTURE_INVALID;
             }
             if (driver.replay_mode) {
                 snapshot_replay_active = false;
@@ -6940,18 +6940,25 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 PatchedResult *observed = binradar_cache_result(
                     binradar_manager, selected_patch);
                 GArray *selected_vector = NULL;
-                bool selected_valid =
-                    !binradar_manager->cache_capture_overflow &&
-                    binradar_cache_vector(binradar_manager, selected_patch,
-                                          selected_patch,
-                                          &selected_vector) &&
-                    binradar_cache_observed_matches(observed->br_taken,
-                                                     selected_vector);
-                if (!selected_valid) {
-                    if (selected_vector != NULL) {
-                        g_array_free(selected_vector, TRUE);
-                    }
+                BinradarCaptureStatus capture = binradar_cache_selected_vector(
+                    binradar_manager, selected_patch, observed->br_taken,
+                    &selected_vector);
+                if (capture != BRCACHE_CAPTURE_OK) {
                     if (binradar_manager->feedback_dir != NULL) {
+                        /* A size limit is local to this mutation. Roll back all
+                         * representatives through the common discard owner. */
+                        if (attempt > 1 && (capture == BRCACHE_CAPTURE_TRUNCATED ||
+                                            capture == BRCACHE_CAPTURE_OVERFLOW)) {
+                            attempt_result = BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT;
+                            attempt_discarded = true;
+                            log_msg("[binradar] [attempt-discarded] [iter %u] "
+                                    "[reason %s] [patch %u] [bytes %u] [hits %u]\n",
+                                    attempt, capture == BRCACHE_CAPTURE_TRUNCATED
+                                        ? "capture-truncated" : "capture-overflow",
+                                    selected_patch, binradar_manager->cache_bytes->len,
+                                    observed->br_taken ? observed->br_taken->len : 0);
+                            break;
+                        }
                         log_msg("[binradar] [feedback] [error snapshot] "
                                 "[iter %u] [patch %u]\n",
                                 attempt, selected_patch);

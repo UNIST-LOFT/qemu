@@ -41,7 +41,8 @@ int main(int argc, char **argv)
     /* Emit dense v3 to compare every logical slot/register/observation in Python. */
     for (size_t offset = 0; offset < manager.cache_bytes->len;) {
         BinradarDecodedSnapshot record;
-        if (!binradar_snapshot_decode(&manager, offset, 0, &record)) return 1;
+        if (binradar_snapshot_decode(&manager, offset, 0, &record) != BRCACHE_CAPTURE_OK)
+            return 1;
         record.header.version = 3;
         fwrite(&record.header, 1, sizeof(record.header), stdout);
         if (manager.cache_family == BRCACHE_FAMILY_CWE805)

@@ -3201,10 +3201,10 @@ static void test_patch_zero_feedback_retention(void)
               ftello(manager.evidence_file) == baseline_end,
           "retained capture cannot commit when its directory disappeared");
     CHECK(g_mkdir(directory, 0700) == 0, "restore the private destination");
-    manager.cache_capture_overflow = true;
+    manager.capture_status = BRCACHE_CAPTURE_OVERFLOW;
     CHECK(!binradar_cache_feedback_write(&manager, iteration, 0, branches, NULL),
           "overflow rejects even a valid-looking prefix");
-    manager.cache_capture_overflow = false;
+    manager.capture_status = BRCACHE_CAPTURE_OK;
     char *snapshot = g_build_filename(
         directory, "iteration-00000002-patch-00000000.brch", NULL);
     char *sidecar = g_build_filename(
@@ -4062,6 +4062,97 @@ static void test_feedback_rejects_malformed_brch(void)
     g_byte_array_free(manager.cache_bytes, TRUE);
 }
 
+static void test_capture_limits(void)
+{
+    BinradarManager manager = {
+        .cache_family = BRCACHE_FAMILY_CWE805, .cache_stack_size = 912,
+        .observation_count = 5, .observation_crc32 = 19,
+        .cache_bytes = g_byte_array_new(),
+    };
+    BinradarSnapshotHeader marker = {
+        .magic = BRCACHE_SNAPSHOT_MAGIC, .version = BRCACHE_SNAPSHOT_VERSION,
+        .flags = BRCACHE_FLAG_CWE805 | BRCACHE_FLAG_HAS_OBS | BRCACHE_FLAG_TRUNCATED,
+        .obs_count = 5, .obs_plan_crc32 = 19,
+    };
+    GArray *observed = g_array_new(FALSE, TRUE, sizeof(int));
+    GArray *vector = NULL;
+    g_array_set_size(observed, 1);
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)&marker, sizeof(marker));
+    CHECK(binradar_cache_selected_vector(&manager, 0, observed, &vector) ==
+              BRCACHE_CAPTURE_TRUNCATED && vector == NULL,
+          "limit before the first hit is not an empty successful capture");
+    CHECK(!binradar_cache_vector(&manager, 0, 0, &vector) && vector == NULL,
+          "a limit marker never yields a reusable vector");
+
+    /* Packed v4: one sparse clamp, 16 registers, stack, padded status and values. */
+    BinradarSnapshotHeader header = marker;
+    header.flags &= ~BRCACHE_FLAG_TRUNCATED;
+    header.stack_size = manager.cache_stack_size;
+    uint8_t body[4 + 20 + 128 + 912 + 8 + 40] = { [0] = 1, [8] = 1, [16] = 2 };
+    g_byte_array_set_size(manager.cache_bytes, 0);
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)&header, sizeof(header));
+    g_byte_array_append(manager.cache_bytes, body, sizeof(body));
+    guint prefix = manager.cache_bytes->len;
+    g_array_set_size(observed, 3);
+    for (unsigned i = 0; i < 13; ++i) {
+        BinradarSnapshotHeader tail = marker;
+        g_byte_array_set_size(manager.cache_bytes, prefix);
+        g_array_index(observed, int, 0) = g_array_index(observed, int, 1) = 0;
+        switch (i) {
+        case 0: break;
+        case 1: tail.magic++; break;
+        case 2: tail.version = 2; break;
+        case 3: tail.patch_id++; break;
+        case 4: tail.stack_size = header.stack_size; break;
+        case 5: tail.flags |= BRCACHE_FLAG_INVALID; break;
+        case 6: tail.flags ^= BRCACHE_FLAG_CWE805; break;
+        case 7: tail.obs_count--; break;
+        case 8: tail.obs_plan_crc32++; break;
+        case 9: g_array_index(observed, int, 0) = 1; break;
+        case 10: g_array_index(observed, int, 1) = 1; break;
+        case 11: tail.branch = 3; break;
+        case 12: break; /* extra byte after the marker */
+        }
+        g_byte_array_append(manager.cache_bytes, (const uint8_t *)&tail, sizeof(tail));
+        if (i == 12) g_byte_array_append(manager.cache_bytes, body, 1);
+        CHECK(binradar_cache_selected_vector(&manager, 0, observed, &vector) ==
+                  (i == 0 ? BRCACHE_CAPTURE_TRUNCATED : BRCACHE_CAPTURE_INVALID) &&
+                  vector == NULL,
+              "only an exact terminal marker following a matching prefix is a limit");
+    }
+    /* A long text stream outlives the binary writer's 8 MiB budget. */
+    g_array_set_size(observed, 58112);
+    g_byte_array_set_size(manager.cache_bytes, prefix);
+    while (manager.cache_bytes->len + prefix <= 8u * 1024u * 1024u) {
+        g_byte_array_append(manager.cache_bytes, (const uint8_t *)&header, sizeof(header));
+        g_byte_array_append(manager.cache_bytes, body, sizeof(body));
+    }
+    g_byte_array_append(manager.cache_bytes, (const uint8_t *)&marker, sizeof(marker));
+    CHECK(binradar_cache_selected_vector(&manager, 0, observed, &vector) ==
+              BRCACHE_CAPTURE_TRUNCATED && vector == NULL,
+          "an oversized sparse capture with continuing text never returns a prefix");
+
+    int fds[2];
+    CHECK(pipe(fds) == 0, "create capture pipe");
+    CHECK(write(fds[1], body, 2) == 2, "queue over-limit bytes");
+    close(fds[1]);
+    manager.cache_fd_r = fds[0];
+    g_byte_array_set_size(manager.cache_bytes, BRCACHE_MAX_CAPTURE_BYTES - 1);
+    binradar_cache_drain_capture(&manager);
+    CHECK(binradar_cache_selected_vector(&manager, 0, observed, &vector) ==
+              BRCACHE_CAPTURE_OVERFLOW && vector == NULL,
+          "parent cap rejects the whole capture without parsing a prefix");
+    close(fds[0]);
+    binradar_cache_drain_capture(&manager);
+    CHECK(manager.capture_status == BRCACHE_CAPTURE_INVALID,
+          "a channel read error is not a recoverable byte limit");
+    binradar_cache_reset_child(&manager);
+    CHECK(manager.capture_status == BRCACHE_CAPTURE_OK && manager.cache_bytes->len == 0,
+          "next child starts with a fresh capture");
+    g_array_free(observed, TRUE);
+    g_byte_array_unref(manager.cache_bytes);
+}
+
 /* Mirror a real BRCH branch label, rather than only checking parser admission. */
 static bool predicate_branch_matches(BinradarManager *manager,
                                       const char *descriptor,
@@ -4428,7 +4519,7 @@ static void test_replay_predicate_trap_admission(void)
         manager.selector->iteration = 7;
         manager.selector->descriptor[0] = '/';
         manager.line_idx = 0;
-        manager.cache_capture_overflow = false;
+        manager.capture_status = BRCACHE_CAPTURE_OK;
         const char *descriptor = unsafe;
         BinradarSnapshotHeader header = captures[1].header;
         switch (failure) {
@@ -4443,7 +4534,7 @@ static void test_replay_predicate_trap_admission(void)
         case 7: descriptor = guarded; break;
         case 8: manager.selector->iteration = 8; break;
         case 9: manager.line_idx = 1; break;
-        case 10: manager.cache_capture_overflow = true; break;
+        case 10: manager.capture_status = BRCACHE_CAPTURE_OVERFLOW; break;
         case 11: manager.selector->descriptor[0] = '+'; break;
         }
         if (failure >= 1 && failure <= 5) {
@@ -4456,7 +4547,7 @@ static void test_replay_predicate_trap_admission(void)
               "partial/corrupt/unbound captures never establish a trap");
     }
     manager.line_idx = 0;
-    manager.cache_capture_overflow = false;
+    manager.capture_status = BRCACHE_CAPTURE_OK;
     CHECK(binradar_replay_descriptor(&manager, guarded) &&
               binradar_cache_publish_selector(&manager, 1, 7),
           "guard-before-danger is a separately executed complete descriptor");
@@ -6715,6 +6806,7 @@ int main(void)
     test_symbolic_feedback_matches_applied_plan();
     test_feedback_requires_representative_child();
     test_feedback_rejects_malformed_brch();
+    test_capture_limits();
     test_logical_predicate_native();
     test_observation_predicate_native();
     test_replay_predicate_trap_admission();

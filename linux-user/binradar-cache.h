@@ -45,6 +45,13 @@ typedef enum BinradarCacheFamily {
     BRCACHE_FAMILY_CWE805,
 } BinradarCacheFamily;
 
+typedef enum BinradarCaptureStatus {
+    BRCACHE_CAPTURE_OK = 0,
+    BRCACHE_CAPTURE_INVALID,
+    BRCACHE_CAPTURE_OVERFLOW,  /* parent byte limit */
+    BRCACHE_CAPTURE_TRUNCATED, /* terminal guest hit/byte limit marker */
+} BinradarCaptureStatus;
+
 typedef enum BinradarExprOp {
     BRCACHE_EXPR_LITERAL,
     BRCACHE_EXPR_VARIABLE,
@@ -157,7 +164,7 @@ typedef struct BinradarManager {
     char observation_sha256[65];
     int cache_fd_r;
     GByteArray *cache_bytes;
-    bool cache_capture_overflow;
+    BinradarCaptureStatus capture_status; /* transport only, reset per child */
     BinradarPatchSelector *selector;
     size_t selector_size;
     char *feedback_dir;
@@ -292,6 +299,10 @@ void binradar_cache_drain_capture(BinradarManager *manager);
 void binradar_cache_reset_child(BinradarManager *manager);
 bool binradar_cache_load_filter(BinradarManager *manager, const char *path);
 bool binradar_cache_load_manifest(BinradarManager *manager, const char *path);
+/* Only a complete, independently reproduced text vector is returned. */
+BinradarCaptureStatus binradar_cache_selected_vector(
+    BinradarManager *manager, uint32_t selected_patch,
+    const GArray *observed, GArray **vector_out);
 bool binradar_cache_vector(BinradarManager *manager,
                            uint32_t selected_patch,
                            uint32_t evaluated_patch, GArray **vector_out);

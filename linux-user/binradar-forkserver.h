@@ -69,7 +69,7 @@ typedef enum BinradarForkserverAttemptResult {
      * engine failure.  The attempt is discarded without fabricating an empty
      * branch vector. */
     BINRADAR_FORKSERVER_ATTEMPT_NO_OBSERVATION = 1,
-    /* A child ended without publishing a valid, complete exit record. */
+    /* A child ended without a usable exit or complete required capture. */
     BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT = 2,
     /* The child or aggregate attempt deadline killed the child. */
     BINRADAR_FORKSERVER_ATTEMPT_TIMEOUT = 3,

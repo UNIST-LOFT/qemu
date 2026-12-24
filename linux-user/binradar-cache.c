@@ -272,7 +272,7 @@ bool binradar_cache_feedback_write(
     PatchedResult *run = binradar_cache_result(manager, patch_id);
     if (run->patch_id != patch_id || run->representative != patch_id ||
         manager->cache_bytes == NULL || branches == NULL ||
-        manager->cache_capture_overflow ||
+        manager->capture_status != BRCACHE_CAPTURE_OK ||
         manager->cache_bytes->len > BRCACHE_MAX_CAPTURE_BYTES ||
         !binradar_feedback_prepare(manager)) {
         binradar_cache_feedback_drop(manager);
@@ -752,7 +752,7 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager,
     int cur_iter = binradar_cache_iteration(manager, -1);
     if (manager->replay_mode &&
         (row == NULL || strcmp(sbsv_row_schema_name(row), "patch") != 0)) {
-        manager->cache_capture_overflow = true;
+        manager->capture_status = BRCACHE_CAPTURE_INVALID;
     }
     if (row != NULL) {
         if (strcmp(sbsv_row_schema_name(row), "patch") == 0) {
@@ -763,7 +763,7 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager,
             if (manager->replay_mode &&
                 (iter != cur_iter || manager->selector == NULL ||
                  patch_id != manager->selector->patch_id || br < 0 || br > 2)) {
-                manager->cache_capture_overflow = true;
+                manager->capture_status = BRCACHE_CAPTURE_INVALID;
                 sbsv_row_free(row);
                 return;
             }
@@ -796,7 +796,7 @@ static void binradar_manager_handle_patch_bytes(BinradarManager *manager,
         char c = buf[i];
 
         if (manager->line_idx + 1 >= sizeof(manager->line_buf)) {
-            if (manager->replay_mode) manager->cache_capture_overflow = true;
+            if (manager->replay_mode) manager->capture_status = BRCACHE_CAPTURE_INVALID;
             // Line too long, reset buffer
             manager->line_buf[manager->line_idx] = '\0';
             binradar_manager_handle_patch_line(manager, manager->line_buf,
@@ -844,18 +844,18 @@ void binradar_cache_drain_capture(BinradarManager *manager) {
     for (;;) {
         ssize_t n = read(manager->cache_fd_r, buf, sizeof(buf));
         if (n > 0) {
-            if (!manager->cache_capture_overflow &&
-                (size_t)n <= BRCACHE_MAX_CAPTURE_BYTES -
-                             manager->cache_bytes->len) {
-                g_byte_array_append(manager->cache_bytes, buf, (guint)n);
-            } else {
-                manager->cache_capture_overflow = true;
+            /* Keep draining after the cap without masking transport errors. */
+            if (manager->capture_status != BRCACHE_CAPTURE_OK) continue;
+            if ((size_t)n > BRCACHE_MAX_CAPTURE_BYTES - manager->cache_bytes->len) {
+                manager->capture_status = BRCACHE_CAPTURE_OVERFLOW;
+                continue;
             }
+            g_byte_array_append(manager->cache_bytes, buf, (guint)n);
             continue;
         }
         if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK) break;
         if (errno == EINTR) continue;
-        manager->cache_capture_overflow = true;
+        manager->capture_status = BRCACHE_CAPTURE_INVALID;
         break;
     }
 }
@@ -871,7 +871,7 @@ void binradar_cache_reset_child(BinradarManager *manager) {
     } else if (manager->cache_bytes != NULL) {
         g_byte_array_set_size(manager->cache_bytes, 0);
     }
-    manager->cache_capture_overflow = false;
+    manager->capture_status = BRCACHE_CAPTURE_OK;
 }
 
 
@@ -1751,14 +1751,14 @@ typedef struct BinradarDecodedSnapshot {
 
 /* One framing walk for ordinary inference, replay admission and replay lookup.
  * Restore all zero slots: removing them changes ordered short-circuit/trap rules. */
-static bool binradar_snapshot_decode(const BinradarManager *manager,
-                                      size_t offset, uint32_t selected,
-                                      BinradarDecodedSnapshot *record)
+static BinradarCaptureStatus binradar_snapshot_decode(
+    const BinradarManager *manager, size_t offset, uint32_t selected,
+    BinradarDecodedSnapshot *record)
 {
     if (manager->cache_bytes == NULL || offset > manager->cache_bytes->len)
-        return false;
+        return BRCACHE_CAPTURE_INVALID;
     size_t remaining = manager->cache_bytes->len - offset;
-    if (remaining < sizeof(record->header)) return false;
+    if (remaining < sizeof(record->header)) return BRCACHE_CAPTURE_INVALID;
     const uint8_t *start = manager->cache_bytes->data + offset;
     memcpy(&record->header, start, sizeof(record->header));
     const BinradarSnapshotHeader *header = &record->header;
@@ -1768,31 +1768,38 @@ static bool binradar_snapshot_decode(const BinradarManager *manager,
     if (header->magic != BRCACHE_SNAPSHOT_MAGIC ||
         (header->version != 3 && header->version != BRCACHE_SNAPSHOT_VERSION) ||
         header->patch_id != selected || header->branch > 2 ||
-        header->flags != flags || header->obs_count != manager->observation_count ||
-        header->obs_plan_crc32 != manager->observation_crc32 ||
-        header->stack_size != manager->cache_stack_size) return false;
+        header->obs_count != manager->observation_count ||
+        header->obs_plan_crc32 != manager->observation_crc32)
+        return BRCACHE_CAPTURE_INVALID;
+    /* write_marker() emits just the header, even for a nonzero stack plan.
+     * Never infer a limit from an arbitrary short payload or trailing bytes. */
+    if (header->flags == (flags | BRCACHE_FLAG_TRUNCATED) &&
+        header->stack_size == 0 && remaining == sizeof(*header))
+        return BRCACHE_CAPTURE_TRUNCATED;
+    if (header->flags != flags || header->stack_size != manager->cache_stack_size)
+        return BRCACHE_CAPTURE_INVALID;
     const uint8_t *payload = start + sizeof(*header);
     remaining -= sizeof(*header);
     if (flags & BRCACHE_FLAG_CWE805) {
         if (header->version == 3) {
-            if (remaining < sizeof(record->clamps)) return false;
+            if (remaining < sizeof(record->clamps)) return BRCACHE_CAPTURE_INVALID;
             memcpy(record->clamps, payload, sizeof(record->clamps));
             payload += sizeof(record->clamps);
             remaining -= sizeof(record->clamps);
         } else {
-            if (remaining < 4) return false;
+            if (remaining < 4) return BRCACHE_CAPTURE_INVALID;
             uint32_t count = br_evidence_read_u32(payload);
             payload += 4;
             remaining -= 4;
-            if (count > 256 || remaining < count * 20u) return false;
+            if (count > 256 || remaining < count * 20u) return BRCACHE_CAPTURE_INVALID;
             memset(record->clamps, 0, sizeof(record->clamps));
             uint32_t previous = 0;
             for (uint32_t i = 0; i < count; i++, payload += 20) {
                 uint32_t index = br_evidence_read_u32(payload);
-                if (index >= 256 || (i != 0 && index <= previous)) return false;
+                if (index >= 256 || (i != 0 && index <= previous)) return BRCACHE_CAPTURE_INVALID;
                 memcpy(&record->clamps[index], payload + 4, sizeof(record->clamps[index]));
                 if (record->clamps[index].begin == 0 && record->clamps[index].end == 0)
-                    return false;
+                    return BRCACHE_CAPTURE_INVALID;
                 previous = index;
             }
             remaining -= count * 20u;
@@ -1801,24 +1808,36 @@ static bool binradar_snapshot_decode(const BinradarManager *manager,
     size_t body = sizeof(record->regs) + manager->cache_stack_size +
         ((manager->observation_count + 7u) & ~7u) +
         manager->observation_count * sizeof(uint64_t);
-    if (remaining < body) return false;
+    if (remaining < body) return BRCACHE_CAPTURE_INVALID;
     memcpy(record->regs, payload, sizeof(record->regs));
     record->stack = payload + sizeof(record->regs);
     record->status = record->stack + manager->cache_stack_size;
     record->size = payload - start + body;
-    return binradar_snapshot_observations(manager, record->status, record->obs);
+    return binradar_snapshot_observations(manager, record->status, record->obs)
+        ? BRCACHE_CAPTURE_OK : BRCACHE_CAPTURE_INVALID;
 }
 
-bool binradar_cache_vector(BinradarManager *manager,
-                                  uint32_t selected_patch,
-                                  uint32_t evaluated_patch,
-                                  GArray **vector_out)
+static BinradarCaptureStatus binradar_cache_eval_vector(
+    const BinradarManager *manager, uint32_t selected_patch,
+    uint32_t evaluated_patch, const GArray *observed, GArray **vector_out)
 {
     GArray *vector = g_array_new(FALSE, FALSE, sizeof(int));
     size_t offset = 0;
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
-        if (!binradar_snapshot_decode(manager, offset, selected_patch, &record)) goto invalid;
+        BinradarCaptureStatus status = binradar_snapshot_decode(
+            manager, offset, selected_patch, &record);
+        if (status == BRCACHE_CAPTURE_INVALID) goto invalid;
+        /* Text continues after a limit. Check every available binary label,
+         * including the marker, before classifying the incomplete capture. */
+        if (observed && (vector->len >= observed->len ||
+            g_array_index(observed, int, vector->len) != (int)record.header.branch))
+            goto invalid;
+        if (status == BRCACHE_CAPTURE_TRUNCATED) {
+            g_array_free(vector, TRUE);
+            return observed && (selected_patch != 0 || record.header.branch == 0)
+                ? BRCACHE_CAPTURE_TRUNCATED : BRCACHE_CAPTURE_INVALID;
+        }
         int evaluated;
         if (!binradar_eval_cache_predicate(manager, evaluated_patch, record.regs,
                 manager->cache_family == BRCACHE_FAMILY_CWE805 ? record.clamps : NULL,
@@ -1829,11 +1848,30 @@ bool binradar_cache_vector(BinradarManager *manager,
         g_array_append_val(vector, evaluated);
         offset += record.size;
     }
+    if (observed && observed->len != vector->len) goto invalid;
     *vector_out = vector;
-    return true;
+    return BRCACHE_CAPTURE_OK;
 invalid:
     g_array_free(vector, TRUE);
-    return false;
+    return BRCACHE_CAPTURE_INVALID;
+}
+
+BinradarCaptureStatus binradar_cache_selected_vector(
+    BinradarManager *manager, uint32_t selected_patch,
+    const GArray *observed, GArray **vector_out)
+{
+    if (manager->line_idx != 0) return BRCACHE_CAPTURE_INVALID;
+    if (manager->capture_status != BRCACHE_CAPTURE_OK) return manager->capture_status;
+    if (!observed && manager->cache_bytes->len != 0) return BRCACHE_CAPTURE_INVALID;
+    return binradar_cache_eval_vector(manager, selected_patch, selected_patch,
+                                      observed, vector_out);
+}
+
+bool binradar_cache_vector(BinradarManager *manager, uint32_t selected_patch,
+                           uint32_t evaluated_patch, GArray **vector_out)
+{
+    return binradar_cache_eval_vector(manager, selected_patch, evaluated_patch,
+                                      NULL, vector_out) == BRCACHE_CAPTURE_OK;
 }
 
 bool binradar_cache_vectors_equal(const GArray *left,
@@ -2067,7 +2105,7 @@ static bool binradar_replay_check_capture(const BinradarManager *manager,
     if (manager->cache_bytes == NULL || manager->cache_bytes->len == 0) return false;
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
-        if (!binradar_snapshot_decode(manager, offset, selected, &record) ||
+        if (binradar_snapshot_decode(manager, offset, selected, &record) != BRCACHE_CAPTURE_OK ||
             record.header.branch > 1) return false;
         offset += record.size;
     }
@@ -2105,7 +2143,7 @@ static bool binradar_replay_evaluate(BinradarManager *manager,
          * the executed branch labels; a candidate is compared as a vector. */
         if (match_headers) {
             BinradarDecodedSnapshot record;
-            if (!binradar_snapshot_decode(manager, offset, selected, &record) ||
+            if (binradar_snapshot_decode(manager, offset, selected, &record) != BRCACHE_CAPTURE_OK ||
                 evaluated != (int)record.header.branch) {
                 g_array_free(vector, TRUE);
                 return false;
@@ -2333,10 +2371,10 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
         memcmp(manager->selector->descriptor, descriptor, length + 1u) != 0) {
         return false;
     }
-    if (manager->cache_capture_overflow || manager->line_idx != 0 ||
+    if (manager->capture_status != BRCACHE_CAPTURE_OK || manager->line_idx != 0 ||
         manager->cache_bytes->len == 0) {
         log_msg("[replay] [admit-skip] [overflow %d] [line-idx %zu] "
-                "[bytes %u]\n", manager->cache_capture_overflow,
+                "[bytes %u]\n", manager->capture_status == BRCACHE_CAPTURE_OVERFLOW,
                 manager->line_idx, manager->cache_bytes->len);
         return false;
     }
