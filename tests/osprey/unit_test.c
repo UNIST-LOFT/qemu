@@ -47,9 +47,21 @@ extern void helper_sem_mem_unsupported(CPUArchState *env, target_ulong pc,
 unsigned long guest_base = 0;
 unsigned long reserved_va = 0;
 int page_get_flags(target_ulong address) { (void)address; return 0; }
+/* Only explicitly registered native arrays are readable in pointer-copy
+ * tests.  Synthetic guest addresses, including endpoint cases, never reach
+ * a real dereference; all other units retain the default unreadable stub. */
+static target_ulong test_readable_base[2], test_readable_size[2];
 int page_check_range(target_ulong address, target_ulong length, int flags) {
-    (void)address; (void)flags;
-    return length == 0 ? 0 : -1;
+    (void)flags;
+    if (length == 0) return 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(test_readable_base); i++) {
+        if (length <= test_readable_size[i] &&
+            address >= test_readable_base[i] &&
+            address - test_readable_base[i] <= test_readable_size[i] - length) {
+            return 0;
+        }
+    }
+    return -1;
 }
 static e9_exclude_region *test_e9_regions;
 static size_t test_e9_regions_len, test_e9_regions_cap;
@@ -149,6 +161,7 @@ QemuMutexTrylockFunc qemu_mutex_trylock_func = NULL;
 static void test_sem_manifest_integrity(void);
 static void test_sem_overwrite_fail_closed(void);
 static void test_provenance_mem_invalidate_overlap(void);
+static void test_provenance_payload_copy(void);
 static void test_provenance_lookup_lifetime(void);
 static void test_sem_raw_first_lifetime(void);
 static void test_sem_access_class_and_flags(void);
@@ -3511,6 +3524,7 @@ int main(void)
     test_sem_manifest_integrity();
     test_sem_overwrite_fail_closed();
     test_provenance_mem_invalidate_overlap();
+    test_provenance_payload_copy();
     test_provenance_lookup_lifetime();
     test_sem_raw_first_lifetime();
     test_sem_access_class_and_flags();
@@ -3881,6 +3895,242 @@ static void test_provenance_mem_invalidate_overlap(void)
     provenance_mem_invalidate(0x800000, 0x100000);
     CHECK(test_tag_present(0x700000, 403),
           "large disjoint range keeps unrelated tag");
+}
+
+static bool test_same_ptr_tag(PtrTag a, PtrTag b)
+{
+    return a.valid == b.valid && a.object_id == b.object_id &&
+        a.generation == b.generation && a.concrete_offset == b.concrete_offset &&
+        a.concrete_value == b.concrete_value && a.producer_pc == b.producer_pc &&
+        a.producer_kind == b.producer_kind;
+}
+
+/* Only the production snapshot/restore/copy APIs manipulate shadow.  Real
+ * byte copies stay inside bounded native arrays; no synthetic pointee or
+ * address-space endpoint is ever dereferenced. */
+static void test_provenance_payload_copy(void)
+{
+    target_ulong source[16] = {0}, destination[20] = {0};
+    target_ulong src = (uintptr_t)source, dst = (uintptr_t)destination;
+    int saved_memcheck = binradar_memcheck_enabled;
+    int saved_osprey = osprey_collect_enabled;
+    binradar_memcheck_enabled = 1;
+    osprey_collect_enabled = 0;
+    test_readable_base[0] = src;
+    test_readable_base[1] = dst;
+    test_readable_size[0] = sizeof(source);
+    test_readable_size[1] = sizeof(destination);
+    provenance_init();
+    provenance_mem_invalidate(src, sizeof(source));
+    provenance_mem_invalidate(dst, sizeof(destination));
+
+    PtrTag external = provenance_create_object(0x71000000, 128, 0x400310,
+                                               PROV_PRODUCER_MALLOC_RETURN);
+    PtrTag dangling = provenance_create_object(0x71001000, 128, 0x400320,
+                                               PROV_PRODUCER_MALLOC_RETURN);
+    PtrTag container = provenance_create_object(src, sizeof(source), 0x400330,
+                                                PROV_PRODUCER_MALLOC_RETURN);
+    provenance_retire_object(dangling.concrete_value);
+    PtrTag tags[14];
+    for (size_t i = 0; i < G_N_ELEMENTS(tags); i++) {
+        tags[i] = i == 1 ? dangling : i == 2 ? container : external;
+        tags[i].concrete_offset = i * sizeof(target_ulong);
+        tags[i].concrete_value += tags[i].concrete_offset;
+        tags[i].producer_pc += i;
+        source[i] = tags[i].concrete_value;
+        provenance_mem_store_tag(src + i * sizeof(target_ulong), tags[i]);
+    }
+
+    /* Failure-equivalent disposal must not clear source state or retire
+     * its object.  NULL/zero-size snapshots have the same safe lifecycle. */
+    SemCopySnapshot *failed = sem_copy_snapshot(NULL, src, sizeof(source));
+    CHECK(failed != NULL, "realloc failure fixture captures entry tags");
+    sem_copy_discard(failed);
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(src + 8), tags[1]) &&
+          provenance_lookup_object(container.object_id, container.generation)->state ==
+              PROV_OBJ_LIVE && source[1] == tags[1].concrete_value,
+          "discard preserves source bytes, dangling tag, and live container");
+    CHECK(sem_copy_snapshot(NULL, src, 0) == NULL &&
+          provenance_copy_snapshot(src + 1, 7) == NULL,
+          "zero and partial-only prefix have no pointer snapshot");
+    sem_copy_restore(NULL, NULL, dst);
+    sem_copy_discard(NULL);
+    provenance_copy_discard(NULL);
+
+    /* A shrunk moved prefix has twelve full slots (spilled snapshot) and
+     * four bytes of the thirteenth.  Recycle/unreadable-mark the source
+     * before restoration to prove return never consults source bytes. */
+    target_ulong copied = 12 * sizeof(target_ulong) + 4;
+    SemCopySnapshot *copy = sem_copy_snapshot(NULL, src, copied);
+    CHECK(copy != NULL, "moved realloc captures sparse payload tags");
+    memcpy(destination, source, copied);
+    provenance_mem_store_tag(dst + 12 * 8, tags[12]);
+    sem_mem_allocator_reset(NULL, src, sizeof(source));
+    sem_mem_allocator_reset(NULL, dst, copied);
+    provenance_retire_object(src);
+    provenance_create_object(dst, copied, 0x400340, PROV_PRODUCER_REALLOC_RETURN);
+    memset(source, 0, sizeof(source));
+    test_readable_size[0] = 0;
+    sem_copy_restore(NULL, copy, dst);
+    sem_copy_discard(copy);
+    for (size_t i = 0; i < 12; i++) {
+        CHECK(test_same_ptr_tag(provenance_mem_load_tag(dst + i * 8), tags[i]) &&
+              destination[i] == tags[i].concrete_value,
+              "moved prefix preserves exact pointer metadata and payload bytes");
+    }
+    CHECK(!provenance_mem_load_tag(dst + 12 * 8).valid,
+          "shrink refuses a partially copied final pointer slot");
+    CHECK(provenance_lookup_object(tags[1].object_id, tags[1].generation)->state ==
+              PROV_OBJ_FREED &&
+          provenance_lookup_object(tags[2].object_id, tags[2].generation)->state ==
+              PROV_OBJ_FREED,
+          "moved payload retains retired external and self aliases as metadata");
+
+    /* Same-base strict lifetime: even self pointers keep the retired
+     * identity, never the replacement identity.  A stale source tag must
+     * not revive if destination bytes later happen to match it. */
+    test_readable_size[0] = sizeof(source);
+    container = provenance_create_object(src, 24, 0x400350,
+                                          PROV_PRODUCER_MALLOC_RETURN);
+    source[0] = container.concrete_value;
+    source[1] = external.concrete_value;
+    source[2] = external.concrete_value + 1;
+    provenance_mem_store_tag(src, container);
+    provenance_mem_store_tag(src + 8, external);
+    provenance_mem_store_tag(src + 16, external);
+    provenance_mem_store_tag(src + 24, external);
+    copy = sem_copy_snapshot(NULL, src, 24);
+    sem_mem_allocator_reset(NULL, src, 64);
+    provenance_retire_object(src);
+    PtrTag replacement = provenance_create_object(src, 64, 0x400360,
+                                                   PROV_PRODUCER_REALLOC_RETURN);
+    source[2] = external.concrete_value;
+    sem_copy_restore(NULL, copy, src);
+    sem_copy_discard(copy);
+    CHECK(replacement.object_id != container.object_id &&
+          test_same_ptr_tag(provenance_mem_load_tag(src), container) &&
+          provenance_lookup_object(container.object_id, container.generation)->state ==
+              PROV_OBJ_FREED,
+          "in-place realloc preserves dangling self identity without numeric retagging");
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(src + 8), external) &&
+          !provenance_mem_load_tag(src + 16).valid &&
+          !provenance_mem_load_tag(src + 24).valid,
+          "in-place reset restores only byte-validated entry tags and clears new tail");
+    CHECK(source[0] == container.concrete_value &&
+          source[1] == external.concrete_value && source[2] == external.concrete_value,
+          "metadata restoration never rewrites payload bytes");
+
+    /* Unaligned prefix admits only wholly contained aligned cells; both
+     * partially overwritten endpoint cells are invalidated. */
+    ProvenanceCopySnapshot *partial = provenance_copy_snapshot(src + 1, 22);
+    memcpy((char *)destination + 1, (char *)source + 1, 22);
+    provenance_mem_store_tag(dst, container);
+    provenance_mem_store_tag(dst + 16, external);
+    provenance_copy_restore(partial, dst + 1);
+    CHECK(!provenance_mem_load_tag(dst).valid &&
+          test_same_ptr_tag(provenance_mem_load_tag(dst + 8), external) &&
+          !provenance_mem_load_tag(dst + 16).valid,
+          "unaligned prefix restores only complete aligned copied slots");
+    destination[1] ^= 1;
+    provenance_copy_restore(partial, dst + 1);
+    CHECK(!provenance_mem_load_tag(dst + 8).valid,
+          "destination byte mismatch refuses saved pointer metadata");
+    provenance_mem_store_tag(dst + 8, external);
+    provenance_copy_restore(partial, dst + 2);
+    CHECK(!provenance_mem_load_tag(dst + 8).valid,
+          "misaligned relocation clears destination without inventing pointer slots");
+    provenance_copy_discard(partial);
+
+    /* Both memmove directions must capture tags before overlapping shadow
+     * invalidation, and cannot validate against the now-overwritten source. */
+    provenance_mem_invalidate(src, sizeof(source));
+    for (size_t i = 0; i < 3; i++) {
+        source[i] = tags[i].concrete_value;
+        provenance_mem_store_tag(src + i * 8, tags[i]);
+    }
+    memmove(source + 1, source, 24);
+    provenance_mem_copy(src, src + 8, 24);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(test_same_ptr_tag(provenance_mem_load_tag(src + (i + 1) * 8), tags[i]),
+              "forward overlapping copy preserves each source pointer tag");
+    }
+    memmove(source, source + 1, 24);
+    provenance_mem_copy(src + 8, src, 24);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(test_same_ptr_tag(provenance_mem_load_tag(src + i * 8), tags[i]),
+              "backward overlapping copy preserves each source pointer tag");
+    }
+    provenance_mem_copy(src, src, 24);
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(src + 8), tags[1]),
+          "identical source and destination keep value-consistent tags");
+
+    /* Completed-copy metadata may name endpoint source slots without
+     * reading them.  Destination is always a bounded registered array. */
+    const target_ulong top = (target_ulong)-1;
+    provenance_mem_store_tag(top - 15, tags[0]);
+    provenance_mem_store_tag(top - 7, tags[1]);
+    destination[0] = tags[0].concrete_value;
+    destination[1] = tags[1].concrete_value;
+    provenance_mem_copy(top - 15, dst, 16);
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(dst), tags[0]) &&
+          test_same_ptr_tag(provenance_mem_load_tag(dst + 8), tags[1]),
+          "inclusive address-space endpoint copies the final full pointer slot");
+    provenance_mem_copy(top - 14, dst + 1, 15);
+    CHECK(!provenance_mem_load_tag(dst).valid &&
+          test_same_ptr_tag(provenance_mem_load_tag(dst + 8), tags[1]),
+          "unaligned endpoint interval excludes partial first slot");
+    CHECK(provenance_copy_snapshot(top - 7, 8) == NULL &&
+          provenance_copy_snapshot(top - 3, 8) == NULL,
+          "unreadable endpoint and wrapping entry snapshots are refused safely");
+    provenance_mem_store_tag(0, tags[0]);
+    destination[0] = tags[0].concrete_value;
+    provenance_mem_copy(0, dst, 8);
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(dst), tags[0]),
+          "zero-address metadata slot relocates without reading source bytes");
+    provenance_mem_copy(top - 7, dst, 9);
+    CHECK(!provenance_mem_load_tag(dst).valid &&
+          !provenance_mem_load_tag(dst + 8).valid,
+          "wrapping source refuses relocation and clears full destination overlap");
+    provenance_mem_copy(src, top - 7, 9);
+    CHECK(!provenance_mem_load_tag(top - 7).valid &&
+          test_same_ptr_tag(provenance_mem_load_tag(0), tags[0]),
+          "wrapping destination retains starting-slot-only invalidation contract");
+    provenance_mem_store_tag(top - 7, tags[0]);
+    provenance_mem_copy(src, top - 7, 8);
+    CHECK(!provenance_mem_load_tag(top - 7).valid,
+          "unreadable final destination slot is cleared without dereference");
+    partial = provenance_copy_snapshot(src, 8);
+    provenance_mem_store_tag(top - 7, tags[0]);
+    provenance_copy_restore(partial, top - 7);
+    provenance_copy_discard(partial);
+    CHECK(!provenance_mem_load_tag(top - 7).valid,
+          "saved realloc tags also refuse unreadable final destination slot");
+
+    /* A very wide sparse interval visits only existing shadow entries.
+     * The gap tag is unreadable and must not become an eligible snapshot
+     * merely because it lies inside the captured address range. */
+    provenance_mem_store_tag(src, tags[0]);
+    provenance_mem_store_tag(src + 1024, tags[1]);
+    partial = provenance_copy_snapshot(src, 0x100000);
+    destination[0] = tags[0].concrete_value;
+    provenance_copy_restore(partial, dst);
+    provenance_copy_discard(partial);
+    CHECK(test_same_ptr_tag(provenance_mem_load_tag(dst), tags[0]),
+          "wide sparse snapshot restores readable full source slots");
+    CHECK(provenance_copy_snapshot(0x72000000, 0x100000) == NULL,
+          "wide empty sparse range has no allocated pointer snapshot");
+    provenance_mem_invalidate(src + 1024, 8);
+
+    provenance_mem_invalidate(src, sizeof(source));
+    provenance_mem_invalidate(dst, sizeof(destination));
+    provenance_mem_invalidate(top - 15, 16);
+    provenance_mem_invalidate(0, 8);
+    provenance_retire_object(src);
+    provenance_retire_object(dst);
+    provenance_retire_object(external.concrete_value);
+    memset(test_readable_size, 0, sizeof(test_readable_size));
+    binradar_memcheck_enabled = saved_memcheck;
+    osprey_collect_enabled = saved_osprey;
 }
 
 static void test_provenance_lookup_lifetime(void)

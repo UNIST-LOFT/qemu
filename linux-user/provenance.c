@@ -70,8 +70,14 @@ void provenance_set_shared_fault_ptr(PendingProvenanceFault *ptr) {
 
 /* ---- Memory shadow ---- */
 /* Hash table: aligned 8-byte guest address → PtrMemEntry.
- * We keep entries for all aligned pointer-sized slots. */
+ * We keep entries for all aligned pointer-sized slots.  A companion
+ * 4-KiB page occupancy count table (key = addr >> PROV_PAGE_SHIFT,
+ * value = live slot count >= 1, no per-page heap allocation) lets wide
+ * invalidations and copy snapshots reject empty byte buffers without
+ * walking the full slot table. */
 static GHashTable *prov_mem_shadow = NULL;
+static GHashTable *prov_mem_pages = NULL;
+#define PROV_PAGE_SHIFT 12
 
 /* Intervals spanning at most this many aligned slots are always invalidated by
  * probing the candidate keys.  Every ordinary guest scalar store (1, 2, 4, 8,
@@ -121,6 +127,9 @@ static void prov_ensure_tables(void) {
     if (prov_mem_shadow == NULL) {
         prov_mem_shadow = g_hash_table_new_full(g_direct_hash, g_direct_equal,
                                                  NULL, g_free);
+    }
+    if (prov_mem_pages == NULL) {
+        prov_mem_pages = g_hash_table_new(g_direct_hash, g_direct_equal);
     }
 }
 
@@ -854,6 +863,57 @@ void provenance_xmm_op(CPUArchState *env, uint32_t op_packed,
 
 /* ---- Memory shadow operations ---- */
 
+static inline void prov_page_inc(target_ulong addr) {
+    gpointer key = GSIZE_TO_POINTER(addr >> PROV_PAGE_SHIFT);
+    size_t count = GPOINTER_TO_SIZE(g_hash_table_lookup(prov_mem_pages, key));
+    g_hash_table_insert(prov_mem_pages, key, GSIZE_TO_POINTER(count + 1));
+}
+
+static inline void prov_page_dec(target_ulong addr) {
+    if (prov_mem_pages == NULL) return;
+    gpointer key = GSIZE_TO_POINTER(addr >> PROV_PAGE_SHIFT);
+    size_t count = GPOINTER_TO_SIZE(g_hash_table_lookup(prov_mem_pages, key));
+    if (count <= 1) {
+        g_hash_table_remove(prov_mem_pages, key);
+    } else {
+        g_hash_table_insert(prov_mem_pages, key, GSIZE_TO_POINTER(count - 1));
+    }
+}
+
+static inline void prov_shadow_remove_slot(target_ulong slot) {
+    if (g_hash_table_remove(prov_mem_shadow, GSIZE_TO_POINTER(slot))) {
+        prov_page_dec(slot);
+    }
+}
+
+static bool prov_range_has_any_page(target_ulong first, target_ulong last) {
+    if (prov_mem_pages == NULL) return false;
+    guint live_pages = g_hash_table_size(prov_mem_pages);
+    if (live_pages == 0) return false;
+    target_ulong first_page = first >> PROV_PAGE_SHIFT;
+    target_ulong last_page = last >> PROV_PAGE_SHIFT;
+    uint64_t page_count = (uint64_t)(last_page - first_page) + 1;
+    if (page_count <= live_pages) {
+        for (target_ulong p = first_page;; p++) {
+            if (g_hash_table_lookup(prov_mem_pages, GSIZE_TO_POINTER(p)) != NULL) {
+                return true;
+            }
+            if (p == last_page) break;
+        }
+        return false;
+    }
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, prov_mem_pages);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        target_ulong p = (target_ulong)GPOINTER_TO_SIZE(key);
+        if (p >= first_page && p <= last_page) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void provenance_mem_store_tag(target_ulong addr, PtrTag tag) {
     if (prov_mem_shadow == NULL) prov_ensure_tables();
     /* Only full aligned slots are tracked; an unaligned store must not
@@ -862,14 +922,20 @@ void provenance_mem_store_tag(target_ulong addr, PtrTag tag) {
         return;
     }
     if (tag.valid) {
-        PtrMemEntry *entry = g_new(PtrMemEntry, 1);
-        entry->addr = addr;
-        entry->tag = tag;
-        g_hash_table_replace(prov_mem_shadow,
-                             GINT_TO_POINTER((uintptr_t)addr), entry);
+        PtrMemEntry *existing = g_hash_table_lookup(
+            prov_mem_shadow, GSIZE_TO_POINTER(addr));
+        if (existing != NULL) {
+            existing->tag = tag;
+        } else {
+            PtrMemEntry *entry = g_new(PtrMemEntry, 1);
+            entry->addr = addr;
+            entry->tag = tag;
+            g_hash_table_insert(prov_mem_shadow,
+                                GSIZE_TO_POINTER(addr), entry);
+            prov_page_inc(addr);
+        }
     } else {
-        g_hash_table_remove(prov_mem_shadow,
-                            GINT_TO_POINTER((uintptr_t)addr));
+        prov_shadow_remove_slot(addr);
     }
 }
 
@@ -906,7 +972,11 @@ static gboolean prov_shadow_in_range(gpointer key, gpointer value,
 
     /* Keys are aligned pointer slots; the inclusive aligned endpoints also
      * cover partial first/last slots without computing a wrapping slot end. */
-    return slot >= range->first && slot <= range->last;
+    if (slot >= range->first && slot <= range->last) {
+        prov_page_dec(slot);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 void provenance_mem_invalidate(target_ulong addr, target_ulong size) {
@@ -920,19 +990,21 @@ void provenance_mem_invalidate(target_ulong addr, target_ulong size) {
     target_ulong last = addr + size - 1;
     if (last < addr) {
         /* The range is invalid; invalidate just the start slot. */
-        g_hash_table_remove(prov_mem_shadow, GSIZE_TO_POINTER(start));
+        prov_shadow_remove_slot(start);
         return;
     }
     target_ulong end = last & ~(target_ulong)(align - 1);
 
-    /* Probe short writes directly.  For wide sparse ranges, scan the table
-     * rather than every address slot.  foreach_remove may compact afterward;
-     * iterator removal would retain high-water bucket capacity and make later
-     * small disjoint scans expensive even with only one live tag. */
+    /* Probe short writes directly.  For wide sparse ranges, reject empty
+     * page spans before walking slots, then scan the table rather than
+     * every address slot.  foreach_remove may compact afterward; iterator
+     * removal would retain high-water bucket capacity and make later small
+     * disjoint scans expensive even with only one live tag. */
     uint64_t span = (uint64_t)(end - start);   /* multiple of align, no wrap */
     if (span > (uint64_t)(PROV_INVALIDATE_PROBE_MAX - 1) * align) {
         guint live_slots = g_hash_table_size(prov_mem_shadow);
         if (live_slots == 0) return;
+        if (!prov_range_has_any_page(start, end)) return;
         if (span / align + 1 > live_slots) {
             ProvShadowRange range = { .first = start, .last = end };
             g_hash_table_foreach_remove(prov_mem_shadow, prov_shadow_in_range,
@@ -941,63 +1013,75 @@ void provenance_mem_invalidate(target_ulong addr, target_ulong size) {
         }
     }
     for (target_ulong a = start;;) {
-        g_hash_table_remove(prov_mem_shadow, GSIZE_TO_POINTER(a));
+        prov_shadow_remove_slot(a);
         if (a == end) break;
         a += align;
     }
 }
 
-void provenance_mem_copy(target_ulong src, target_ulong dst,
-                         target_ulong size) {
-    if (size == 0) return;
-    if (prov_mem_shadow == NULL) return;
+struct ProvenanceCopySnapshot {
+    target_ulong src, size;
+    size_t count;
+    PtrMemEntry inline_slots[8];
+    GArray *slots;
+};
+
+static bool prov_copy_value_matches(target_ulong addr, const PtrTag *tag)
+{
+    if (!access_ok(VERIFY_READ, addr, sizeof(target_ulong))) return false;
+    target_ulong actual;
+    memcpy(&actual, g2h(addr), sizeof(actual));
+    return actual == tag->concrete_value;
+}
+
+static void prov_copy_append(ProvenanceCopySnapshot *copy,
+                              const PtrMemEntry *entry, bool verify_source)
+{
+    if (entry == NULL || !entry->tag.valid ||
+        (verify_source && !prov_copy_value_matches(entry->addr, &entry->tag))) {
+        return;
+    }
+    if (copy->slots == NULL && copy->count < G_N_ELEMENTS(copy->inline_slots)) {
+        copy->inline_slots[copy->count++] = *entry;
+        return;
+    }
+    if (copy->slots == NULL) {
+        copy->slots = g_array_sized_new(FALSE, FALSE, sizeof(PtrMemEntry), 16);
+        g_array_append_vals(copy->slots, copy->inline_slots, copy->count);
+    }
+    g_array_append_val(copy->slots, *entry);
+    ++copy->count;
+}
+
+static void prov_copy_capture(ProvenanceCopySnapshot *copy, target_ulong src,
+                               target_ulong size, bool verify_source)
+{
+    const target_ulong align = sizeof(target_ulong);
+    copy->src = src;
+    copy->size = size;
+    copy->count = 0;
+    copy->slots = NULL;
+    if (prov_mem_shadow == NULL || size < align ||
+        size - 1 > (target_ulong)-1 - src) return;
     guint live_slots = g_hash_table_size(prov_mem_shadow);
     if (live_slots == 0) return;
 
-    const target_ulong align = sizeof(target_ulong);
-    if (size - 1 > (target_ulong)-1 - src ||
-        size - 1 > (target_ulong)-1 - dst ||
-        size < align ||
-        (src & (align - 1)) != (dst & (align - 1))) {
-        provenance_mem_invalidate(dst, size);
+    /* Use offsets/inclusive endpoints: src + size and slot + align may
+     * wrap even when the full final address-space slot is valid. */
+    target_ulong skip = (-src) & (align - 1);
+    if (skip > size - align) return;
+    target_ulong first = src + skip;
+    target_ulong last = (src + (size - align)) & ~(align - 1);
+    uint64_t slot_count = (uint64_t)(last - first) / align + 1;
+    if (slot_count > PROV_INVALIDATE_PROBE_MAX &&
+        !prov_range_has_any_page(first, last)) {
         return;
     }
-
-    target_ulong rem = src & (align - 1);
-    target_ulong first_src = rem ? (src + (align - rem)) : src;
-    if (first_src < src || first_src + align < first_src ||
-        first_src + align > src + size) {
-        provenance_mem_invalidate(dst, size);
-        return;
-    }
-    target_ulong last_src = ((src + size) - align) & ~(target_ulong)(align - 1);
-    uint64_t slot_count = (uint64_t)(last_src - first_src) / align + 1;
-
-    PtrMemEntry inline_buf[8];
-    GArray *copied = NULL;
-    size_t inline_count = 0;
-
     if (slot_count <= PROV_INVALIDATE_PROBE_MAX || slot_count <= live_slots) {
-        for (target_ulong a = first_src;;) {
-            PtrMemEntry *entry = g_hash_table_lookup(
-                prov_mem_shadow, GSIZE_TO_POINTER(a));
-            if (entry != NULL && entry->tag.valid) {
-                PtrMemEntry item = {
-                    .addr = dst + (a - src),
-                    .tag = entry->tag,
-                };
-                if (copied == NULL && inline_count < 8) {
-                    inline_buf[inline_count++] = item;
-                } else {
-                    if (copied == NULL) {
-                        copied = g_array_new(FALSE, FALSE, sizeof(PtrMemEntry));
-                        g_array_append_vals(copied, inline_buf, inline_count);
-                    }
-                    g_array_append_val(copied, item);
-                }
-            }
-            if (a == last_src) break;
-            a += align;
+        for (target_ulong slot = first;; slot += align) {
+            prov_copy_append(copy, g_hash_table_lookup(
+                prov_mem_shadow, GSIZE_TO_POINTER(slot)), verify_source);
+            if (slot == last) break;
         }
     } else {
         GHashTableIter iter;
@@ -1005,42 +1089,81 @@ void provenance_mem_copy(target_ulong src, target_ulong dst,
         g_hash_table_iter_init(&iter, prov_mem_shadow);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
             target_ulong slot = (target_ulong)GPOINTER_TO_SIZE(key);
-            if (slot < first_src || slot > last_src) continue;
-            PtrMemEntry *entry = value;
-            if (entry == NULL || !entry->tag.valid) continue;
-            PtrMemEntry item = {
-                .addr = dst + (slot - src),
-                .tag = entry->tag,
-            };
-            if (copied == NULL && inline_count < 8) {
-                inline_buf[inline_count++] = item;
-            } else {
-                if (copied == NULL) {
-                    copied = g_array_new(FALSE, FALSE, sizeof(PtrMemEntry));
-                    g_array_append_vals(copied, inline_buf, inline_count);
-                }
-                g_array_append_val(copied, item);
+            if (slot >= first && slot <= last) {
+                prov_copy_append(copy, value, verify_source);
             }
         }
     }
+}
 
-    provenance_mem_invalidate(dst, size);
+ProvenanceCopySnapshot *provenance_copy_snapshot(target_ulong src,
+                                                 target_ulong size)
+{
+    ProvenanceCopySnapshot saved;
+    /* Unlike a completed memmove, entry-time realloc capture can check
+     * source bytes before the allocator unmaps/recycles the payload. */
+    prov_copy_capture(&saved, src, size, true);
+    if (saved.count == 0) return NULL;
+    ProvenanceCopySnapshot *copy = g_new(ProvenanceCopySnapshot, 1);
+    copy->src = saved.src;
+    copy->size = saved.size;
+    copy->count = saved.count;
+    copy->slots = saved.slots;
+    if (copy->slots == NULL) {
+        memcpy(copy->inline_slots, saved.inline_slots,
+               saved.count * sizeof(PtrMemEntry));
+    }
+    return copy;
+}
 
-    const PtrMemEntry *items = copied ? (const PtrMemEntry *)copied->data : inline_buf;
-    size_t count = copied ? copied->len : inline_count;
-    for (size_t i = 0; i < count; i++) {
-        target_ulong dst_slot = items[i].addr;
-        if (access_ok(VERIFY_READ, dst_slot, sizeof(target_ulong))) {
-            target_ulong actual_val = 0;
-            memcpy(&actual_val, g2h(dst_slot), sizeof(target_ulong));
-            if (actual_val == items[i].tag.concrete_value) {
-                provenance_mem_store_tag(dst_slot, items[i].tag);
-            }
+void provenance_copy_restore(const ProvenanceCopySnapshot *copy,
+                              target_ulong dst)
+{
+    if (copy == NULL) return;
+    provenance_mem_invalidate(dst, copy->size);
+    if (copy->size - 1 > (target_ulong)-1 - dst ||
+        (copy->src & (sizeof(target_ulong) - 1)) !=
+        (dst & (sizeof(target_ulong) - 1))) return;
+
+    const PtrMemEntry *slots = copy->slots ?
+        (const PtrMemEntry *)copy->slots->data : copy->inline_slots;
+    for (size_t i = 0; i < copy->count; i++) {
+        target_ulong slot = dst + (slots[i].addr - copy->src);
+        /* Never inspect source memory here.  Dangling aliases retain their
+         * original identity/generation/offset; matching numeric addresses
+         * do not acquire the replacement allocation's identity. */
+        if (prov_copy_value_matches(slot, &slots[i].tag)) {
+            provenance_mem_store_tag(slot, slots[i].tag);
         }
     }
-    if (copied != NULL) {
-        g_array_free(copied, TRUE);
+}
+
+void provenance_copy_discard(ProvenanceCopySnapshot *copy)
+{
+    if (copy == NULL) return;
+    if (copy->slots != NULL) g_array_free(copy->slots, TRUE);
+    g_free(copy);
+}
+
+void provenance_mem_copy(target_ulong src, target_ulong dst,
+                         target_ulong size)
+{
+    if (size == 0 || prov_mem_shadow == NULL ||
+        g_hash_table_size(prov_mem_shadow) == 0) return;
+    if (size - 1 > (target_ulong)-1 - src ||
+        size - 1 > (target_ulong)-1 - dst ||
+        (src & (sizeof(target_ulong) - 1)) !=
+        (dst & (sizeof(target_ulong) - 1))) {
+        provenance_mem_invalidate(dst, size);
+        return;
     }
+    ProvenanceCopySnapshot copy;
+    /* Bytes have already moved: an overlapping source may now contain
+     * different bytes.  Snapshot shadow before invalidation, then verify
+     * each candidate against its copied destination, not the old source. */
+    prov_copy_capture(&copy, src, size, false);
+    provenance_copy_restore(&copy, dst);
+    if (copy.slots != NULL) g_array_free(copy.slots, TRUE);
 }
 
 /* ---- Access checking ---- */

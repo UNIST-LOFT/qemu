@@ -213,13 +213,17 @@ void sem_mem_helper_write_attempt(CPUArchState *env, target_ulong addr,
 void sem_mem_copy(CPUArchState *env, target_ulong src, target_ulong dst,
                   target_ulong size, SemOpClass cls);
 
-/* Payload metadata retained across an opaque realloc.  Provenance extent
- * invalidation remains in the allocator summary; the copy consumer retains
- * its entry source identity until the new destination has been registered. */
-typedef struct OspreyCopySnapshot SemCopySnapshot;
+/* Payload metadata retained across an opaque realloc for both consumers.
+ * Capture at entry before the source can be recycled/unmapped; restore only
+ * after successful allocation and extent invalidation.  Provenance retains
+ * exact entry tags (including dangling identities), checks both entry source
+ * and return destination bytes, and never reads source memory on return. */
+typedef struct SemCopySnapshot SemCopySnapshot;
 SemCopySnapshot *sem_copy_snapshot(CPUArchState *env, target_ulong src,
                                    target_ulong size);
 void sem_copy_restore(CPUArchState *env, SemCopySnapshot *copy, target_ulong dst);
+void sem_copy_restore_in_place(CPUArchState *env, SemCopySnapshot *copy,
+                               target_ulong dst);
 void sem_copy_discard(SemCopySnapshot *copy);
 
 /* The translator carries the operation class, interval policy, and manifest

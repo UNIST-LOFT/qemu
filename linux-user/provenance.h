@@ -294,7 +294,19 @@ void provenance_mem_store_tag(target_ulong addr, PtrTag tag);
 PtrTag provenance_mem_load_tag(target_ulong addr);
 /* Invalidate overlapping shadow entries (for non-pointer stores). */
 void provenance_mem_invalidate(target_ulong addr, target_ulong size);
-/* Relocate aligned pointer tags across a completed byte copy. */
+/* Entry-time sparse payload snapshot: only full aligned pointer slots with
+ * matching source bytes are retained.  NULL means no eligible tags.  Restore
+ * invalidates the copied destination interval and checks destination bytes,
+ * never the old source.  Identity/lifetime metadata is preserved verbatim,
+ * including dangling aliases.  Discard also accepts NULL. */
+typedef struct ProvenanceCopySnapshot ProvenanceCopySnapshot;
+ProvenanceCopySnapshot *provenance_copy_snapshot(target_ulong src,
+                                                 target_ulong size);
+void provenance_copy_restore(const ProvenanceCopySnapshot *copy,
+                              target_ulong dst);
+void provenance_copy_discard(ProvenanceCopySnapshot *copy);
+/* Relocate aligned pointer tags across a completed byte copy, including
+ * overlapping memmove.  Small copies use inline snapshot storage. */
 void provenance_mem_copy(target_ulong src, target_ulong dst, target_ulong size);
 
 /* ---- Access checking ---- */

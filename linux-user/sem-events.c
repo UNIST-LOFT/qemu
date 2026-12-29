@@ -473,20 +473,48 @@ void sem_mem_copy(CPUArchState *env, target_ulong src, target_ulong dst,
     }
 }
 
+struct SemCopySnapshot {
+    ProvenanceCopySnapshot *provenance;
+    OspreyCopySnapshot *osprey;
+};
+
 SemCopySnapshot *sem_copy_snapshot(CPUArchState *env, target_ulong src,
                                    target_ulong size)
 {
-    return osprey_collect_enabled ? osprey_copy_snapshot(env, src, size) : NULL;
+    ProvenanceCopySnapshot *provenance = binradar_memcheck_enabled ?
+        provenance_copy_snapshot(src, size) : NULL;
+    OspreyCopySnapshot *osprey = osprey_collect_enabled ?
+        osprey_copy_snapshot(env, src, size) : NULL;
+    if (provenance == NULL && osprey == NULL) return NULL;
+    SemCopySnapshot *copy = g_new(SemCopySnapshot, 1);
+    copy->provenance = provenance;
+    copy->osprey = osprey;
+    return copy;
 }
 
 void sem_copy_restore(CPUArchState *env, SemCopySnapshot *copy, target_ulong dst)
 {
-    if (copy != NULL) osprey_copy_restore(env, copy, dst);
+    if (copy == NULL) return;
+    provenance_copy_restore(copy->provenance, dst);
+    if (copy->osprey != NULL) osprey_copy_restore(env, copy->osprey, dst);
+}
+
+void sem_copy_restore_in_place(CPUArchState *env, SemCopySnapshot *copy,
+                               target_ulong dst)
+{
+    if (copy == NULL) return;
+    /* In-place realloc leaves unchanged prefix bytes and pointer shadow in
+     * place (and every provenance load checks concrete_value == actual_val);
+     * only OSPREY needs F03/F04 relocation against the new container identity. */
+    if (copy->osprey != NULL) osprey_copy_restore(env, copy->osprey, dst);
 }
 
 void sem_copy_discard(SemCopySnapshot *copy)
 {
-    osprey_copy_discard(copy);
+    if (copy == NULL) return;
+    provenance_copy_discard(copy->provenance);
+    osprey_copy_discard(copy->osprey);
+    g_free(copy);
 }
 
 void sem_reg_overwrite(CPUArchState *env, int reg_idx, SemOpClass cls) {

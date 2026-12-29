@@ -928,6 +928,69 @@ for case in ("move", "same", "halve", "fail"):
                          finding=None, final_queries=1, final_expr_min=1,
                          required_log=f"realloc-payload mode={case[0]} branch={branch}"))
 
+# Allocator payload pointers must keep the pointee's identity, not acquire the
+# resized container's identity. Requests use an invalid FD and never read payload.
+for mode in ("mem", "sym"):
+    for case in ("move", "same", "shrink", "fail", "move-self", "same-self", "null", "zero"):
+        retired = case.endswith("self") or case == "zero"
+        TESTS.append(dict(
+            name="t98_realloc_provenance_" + case.replace("-", "_") + "_" + mode,
+            guest="t98_realloc_provenance", args=[case], mode=mode, rc=(0,),
+            production_models=True, production_model_symbols=("malloc", "realloc", "free"),
+            native_control=True, required_log=f"t98 metadata-only case={case}",
+            verdict="crash",
+            finding=dict(reason="heap-use-after-free" if retired else "heap-buffer-overflow",
+                         is_uaf=int(retired), origin="syscall-request",
+                         fields={"size": 64 if retired else 16,
+                                 "offset": 0 if retired else 16, "width": 1}),
+            access_pc_symbol="t98_request", reference_pc_symbol="t98_request",
+            fault_reference=dict(valid="true", source="syscall-request")))
+
+# Exercise each immediate encoding and both signed displacements; narrow and
+# unsupported operations must still kill tags. Off controls check values/flags.
+xor_supported = (("0", "0", 16, 6), ("3-pos", "3", 19, 6),
+                 ("3-neg", "3", 20, 7), ("7-pos", "7", 23, 6),
+                 ("7-neg", "7", 16, 7))
+xor_cases = []
+for enc in ("x83", "x81", "x35"):
+    for suffix, op, offset, kind in xor_supported:
+        function = f"{enc}_{op}"
+        producer = function + "_copy" if enc == "x35" else function
+        xor_cases.append((f"{enc}-{suffix}", function, offset,
+                          4 if enc == "x35" else kind, producer))
+    xor_cases.extend((f"{enc}-{suffix}", None, None, None, None)
+                     for suffix in ("8", "negative"))
+for case, offset, kind in (("inc-c0", 17, 6), ("inc-c1", 17, 6),
+                           ("dec-c0", 16, 7), ("dec-c1", 16, 7)):
+    function = case.replace("-", "_")
+    xor_cases.append((case, function, offset, kind, function))
+xor_cases.extend((case, None, None, None, None) for case in (
+    "reg-reg", "reg-mem", "byte", "word", "dword", "mem", "unknown",
+    "inc-word", "dec-word", "inc-mem", "dec-mem"))
+for case, function, offset, kind, producer in xor_cases:
+    spec: dict[str, Any] = dict(
+        name="t99_prov_xor_" + case.replace("-", "_"),
+        guest="t99_prov_xor", args=[case], mode="mem", rc=(0,),
+        production_models=True, production_model_symbols=("malloc", "free"),
+        native_control=True, required_log=f"t99 metadata-only case={case}",
+        verdict="crash" if function else "normal", finding=None)
+    if function:
+        request = "t99_" + function + "_request"
+        spec.update(
+            finding=dict(reason="heap-buffer-overflow", is_uaf=0,
+                         origin="syscall-request",
+                         fields={"size": 8, "offset": offset, "width": 1}),
+            meta=dict(producer_kind=kind, producer_pc=f"t99_{producer}",
+                      last_writer=f"t99_{producer}", access_pc=request, ea_reg=6),
+            access_pc_symbol=request, reference_pc_symbol=request,
+            fault_reference=dict(valid="true", source="syscall-request"))
+    TESTS.append(spec)
+    disabled = dict(spec, name=spec["name"] + "_off", verdict="normal", finding=None,
+                    env={"BINRADAR_MEMCHECK_ENABLE": "0"})
+    for key in ("meta", "access_pc_symbol", "reference_pc_symbol", "fault_reference"):
+        disabled.pop(key, None)
+    TESTS.append(disabled)
+
 # Memory-immediate CMP is fusible without an intervening architectural write.
 # Repeating its exact PC must not reuse the live access verdict after free;
 # x87 load remains raw-only and a faulting CMP publishes no access.

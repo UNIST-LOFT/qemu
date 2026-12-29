@@ -9946,26 +9946,29 @@ static void model_allocator_complete(CPUArchState *env, ModelFrame *frame,
     } else if (base != 0 && !pending->overflowed) {
         if (frame->kind == REALLOC && base == pending->arg_ptr) {
             target_ulong preserved = MIN(frame->old_size, pending->arg_size);
-            /* Unchanged payload cells retain their pointer tags; changed
-             * extent bytes cannot resurrect tags/expressions on later reuse. */
+            /* Unchanged prefix cells retain their pointer tags and symbolic
+             * expressions (every provenance load verifies concrete bytes);
+             * clear only newly grown or truncated extent bytes and skip
+             * redundant prefix rebuilds. */
             model_allocator_clear(env, base + preserved,
                 MAX(frame->old_size, pending->arg_size) - preserved);
+            sem_copy_restore_in_place(env, frame->payload_origins, base);
         } else {
             if (frame->kind == REALLOC) {
                 model_allocator_clear(env, pending->arg_ptr, frame->old_size);
             }
             model_allocator_clear(env, base, pending->arg_size);
-        }
-        if (symbolic_collection_active() && frame->payload_exprs != NULL) {
-            for (guint i = 0; i < frame->payload_exprs->len; i++) {
-                const ModelPayloadExpr *saved = &g_array_index(
-                    frame->payload_exprs, ModelPayloadExpr, i);
-                size_t overflow = 0;
-                Expr **cell = get_expr_addr(base + saved->offset, 1, 1, &overflow);
-                if (cell != NULL) *cell = saved->expr;
+            if (symbolic_collection_active() && frame->payload_exprs != NULL) {
+                for (guint i = 0; i < frame->payload_exprs->len; i++) {
+                    const ModelPayloadExpr *saved = &g_array_index(
+                        frame->payload_exprs, ModelPayloadExpr, i);
+                    size_t overflow = 0;
+                    Expr **cell = get_expr_addr(base + saved->offset, 1, 1, &overflow);
+                    if (cell != NULL) *cell = saved->expr;
+                }
             }
+            sem_copy_restore(env, frame->payload_origins, base);
         }
-        sem_copy_restore(env, frame->payload_origins, base);
     }
     if (frame->payload_exprs != NULL) g_array_free(frame->payload_exprs, TRUE);
     sem_copy_discard(frame->payload_origins);

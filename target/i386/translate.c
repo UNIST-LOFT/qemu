@@ -162,6 +162,26 @@ static void gen_sem_reg_addsub_imm(int reg_idx, int64_t delta, TCGv pre,
     tcg_temp_free(pre);
 }
 
+/* XOR with a mask in [0, 7] only permutes byte addresses within one
+ * eight-byte word. Its actual signed displacement is in [-7, 7], so
+ * post - pre cannot overflow that range even at the target address limits.
+ * Reuse the checked offset fold and pre-value validation of ADD/SUB. OSPREY
+ * may likewise retain the ADDRESS origin at this exact runtime offset;
+ * the ADD/SUB consumer clears the non-copy VALUE channel. */
+static void gen_sem_reg_xor_low_imm(int reg_idx, TCGv pre, target_ulong pc) {
+    if (!sem_events_active()) return;
+    TCGv_i32 t_reg = tcg_const_i32(reg_idx);
+    TCGv t_delta = tcg_temp_new();
+    TCGv t_pc = tcg_const_tl(pc);
+    tcg_gen_sub_tl(t_delta, cpu_regs[reg_idx], pre);
+    gen_helper_sem_reg_addsub_imm(cpu_env, t_reg, t_delta, pre,
+                                  cpu_regs[reg_idx], t_pc);
+    tcg_temp_free_i32(t_reg);
+    tcg_temp_free(t_delta);
+    tcg_temp_free(t_pc);
+    tcg_temp_free(pre);
+}
+
 /* reg-reg ADD/SUB: fold the untagged operand's concrete value into the
  * tagged operand's offset (see provenance_addsub_reg). */
 static void gen_sem_reg_addsub_reg(int dst_idx, int src_idx, int is_sub,
@@ -2182,6 +2202,7 @@ static void gen_op(DisasContext *s1, int op, TCGMemOp ot, int d,
 /* if d == OR_TMP0, it means memory operand (address in A0) */
 static void gen_inc(DisasContext *s1, TCGMemOp ot, int d, int c)
 {
+    TCGv pre = NULL;
     if (s1->prefix & PREFIX_LOCK) {
         if (d != OR_TMP0) {
             /* Lock prefix when destination is not memory */
@@ -2204,6 +2225,11 @@ static void gen_inc(DisasContext *s1, TCGMemOp ot, int d, int c)
             s1->sem_skip_f01_load = true;
             gen_op_ld_v(s1, ot, s1->T0, s1->A0);
         }
+        if (sem_events_active() && d != OR_TMP0 && ot == MO_64) {
+            pre = tcg_temp_new();
+            tcg_gen_mov_tl(pre, cpu_regs[d]);
+            s1->prov_skip_invalidate = true;
+        }
         tcg_gen_addi_tl(s1->T0, s1->T0, (c > 0 ? 1 : -1));
         gen_op_st_rm_T0_A0(s1, ot, d);
     }
@@ -2211,6 +2237,9 @@ static void gen_inc(DisasContext *s1, TCGMemOp ot, int d, int c)
     gen_compute_eflags_c(s1, cpu_cc_src);
     tcg_gen_mov_tl(cpu_cc_dst, s1->T0);
     set_cc_op(s1, (c > 0 ? CC_OP_INCB : CC_OP_DECB) + ot);
+    if (pre != NULL) {
+        gen_sem_reg_addsub_imm(d, c > 0 ? 1 : -1, pre, s1->pc_start);
+    }
 }
 
 static void gen_shift_flags(DisasContext *s, TCGMemOp ot, TCGv result,
@@ -5890,24 +5919,29 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             case 2: /* OP A, Iv */
                 val = insn_get(env, s, ot);
                 tcg_gen_movi_tl(s->T1, val);
-                /* Provenance: add/sub accumulator, imm preserves the tag
-                 * (offset += val). Same instrumentation as GRP1 (0x81/0x83):
-                 * suppress the write-back invalidation, snapshot the pre-op
-                 * register value, fold the post-op delta. */
-                if (sem_events_active() && ot == MO_64 &&
-                    (op == OP_ADDL || op == OP_SUBL)) {
+                /* Match GRP1's full-width immediate transfers. XOR may
+                 * preserve identity only for a low-three-bit constant. */
+                bool fold_imm = sem_events_active() && ot == MO_64 &&
+                    !(s->prefix & PREFIX_LOCK) &&
+                    (op == OP_ADDL || op == OP_SUBL ||
+                     (op == OP_XORL && val >= 0 && val <= 7));
+                if (fold_imm) {
                     s->prov_skip_invalidate = true;
                     s->prov_pre_snapshot = tcg_temp_new();
                     tcg_gen_mov_tl(s->prov_pre_snapshot, cpu_regs[OR_EAX]);
                 }
                 gen_op(s, op, ot, OR_EAX, false);
-                if (sem_events_active() && ot == MO_64 &&
-                    (op == OP_ADDL || op == OP_SUBL)) {
-                    int64_t imm = (int64_t)(int32_t)(uint32_t)val;
-                    int64_t delta = (op == OP_SUBL) ? -imm : imm;
-                    gen_sem_reg_addsub_imm(OR_EAX, delta,
-                                           s->prov_pre_snapshot,
-                                           s->pc_start);
+                if (fold_imm) {
+                    if (op == OP_XORL) {
+                        gen_sem_reg_xor_low_imm(OR_EAX, s->prov_pre_snapshot,
+                                               s->pc_start);
+                    } else {
+                        int64_t imm = (int64_t)(int32_t)(uint32_t)val;
+                        int64_t delta = (op == OP_SUBL) ? -imm : imm;
+                        gen_sem_reg_addsub_imm(OR_EAX, delta,
+                                               s->prov_pre_snapshot,
+                                               s->pc_start);
+                    }
                     s->prov_pre_snapshot = NULL;
                 }
                 break;
@@ -5960,12 +5994,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             tcg_gen_movi_tl(s->T1, val);
-            /* Provenance: add/sub reg, imm preserves tag (offset += val).
-             * Suppress the write-back invalidation so the post-op helper
-             * can fold the pre-op tag; snapshot the pre-op register value
-             * for the helper's consistency check. */
-            if (sem_events_active() && mod == 3 && ot == MO_64 &&
-                (op == OP_ADDL || op == OP_SUBL)) {
+            /* Preserve only full-width register ADD/SUB and low-mask XOR.
+             * Memory and narrow writes retain the default invalidation. */
+            bool fold_imm = sem_events_active() && mod == 3 && ot == MO_64 &&
+                !(s->prefix & PREFIX_LOCK) &&
+                (op == OP_ADDL || op == OP_SUBL ||
+                 (op == OP_XORL && val >= 0 && val <= 7));
+            if (fold_imm) {
                 s->prov_skip_invalidate = true;
                 s->prov_pre_snapshot = tcg_temp_new();
                 tcg_gen_mov_tl(s->prov_pre_snapshot, cpu_regs[opreg]);
@@ -5979,14 +6014,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (opreg == OR_TMP0 && !check_after_load) {
                 gen_sem_mem_access(s->A0, ot, s->pc_start, true);
             }
-            /* Provenance: add/sub reg, imm preserves tag (offset += val).
-             * OP_ADDL (op==0) and OP_SUBL (op==5) are pointer-preserving. */
-            if (sem_events_active() && mod == 3 && ot == MO_64 &&
-                (op == OP_ADDL || op == OP_SUBL)) {
-                int64_t imm = (int64_t)(int32_t)(uint32_t)val;
-                int64_t delta = (op == OP_SUBL) ? -imm : imm;
-                gen_sem_reg_addsub_imm(opreg, delta, s->prov_pre_snapshot,
-                                       s->pc_start);
+            if (fold_imm) {
+                if (op == OP_XORL) {
+                    gen_sem_reg_xor_low_imm(opreg, s->prov_pre_snapshot,
+                                           s->pc_start);
+                } else {
+                    int64_t imm = (int64_t)(int32_t)(uint32_t)val;
+                    int64_t delta = (op == OP_SUBL) ? -imm : imm;
+                    gen_sem_reg_addsub_imm(opreg, delta, s->prov_pre_snapshot,
+                                           s->pc_start);
+                }
                 s->prov_pre_snapshot = NULL;
             }
         }
