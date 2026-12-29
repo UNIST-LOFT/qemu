@@ -991,6 +991,25 @@ for case, function, offset, kind, producer in xor_cases:
         disabled.pop(key, None)
     TESTS.append(disabled)
 
+# Default 0xff payload fill on malloc and grown realloc tails (calloc stays
+# zeroed), plus BINRADAR_MALLOC_FILL_FF=0 opt-out.
+for mode in ("mem", "sym"):
+    TESTS.append(dict(
+        name="t100_malloc_fill_ff_on_" + mode,
+        guest="t100_malloc_fill_ff", args=["on"], mode=mode, rc=(0,),
+        production_models=True,
+        production_model_symbols=("malloc", "calloc", "realloc", "free"),
+        required_log="t100 malloc-fill mode=on",
+        verdict="normal", finding=None))
+    TESTS.append(dict(
+        name="t100_malloc_fill_ff_off_" + mode,
+        guest="t100_malloc_fill_ff", args=["off"], mode=mode, rc=(0,),
+        production_models=True,
+        production_model_symbols=("malloc", "calloc", "realloc", "free"),
+        env={"BINRADAR_MALLOC_FILL_FF": "0"},
+        required_log="t100 malloc-fill mode=off",
+        verdict="normal", finding=None))
+
 # Memory-immediate CMP is fusible without an intervening architectural write.
 # Repeating its exact PC must not reuse the live access verdict after free;
 # x87 load remains raw-only and a faulting CMP publishes no access.

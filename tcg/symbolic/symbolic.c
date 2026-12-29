@@ -9936,6 +9936,24 @@ static void model_allocator_clear(CPUArchState *env, target_ulong base,
     }
 }
 
+static int model_malloc_fill_ff_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("BINRADAR_MALLOC_FILL_FF");
+        cached = (v == NULL || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+static void model_allocator_fill_uninit(target_ulong addr, target_ulong size)
+{
+    if (size == 0 || !model_malloc_fill_ff_enabled()) return;
+    if (prov_range_writable(addr, size)) {
+        memset(g2h(addr), 0xff, size);
+    }
+}
+
 static void model_allocator_complete(CPUArchState *env, ModelFrame *frame,
                                      target_ulong base)
 {
@@ -9968,6 +9986,14 @@ static void model_allocator_complete(CPUArchState *env, ModelFrame *frame,
                 }
             }
             sem_copy_restore(env, frame->payload_origins, base);
+        }
+        if (frame->kind == MALLOC) {
+            model_allocator_fill_uninit(base, pending->arg_size);
+        } else if (frame->kind == REALLOC &&
+                   (pending->arg_ptr == 0 || pending->old_object_id != 0) &&
+                   pending->arg_size > frame->old_size) {
+            model_allocator_fill_uninit(base + frame->old_size,
+                                        pending->arg_size - frame->old_size);
         }
     }
     if (frame->payload_exprs != NULL) g_array_free(frame->payload_exprs, TRUE);
