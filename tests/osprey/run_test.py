@@ -1250,7 +1250,7 @@ BASE_ENV = {
     "E9_TRAMPOLINE_RANGE": "0x0-0x0",
     "E9_LOADER_RANGE": "0x0-0x0",
     "BINRADAR_OSPREY_ENABLE": "1",
-    "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
+    "BINRADAR_MEMCHECK_POLICY": "coverage-v9",
     # The historical graph/inference fixtures assert full-mode rows.  The
     # production environment defaults to bounded mutation mode; keep this
     # legacy harness explicit so its oracle remains unchanged.

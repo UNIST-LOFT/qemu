@@ -310,13 +310,14 @@ void provenance_copy_discard(ProvenanceCopySnapshot *copy);
 void provenance_mem_copy(target_ulong src, target_ulong dst, target_ulong size);
 
 /* ---- Access checking ---- */
-#define BINRADAR_MEMCHECK_POLICY "coverage-v8"
+#define BINRADAR_MEMCHECK_POLICY "coverage-v9"
 
 /* File-backed runtime mappings (libc/loader) use logical summaries rather
  * than application-object checks on implementation overfetch/metadata. */
 void provenance_memcheck_mapping(target_ulong addr, target_ulong size, int fd,
                                  uint64_t file_offset);
 bool provenance_memcheck_site(target_ulong pc, ProvenanceFaultSite *site);
+bool provenance_memcheck_callee_site(target_ulong pc, ProvenanceFaultSite *site);
 void provenance_memcheck_unmap(target_ulong addr, target_ulong size);
 void provenance_memcheck_protect(target_ulong addr, target_ulong size, int prot);
 /* Raw instruction eligibility: main/application DSO code, plus exact E9

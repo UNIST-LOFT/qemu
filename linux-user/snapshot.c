@@ -1348,11 +1348,17 @@ static void snapshot_emit_fault_reference(const SnapshotExitInfo *info)
     char image[65];
     ProvenanceFaultSite site = valid ? info->fault_site : (ProvenanceFaultSite){0};
     snapshot_fault_site_image_text(&site, image);
-    log_msg("[snapshot] [fault-reference] [version 3] [valid %s] "
-            "[source %s] [address %lx] [image %s] [image-offset %" PRIx64 "]\n",
-            valid ? "true" : "false", source,
-            valid ? info->fault_addr : 0ul, image,
-            site.valid ? site.image_offset : 0);
+    char callee[65], row[512];
+    const ProvenanceFaultSite *callee_site = &info->fault_callee_site;
+    snapshot_fault_site_image_text(callee_site, callee);
+    g_snprintf(row, sizeof(row),
+               "[snapshot] [fault-reference] [version 4] [valid %s] "
+               "[source %s] [address %lx] [image %s] [image-offset %" PRIx64 "] "
+               "[signal %d] [callee-image %s] [callee-offset %" PRIx64 "]\n",
+               valid ? "true" : "false", source, valid ? info->fault_addr : 0ul,
+               image, site.valid ? site.image_offset : 0, valid ? info->fault_signal : 0,
+               valid ? callee : "none", valid && callee_site->valid ? callee_site->image_offset : 0);
+    log_msg("%s", row);
 
     if (binradar_probe_file != NULL) {
         FILE *fp = fopen(binradar_probe_file, "a");
@@ -1360,12 +1366,7 @@ static void snapshot_emit_fault_reference(const SnapshotExitInfo *info)
             fprintf(stderr, "Failed to open binradar probe file: %s\n",
                     binradar_probe_file);
         } else {
-            fprintf(fp, "[snapshot] [fault-reference] [version 3] "
-                    "[valid %s] [source %s] [address %lx] "
-                    "[image %s] [image-offset %" PRIx64 "]\n",
-                    valid ? "true" : "false", source,
-                    valid ? info->fault_addr : 0ul, image,
-                    site.valid ? site.image_offset : 0);
+            fputs(row, fp);
             fclose(fp);
         }
     }
@@ -1460,8 +1461,13 @@ static void snapshot_record_guest_crash_with_reference(
     }
     /* Published provenance findings have already resolved their identity;
      * site.valid=false there is a proven main reference, including PC zero. */
+    ProvenanceFaultSite callee = {0};
+    if (reference_source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL && !resolved_site.valid) {
+        provenance_memcheck_callee_site(info->guest_pc, &callee);
+    }
     snapshot_exit_info_set_fault_reference(info, reference_source,
-                                           reference_addr, reference_site);
+                                           reference_addr, reference_site,
+                                           target_signal, &callee);
     char buffer[SNAPSHOT_EXIT_DESC_LEN];
     const char *base = reason ? reason : "unhandled signal";
     const char *host_name = (host_signal > 0) ? strsignal(host_signal) : NULL;
@@ -1504,9 +1510,13 @@ void snapshot_finding_stop_boundary(void)
     info->crashed = 1;
     info->finding_stopped = 1;
     snapshot_exit_info_capture(info, env);
+    ProvenanceFaultSite callee = {0};
+    if (!fault.payload.site.valid) {
+        provenance_memcheck_callee_site(fault.payload.actual_pc, &callee);
+    }
     snapshot_exit_info_set_fault_reference(
         info, snapshot_fault_reference_source_for_finding(&fault.payload),
-        fault.payload.access_pc, &fault.payload.site);
+        fault.payload.access_pc, &fault.payload.site, 0, &callee);
     g_snprintf(info->description, sizeof(info->description), "oracle violation: %s",
                provenance_fault_reason());
     /* Flush every worker-owned stream before authorizing the observation.
@@ -1534,7 +1544,7 @@ void snapshot_record_guest_normal_exit(CPUArchState *cpu_env, int exit_code, con
     info->exit_code = exit_code;
     snapshot_exit_info_capture(info, cpu_env);
     snapshot_exit_info_set_fault_reference(
-        info, SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE, 0, NULL);
+        info, SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE, 0, NULL, 0, NULL);
     snapshot_exit_info_set_reason(info, reason ? reason : "normal_exit");
     __atomic_store_n(&info->valid, 1, __ATOMIC_RELEASE);
 	log_msg("[snapshot] [exit] [normal] [entrypoint-hit %lu]\n",
@@ -5908,6 +5918,9 @@ static void snapshot_plan_attempt_log(
     char fault_valid[8] = "unknown";
     char fault_addr[2 + sizeof(target_ulong) * 2 + 1] = "unknown";
     char fault_image[65] = "unknown";
+    char callee_image[65] = "none";
+    uint64_t callee_offset = 0;
+    int fault_signal = 0;
     char fault_image_offset[17] = "unknown";
     const char *patch_exit = "unusable";
     const char *fault_source = "unknown";
@@ -5961,12 +5974,15 @@ static void snapshot_plan_attempt_log(
             g_snprintf(fault_addr, sizeof(fault_addr), "%lx",
                        (unsigned long)info->fault_addr);
             snapshot_fault_site_image_text(&info->fault_site, fault_image);
+            fault_signal = info->fault_signal;
+            snapshot_fault_site_image_text(&info->fault_callee_site, callee_image);
+            callee_offset = info->fault_callee_site.image_offset;
             g_snprintf(fault_image_offset, sizeof(fault_image_offset), "%llx",
                        (unsigned long long)info->fault_site.image_offset);
         }
     }
     committed = diagnostic->committed ? "true" : "false";
-    log_msg("[binradar] [plan-attempt] [version 2] [epoch %s] "
+    log_msg("[binradar] [plan-attempt] [version 3] [epoch %s] "
             "[attempt %s] [advisor-id %s] [family-id %s] "
             "[source-ordinal %s] [source-kind %s] "
             "[seed-semantics %s] [source-retained %s] "
@@ -5975,12 +5991,14 @@ static void snapshot_plan_attempt_log(
             "[patch0-exit %s] [patch0-fault-valid %s] "
             "[patch0-fault-source %s] [patch0-fault-addr %s] "
             "[patch0-fault-image %s] [patch0-fault-image-offset %s] "
+            "[patch0-fault-signal %d] [patch0-fault-callee-image %s] "
+            "[patch0-fault-callee-offset %" PRIx64 "] "
             "[attempt-result %s] [committed %s]\n",
             epoch, attempt_text, advisor_id, family_id, source_ordinal,
             source_kind, seed_semantics, retained, write_count, applied,
             snapshot_plan_attempt_read_witness_name(diagnostic), patch_site,
             patch_exit, fault_valid, fault_source, fault_addr,
-            fault_image, fault_image_offset,
+            fault_image, fault_image_offset, fault_signal, callee_image, callee_offset,
             binradar_forkserver_attempt_result_name((uint32_t)attempt_result),
             committed);
 }
@@ -6216,13 +6234,7 @@ static bool snapshot_replay_useful(const SnapshotPlanAttemptDiagnostic *diagnost
         diagnostic->patch0_applied && diagnostic->patch0_site_known &&
         diagnostic->patch0_site && diagnostic->patch0_exit_record_valid &&
         (!diagnostic->patch0_exit.crashed ||
-         (diagnostic->patch0_exit.fault_reference_valid &&
-          binradar_manager->poc_fault_valid &&
-          snapshot_fault_reference_equal(
-              diagnostic->patch0_exit.fault_addr,
-              &diagnostic->patch0_exit.fault_site,
-              binradar_manager->poc_fault_addr,
-              &binradar_manager->poc_fault_site)));
+         binradar_matches_poc(binradar_manager, &diagnostic->patch0_exit));
 }
 
 /* Copy the committed plan and register its patch-zero capture before
@@ -6244,8 +6256,7 @@ static void snapshot_replay_commit_plan(
     const SnapshotExitInfo *observed = &diagnostic->patch0_exit;
     BinradarReplayOutcome outcome = !observed->crashed
         ? BINRADAR_REPLAY_OUTCOME_NORMAL
-        : snapshot_fault_reference_equal(observed->fault_addr, &observed->fault_site,
-              binradar_manager->poc_fault_addr, &binradar_manager->poc_fault_site)
+        : binradar_matches_poc(binradar_manager, observed)
             ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH
             : BINRADAR_REPLAY_OUTCOME_OTHER_CRASH;
     if (!snapshot_replay_retain_plan(attempt, mod_manager->current, capture, outcome,

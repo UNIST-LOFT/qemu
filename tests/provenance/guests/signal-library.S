@@ -15,4 +15,24 @@ signal_dso_outer:
 signal_dso_leaf:
     jmp *%rdi
 .size signal_dso_leaf,.-signal_dso_leaf
+/* One main call, two faulting instructions in a local function and one
+ * fault in the exported function. Both functions have nonzero ranges. */
+.globl signal_dispatch
+.type signal_dispatch,@function
+signal_dispatch:
+    xor %eax,%eax
+    cmp $3,%edi
+    jne signal_local
+    mov (%rax),%eax
+    ret
+.size signal_dispatch,.-signal_dispatch
+.type signal_local,@function
+signal_local:
+    cmp $1,%edi
+    jne 1f
+    mov (%rax),%ecx
+    ret
+1:  mov (%rax),%edx
+    ret
+.size signal_local,.-signal_local
 .section .note.GNU-stack,"",@progbits

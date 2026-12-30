@@ -1178,6 +1178,7 @@ typedef struct {
     struct stat stamp;
     uint8_t image_id[32];
     GArray *segments;
+    GArray *func_ranges;
     bool hashed;
     bool verified;
     bool tainted;
@@ -1201,6 +1202,74 @@ static bool prov_same_image_stamp(const struct stat *a, const struct stat *b)
            a->st_size == b->st_size &&
            a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
            a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+typedef struct {
+    uint64_t start, end, prefix_end;
+} ProvFuncRange;
+
+static gint prov_compare_func_ranges(gconstpointer a, gconstpointer b)
+{
+    const ProvFuncRange *left = a, *right = b;
+    if (left->start != right->start) return left->start < right->start ? -1 : 1;
+    return left->end > right->end ? -1 : left->end < right->end;
+}
+
+/* Read optional symbols once from the same descriptor as the image digest.
+ * No symbol information is needed for an exact instruction RVA fallback. */
+static GArray *prov_image_functions(int fd, const Elf64_Ehdr *header, uint64_t size)
+{
+    uint64_t offset = le64_to_cpu(header->e_shoff);
+    uint16_t count = le16_to_cpu(header->e_shnum);
+    size_t bytes = count * sizeof(Elf64_Shdr);
+    if (!count || le16_to_cpu(header->e_shentsize) != sizeof(Elf64_Shdr) ||
+        offset > size || bytes > size - offset) return NULL;
+    g_autofree Elf64_Shdr *sections = g_new(Elf64_Shdr, count);
+    if (pread(fd, sections, bytes, offset) != bytes) return NULL;
+
+    GArray *ranges = g_array_new(false, false, sizeof(ProvFuncRange));
+    uint64_t budget = 1u << 20;
+    for (unsigned i = 0; i < count; i++) {
+        const Elf64_Shdr *section = &sections[i];
+        uint32_t type = le32_to_cpu(section->sh_type);
+        if (type != SHT_SYMTAB && type != SHT_DYNSYM) continue;
+        offset = le64_to_cpu(section->sh_offset);
+        uint64_t length = le64_to_cpu(section->sh_size);
+        if (le64_to_cpu(section->sh_entsize) != sizeof(Elf64_Sym) ||
+            offset > size || length > size - offset || length % sizeof(Elf64_Sym) ||
+            length / sizeof(Elf64_Sym) > budget) continue;
+        budget -= length / sizeof(Elf64_Sym);
+        while (length) {
+            Elf64_Sym symbols[256];
+            bytes = MIN(length, sizeof(symbols));
+            if (pread(fd, symbols, bytes, offset) != bytes) {
+                g_array_free(ranges, true);
+                return NULL;
+            }
+            for (size_t j = 0; j < bytes / sizeof(Elf64_Sym); j++) {
+                const Elf64_Sym *sym = &symbols[j];
+                unsigned kind = ELF64_ST_TYPE(sym->st_info);
+                uint64_t start = le64_to_cpu(sym->st_value);
+                uint64_t len = le64_to_cpu(sym->st_size);
+                /* GNU IFUNC uses ELF symbol type 10 on x86-64. */
+                if ((kind != STT_FUNC && kind != 10) ||
+                    le16_to_cpu(sym->st_shndx) == SHN_UNDEF || !len ||
+                    len > UINT64_MAX - start) continue;
+                ProvFuncRange range = { .start = start, .end = start + len };
+                g_array_append_val(ranges, range);
+            }
+            offset += bytes;
+            length -= bytes;
+        }
+    }
+    g_array_sort(ranges, prov_compare_func_ranges);
+    uint64_t end = 0;
+    for (unsigned i = 0; i < ranges->len; i++) {
+        ProvFuncRange *range = &g_array_index(ranges, ProvFuncRange, i);
+        end = MAX(end, range->end);
+        range->prefix_end = end;
+    }
+    return ranges;
 }
 
 static ProvImageIdentity *prov_image_identity(int fd)
@@ -1240,6 +1309,9 @@ static ProvImageIdentity *prov_image_identity(int fd)
         ProvExecSegment segment = {file_start & TARGET_PAGE_MASK,
             file_start + file_size, virtual_start & TARGET_PAGE_MASK};
         g_array_append_val(image->segments, segment);
+    }
+    if (image->segments->len) {
+        image->func_ranges = prov_image_functions(fd, &header, stamp.st_size);
     }
     g_ptr_array_add(prov_images, image);
     return image;
@@ -1411,17 +1483,46 @@ bool provenance_memcheck_pc_eligible(target_ulong pc)
     return range != NULL && !range->runtime && range->site_valid && !range->image->tainted;
 }
 
-bool provenance_memcheck_site(target_ulong pc, ProvenanceFaultSite *site)
+static bool prov_resolve_site(target_ulong pc, ProvenanceFaultSite *site, bool callee)
 {
     memset(site, 0, sizeof(*site));
     if (is_in_e9_exclude_region(pc)) return false;
-    if (prov_main_pc(pc)) return true;
+    if (prov_main_pc(pc)) return !callee;
     const ProvCodeMapping *range = prov_code_mapping(pc);
     if (range == NULL || !range->site_valid || range->image->tainted || pc < range->image_bias) return false;
     site->valid = true;
     memcpy(site->image_id, range->image->image_id, sizeof(site->image_id));
-    site->image_offset = pc - range->image_bias;
+    uint64_t rva = pc - range->image_bias;
+    site->image_offset = rva;
+    const GArray *functions = range->image->func_ranges;
+    if (!callee || !functions) return true;
+    unsigned low = 0, high = functions->len;
+    while (low < high) {
+        unsigned mid = low + (high - low) / 2;
+        if (g_array_index(functions, ProvFuncRange, mid).start <= rva) low = mid + 1;
+        else high = mid;
+    }
+    /* Prefix maxima bound the backwards walk even in a gap between symbols. */
+    uint64_t width = UINT64_MAX;
+    while (low) {
+        const ProvFuncRange *func = &g_array_index(functions, ProvFuncRange, --low);
+        if (func->prefix_end <= rva) break;
+        if (rva < func->end && func->end - func->start < width) {
+            width = func->end - func->start;
+            site->image_offset = func->start;
+        }
+    }
     return true;
+}
+
+bool provenance_memcheck_site(target_ulong pc, ProvenanceFaultSite *site)
+{
+    return prov_resolve_site(pc, site, false);
+}
+
+bool provenance_memcheck_callee_site(target_ulong pc, ProvenanceFaultSite *site)
+{
+    return prov_resolve_site(pc, site, true);
 }
 
 static bool prov_caller_reference_pc(CPUArchState *env, target_ulong *reference_pc,

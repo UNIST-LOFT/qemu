@@ -31,9 +31,11 @@ SnapshotFaultReferenceSource snapshot_fault_reference_source_for_finding(
 
 void snapshot_exit_info_set_fault_reference(
     SnapshotExitInfo *info, SnapshotFaultReferenceSource source,
-    target_ulong address, const ProvenanceFaultSite *site)
+    target_ulong address, const ProvenanceFaultSite *site, int32_t signal,
+    const ProvenanceFaultSite *callee)
 {
-    bool valid = source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL ||
+    bool valid = (source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL &&
+                  signal > 0 && signal <= UINT16_MAX) ||
                  source == SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS ||
                  source == SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST;
     if (info == NULL) return;
@@ -45,17 +47,39 @@ void snapshot_exit_info_set_fault_reference(
      * Unavailable observations use zero as their stable placeholder. */
     info->fault_addr = valid ? address : 0;
     info->fault_reference_valid = valid;
+    info->fault_signal = valid && source == SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL
+        ? signal : 0;
+    info->fault_callee_site = valid && !info->fault_site.valid && callee && callee->valid
+        ? *callee : (ProvenanceFaultSite){0};
 }
 
-bool snapshot_fault_reference_equal(uint64_t left_address,
-                                    const ProvenanceFaultSite *left,
-                                    uint64_t right_address,
-                                    const ProvenanceFaultSite *right)
+static bool snapshot_sites_equal(const ProvenanceFaultSite *left,
+                                 const ProvenanceFaultSite *right)
 {
-    if (left->valid != right->valid) return false;
-    if (!left->valid) return left_address == right_address;
-    return left->image_offset == right->image_offset &&
-        memcmp(left->image_id, right->image_id, sizeof(left->image_id)) == 0;
+    return left->valid == right->valid && (!left->valid ||
+        (left->image_offset == right->image_offset &&
+         memcmp(left->image_id, right->image_id, sizeof(left->image_id)) == 0));
+}
+
+bool snapshot_fault_reference_equal(SnapshotFaultIdentity left,
+                                    SnapshotFaultIdentity right)
+{
+    if (!left.valid || !right.valid || left.source != right.source ||
+        left.signal != right.signal) return false;
+    switch (left.source) {
+    case SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL:
+        if (left.signal <= 0 || left.signal > UINT16_MAX) return false;
+        break;
+    case SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS:
+    case SNAPSHOT_FAULT_REFERENCE_SYSCALL_REQUEST:
+        if (left.signal) return false;
+        break;
+    default:
+        return false;
+    }
+    return snapshot_sites_equal(left.site, right.site) &&
+        (left.site->valid ? !left.callee->valid : left.address == right.address) &&
+        snapshot_sites_equal(left.callee, right.callee);
 }
 
 void snapshot_fault_site_image_text(const ProvenanceFaultSite *site,

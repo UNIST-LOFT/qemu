@@ -86,6 +86,29 @@ uint32_t br_evidence_read_u32(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static SnapshotFaultIdentity binradar_result_identity(const PatchedResult *result)
+{
+    return (SnapshotFaultIdentity){result->fault_reference_valid,
+        result->fault_reference_source, result->fault_loc, &result->fault_site,
+        result->fault_signal, &result->fault_callee_site};
+}
+
+static SnapshotFaultIdentity binradar_poc_identity(const BinradarManager *manager)
+{
+    return (SnapshotFaultIdentity){manager->poc_fault_valid,
+        manager->poc_fault_source, manager->poc_fault_addr, &manager->poc_fault_site,
+        manager->poc_fault_signal, &manager->poc_fault_callee_site};
+}
+
+bool binradar_matches_poc(const BinradarManager *manager,
+                          const SnapshotExitInfo *info)
+{
+    SnapshotFaultIdentity observed = {info->fault_reference_valid,
+        info->fault_reference_source, info->fault_addr, &info->fault_site,
+        info->fault_signal, &info->fault_callee_site};
+    return snapshot_fault_reference_equal(observed, binradar_poc_identity(manager));
+}
+
 static void br_evidence_append_u16(GByteArray *out, uint16_t value)
 {
     uint8_t bytes[2] = {(uint8_t)value, (uint8_t)(value >> 8)};
@@ -287,10 +310,11 @@ bool binradar_cache_feedback_write(
     char *metadata_name = g_strconcat(stem, ".sbsv", NULL);
     g_free(stem);
     GString *metadata = g_string_new(NULL);
-    const bool same_fault = run->is_crash &&
-        run->fault_reference_valid && manager->poc_fault_valid &&
-        snapshot_fault_reference_equal(run->fault_loc, &run->fault_site,
-            manager->poc_fault_addr, &manager->poc_fault_site);
+    const bool same_fault = run->is_crash && snapshot_fault_reference_equal(
+        binradar_result_identity(run), binradar_poc_identity(manager));
+    char callee_image[65], poc_callee_image[65];
+    snapshot_fault_site_image_text(&run->fault_callee_site, callee_image);
+    snapshot_fault_site_image_text(&manager->poc_fault_callee_site, poc_callee_image);
     char fault_image[65], poc_fault_image[65];
     snapshot_fault_site_image_text(&run->fault_site, fault_image);
     snapshot_fault_site_image_text(&manager->poc_fault_site, poc_fault_image);
@@ -300,7 +324,7 @@ bool binradar_cache_feedback_write(
         ? mutation->write_count : 0;
 
     g_string_append_printf(metadata,
-        "[binradar-feedback] [version 4] [iteration %u] [patch %u] "
+        "[binradar-feedback] [version 5] [iteration %u] [patch %u] "
         "[snapshot-file %s] [snapshot-count %u] [branches ",
         iteration, patch_id, snapshot_name, branches->len);
     if (branches->len == 0) g_string_append(metadata, "none");
@@ -315,7 +339,10 @@ bool binradar_cache_feedback_write(
         "[poc-fault-source %s] [same-fault %s] [result %s] "
         "[mutation-writes %u] [fault-image %s] [fault-image-offset %" PRIx64 "] "
         "[poc-fault-image %s] [poc-fault-image-offset %" PRIx64 "] "
-        "[finding-stopped %s] [poc-finding-stopped %s]\n",
+        "[finding-stopped %s] [poc-finding-stopped %s] "
+        "[fault-signal %d] [poc-fault-signal %d] "
+        "[fault-callee-image %s] [fault-callee-offset %" PRIx64 "] "
+        "[poc-fault-callee-image %s] [poc-fault-callee-offset %" PRIx64 "]\n",
         run->is_crash ? "crash" : "normal", run->fault_loc,
         run->fault_reference_valid ? "true" : "false",
         snapshot_fault_reference_source_name(run->fault_reference_source),
@@ -326,7 +353,11 @@ bool binradar_cache_feedback_write(
         poc_fault_image, manager->poc_fault_site.valid
             ? manager->poc_fault_site.image_offset : 0,
         run->finding_stopped ? "true" : "false",
-        manager->poc_finding_stopped ? "true" : "false");
+        manager->poc_finding_stopped ? "true" : "false",
+        run->fault_signal, manager->poc_fault_signal,
+        callee_image, run->fault_callee_site.valid ? run->fault_callee_site.image_offset : 0,
+        poc_callee_image, manager->poc_fault_callee_site.valid
+            ? manager->poc_fault_callee_site.image_offset : 0);
 
     for (uint32_t i = 0; mutation != NULL &&
                          i < mutation->write_count; i++) {
@@ -526,6 +557,8 @@ void binradar_cache_record_outcome(BinradarManager *manager,
     result->fault_reference_source = info->fault_reference_source;
     result->fault_loc = info->fault_addr;
     result->fault_site = info->fault_site;
+    result->fault_signal = info->fault_signal;
+    result->fault_callee_site = info->fault_callee_site;
     result->fault_reference_valid = info->fault_reference_valid != 0;
 }
 
@@ -546,6 +579,8 @@ void binradar_cache_materialize(BinradarManager *manager,
         result->fault_reference_source = info->fault_reference_source;
         result->fault_loc = info->fault_addr;
         result->fault_site = info->fault_site;
+        result->fault_signal = info->fault_signal;
+        result->fault_callee_site = info->fault_callee_site;
         result->fault_reference_valid = info->fault_reference_valid != 0;
     }
 }
@@ -607,14 +642,10 @@ bool binradar_cache_commit(BinradarManager *manager)
         if ((!result->is_crash && result->fault_site.valid) ||
             result->is_crash != representative_result->is_crash ||
             result->finding_stopped != representative_result->finding_stopped ||
-            result->fault_reference_valid !=
-                representative_result->fault_reference_valid ||
-            result->fault_reference_source !=
-                representative_result->fault_reference_source ||
+            (!result->is_crash && (result->fault_signal || result->fault_callee_site.valid)) ||
             (result->is_crash && !snapshot_fault_reference_equal(
-                result->fault_loc, &result->fault_site,
-                representative_result->fault_loc,
-                &representative_result->fault_site))) {
+                binradar_result_identity(result),
+                binradar_result_identity(representative_result)))) {
             log_msg("[binradar] [evidence] [error inconsistent-group] "
                     "[iter %d] [patch %u]\n", cur_iter, patch);
             goto out;
@@ -644,6 +675,7 @@ bool binradar_cache_commit(BinradarManager *manager)
             ? BR_EVIDENCE_GROUP_BRANCH_NULL : 0;
         if (result->fault_site.valid) flags |= BR_EVIDENCE_GROUP_FAULT_SITE;
         if (result->finding_stopped) flags |= BR_EVIDENCE_GROUP_FINDING_STOP;
+        if (result->fault_callee_site.valid) flags |= BR_EVIDENCE_GROUP_CALLEE_SITE;
         uint32_t branch_count = result->br_taken != NULL
             ? result->br_taken->len : 0;
 
@@ -657,6 +689,11 @@ bool binradar_cache_commit(BinradarManager *manager)
         if (result->fault_site.valid) {
             g_byte_array_append(payload, result->fault_site.image_id, 32);
             br_evidence_append_u64(payload, result->fault_site.image_offset);
+        }
+        if (result->is_crash) br_evidence_append_u16(payload, result->fault_signal);
+        if (result->fault_callee_site.valid) {
+            g_byte_array_append(payload, result->fault_callee_site.image_id, 32);
+            br_evidence_append_u64(payload, result->fault_callee_site.image_offset);
         }
 
         uint8_t packed = 0;
@@ -734,6 +771,8 @@ out:
         const PatchedResult *baseline = &manager->current->patch_results[0];
         manager->poc_fault_valid = baseline->is_crash;
         manager->poc_finding_stopped = baseline->finding_stopped;
+        manager->poc_fault_signal = baseline->fault_signal;
+        manager->poc_fault_callee_site = baseline->fault_callee_site;
         manager->poc_fault_source = baseline->is_crash
             ? baseline->fault_reference_source
             : SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
@@ -2443,9 +2482,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     record->finding_stopped = outcome->finding_stopped != 0;
     record->outcome = !outcome->crashed
         ? BINRADAR_REPLAY_OUTCOME_NORMAL
-        : snapshot_fault_reference_equal(
-              outcome->fault_addr, &outcome->fault_site,
-              manager->poc_fault_addr, &manager->poc_fault_site)
+        : binradar_matches_poc(manager, outcome)
             ? BINRADAR_REPLAY_OUTCOME_TARGET_CRASH
             : BINRADAR_REPLAY_OUTCOME_OTHER_CRASH;
     binradar_replay_record_add(manager, record);

@@ -31,6 +31,8 @@ typedef struct SnapshotExitInfo {
     /* Normalized guest instruction identity used by probe/cache/evidence. */
     target_ulong fault_addr;
     ProvenanceFaultSite fault_site;
+    int32_t fault_signal;
+    ProvenanceFaultSite fault_callee_site;
     uint32_t fault_reference_valid;
     SnapshotFaultReferenceSource fault_reference_source;
     /* Data addresses are diagnostic, never compared to the oracle PC. */
@@ -126,11 +128,20 @@ SnapshotFaultReferenceSource snapshot_fault_reference_source_for_finding(
     const ProvFindingRecord *finding);
 void snapshot_exit_info_set_fault_reference(
     SnapshotExitInfo *info, SnapshotFaultReferenceSource source,
-    target_ulong address, const ProvenanceFaultSite *site);
-bool snapshot_fault_reference_equal(uint64_t left_address,
-                                    const ProvenanceFaultSite *left,
-                                    uint64_t right_address,
-                                    const ProvenanceFaultSite *right);
+    target_ulong address, const ProvenanceFaultSite *site, int32_t signal,
+    const ProvenanceFaultSite *callee);
+
+typedef struct SnapshotFaultIdentity {
+    bool valid;
+    SnapshotFaultReferenceSource source;
+    uint64_t address;
+    const ProvenanceFaultSite *site;
+    int32_t signal;
+    const ProvenanceFaultSite *callee;
+} SnapshotFaultIdentity;
+
+bool snapshot_fault_reference_equal(SnapshotFaultIdentity left,
+                                    SnapshotFaultIdentity right);
 /* Writes "none" or the lowercase SHA-256 identity, including terminator. */
 void snapshot_fault_site_image_text(const ProvenanceFaultSite *site,
                                     char text[65]);

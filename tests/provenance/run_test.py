@@ -300,7 +300,7 @@ TESTS: list[dict[str, Any]] = [
          fs_max_attempts=2, timeout=120, fs_compaction_only=True,
          fault_reference=dict(valid="true", source="provenance-access"),
          note="a real forkserver child publishes its deferred access PC in "
-              "compact v5 evidence; the fixture stops once the baseline "
+              "compact v6 evidence; the fixture stops once the baseline "
               "attempt is committed instead of draining 486 mutation plans"),
     dict(name="t48_sticky_first_finding", mode="mem", rc=(0,),
          verdict="crash",
@@ -484,7 +484,7 @@ BASE_ENV = {
     "BINRADAR_FORKSERVER_ENABLE": "0",
     "E9_EXCLUDE_RANGES": "",
     "BINRADAR_MEMCHECK_ENABLE": "1",
-    "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
+    "BINRADAR_MEMCHECK_POLICY": "coverage-v9",
     "E9_RELOCATED_INSTRUCTIONS": "",
     "E9_RELOCATED_CALL_JUMPS": "",
     "E9_ORIGINAL_ENTRYPOINT": "",
@@ -683,6 +683,7 @@ for mode in ("mem", "sym"):
     for suffix in (".orig", ".brpatched", ".brcached"):
         for case, return_symbol in (
                 ("direct", "library_call_return"),
+                ("null", "library_call_return"),
                 ("nested", "library_nested_return"),
                 ("relocated", "library_relocated_return"),
                 ("callback", "library_callback_return"),
@@ -692,7 +693,7 @@ for mode in ("mem", "sym"):
             # cases exercise distinct call-stack behavior in both modes.
             if suffix != ".orig" and (mode != "mem" or case != "direct"):
                 continue
-            signal = case in ("signal", "no_caller_signal")
+            signal = case in ("signal", "no_caller_signal", "null")
             spec = dict(
                 name="t85_library_coverage_" + case + "_" + mode + suffix,
                 guest=("t85_library_coverage_" + case if return_symbol is None
@@ -707,6 +708,8 @@ for mode in ("mem", "sym"):
                     "guest-signal" if signal else "provenance-access")))
             if return_symbol:
                 spec["reference_pc_symbol"] = return_symbol
+                if case in ("direct", "null"):
+                    spec.update(callee_binary="libcoverage.so", callee_symbol="coverage_span")
                 if not signal:
                     spec["access_pc_symbol"] = return_symbol
             elif signal:
@@ -830,7 +833,7 @@ for case, mode in (("deferred", "mem"), ("deferred", "sym"),
                      raw_pc_symbol="e9_raw_model",
                      reference_pc_symbol="e9_original_model",
                      fault_reference=dict(valid="true", source="provenance-access")))
-for policy in ("coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"):
+for policy in ("coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7", "coverage-v8"):
     TESTS.append(dict(name="t88_old_policy_rejected_" + policy, guest="t88_e9_identity",
                      mode="mem", args=["signal"], rc=(1,), verdict=None,
                      finding=None, env={"BINRADAR_MEMCHECK_POLICY": policy},
@@ -867,6 +870,12 @@ for mode in ("mem", "sym"):
         entrypoint_symbol="signal_root_entry", raw_pc_symbol="signal_data_pc",
         reference_pc_symbol="signal_data_return", distinct_raw_reference=True,
         fault_reference=dict(valid="true", source="guest-signal")))
+
+for case, symbol in (("1", "signal_local"), ("2", "signal_local"), ("3", "signal_dispatch")):
+    TESTS.append(dict(name="t94_signal_callee_" + case, guest="t94_signal_shadow",
+                      args=[case], mode="mem", rc=(-11, 139), verdict="crash", finding=None,
+                      reference_pc_symbol="signal_dispatch_return", callee_symbol=symbol,
+                      fault_reference=dict(valid="true", source="guest-signal")))
 
 # An E9 ELF entry is an excluded initialization wrapper, not a main root.
 # Only authenticated original-entry metadata plus execution of that exact PC
@@ -1081,14 +1090,15 @@ def parse_crash_reason(out):
 def parse_fault_references(out):
     return [
         dict(valid=valid, source=source, address=int(address, 16),
-             image=None if image in ("", "none") else image,
-             image_offset=int(offset or "0", 16))
-        for valid, source, address, image, offset in re.findall(
-            r"^\[snapshot\] \[fault-reference\] \[version [23]\] "
+             image=None if image == "none" else image, image_offset=int(offset, 16),
+             signal=int(signal), callee=callee, callee_offset=int(callee_offset, 16))
+        for valid, source, address, image, offset, signal, callee, callee_offset in re.findall(
+            r"^\[snapshot\] \[fault-reference\] \[version 4\] "
             r"\[valid (true|false)\] \[source ([^\]]+)\] "
-            r"\[address ([0-9a-fA-F]+)\]"
-            r"(?: \[image (none|[0-9a-f]{64})\] \[image-offset ([0-9a-f]+)\])?$",
-            out, re.MULTILINE)
+            r"\[address ([0-9a-fA-F]+)\] "
+            r"\[image (none|[0-9a-f]{64})\] \[image-offset ([0-9a-f]+)\] "
+            r"\[signal ([0-9]+)\] \[callee-image (none|[0-9a-f]{64})\] "
+            r"\[callee-offset ([0-9a-f]+)\]$", out, re.MULTILINE)
     ]
 
 
@@ -1608,8 +1618,8 @@ def run_forkserver(test, guest, qemu, workdir):
                 with open(evidence_path, "rb") as stream:
                     _, version, _, _ = binradar_evidence.HEADER_STRUCT.unpack(
                         stream.read(binradar_evidence.HEADER_STRUCT.size))
-                if version != 5:
-                    raise RuntimeError(f"coverage-v8 requires compact v5, got v{version}")
+                if version != 6:
+                    raise RuntimeError(f"coverage-v9 requires compact v6, got v{version}")
                 evidence = list(binradar_evidence.read_binradar(
                     evidence_path))
         return (proc.returncode, child_status, stderr_text, evidence,
@@ -1670,6 +1680,12 @@ def run_test(test, guests_dir, workdir, qemu):
     if test.get("prefix_finding_symbol"):
         symbol = test["prefix_finding_symbol"]
         test["_prefix_pc"] = resolve_symbols(guest, {symbol})[symbol]
+    if test.get("callee_symbol"):
+        image = os.path.join(workdir, test.get("callee_binary", "libsignal.so"))
+        with open(image, "rb") as stream:
+            test["_callee_image"] = hashlib.sha256(stream.read()).hexdigest()
+        symbol = test["callee_symbol"]
+        test["_callee_offset"] = resolve_symbols(image, {symbol})[symbol]
     if test.get("site_binary"):
         image = os.path.join(workdir, test["site_binary"])
         with open(image, "rb") as stream:
@@ -1729,6 +1745,12 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
             problems.append("canonical identity overwrote or lost raw diagnostic PC")
         if test.get("distinct_raw_reference") and test["_raw_pc"] == test["_reference_pc"]:
             problems.append("fixture does not distinguish raw data PC from canonical main PC")
+    if test.get("callee_symbol"):
+        references = parse_fault_references(out)
+        signal = 11 if test["fault_reference"]["source"] == "guest-signal" else 0
+        if not references or any(ref["signal"] != signal or ref["callee"] != test["_callee_image"] or
+                                 ref["callee_offset"] != test["_callee_offset"] for ref in references):
+            problems.append("unwound fault does not identify the signal and enclosing DSO function")
     if test.get("site_binary"):
         references = parse_fault_references(out)
         if not references or any(reference["image"] != test["_site_image"] or
@@ -1976,11 +1998,11 @@ def check(test, rc, fs_status, out, evidence=None, probe_text="",
             for group in iteration.groups if group.outcome == "crash"
         ]
         if any(source != test["fault_reference"]["source"] for source in compact_sources):
-            problems.append("compact v5 source disagrees with independent expected origin")
+            problems.append("compact v6 source disagrees with independent expected origin")
         if any(group.finding_stopped != (group.source in (
                 "provenance-access", "syscall-request"))
                for iteration in (evidence or []) for group in iteration.groups):
-            problems.append("compact v5 stop flag disagrees with source/outcome")
+            problems.append("compact v6 stop flag disagrees with source/outcome")
         if test.get("compact_normal_control"):
             # This toy has no patch site: the normal second child is correctly
             # discarded, not committed as invented canonical evidence.

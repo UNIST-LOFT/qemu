@@ -86,6 +86,9 @@ int main(int argc, char **argv)
                          :
                          : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory");
     } else {
+        /* Keep the exact same CALL and DSO instruction for both the
+         * allocation-bound finding and the null-pointer guest signal. */
+        if (strcmp(mode, "null") == 0) data = NULL;
         __asm__ volatile("call coverage_span@PLT\n"
                          ".global library_call_return\nlibrary_call_return:"
                          : "=a"(value), "+D"(data)

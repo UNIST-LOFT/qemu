@@ -32,6 +32,8 @@ typedef struct PatchedResult {
     SnapshotFaultReferenceSource fault_reference_source;
     uint64_t fault_loc;
     ProvenanceFaultSite fault_site;
+    int32_t fault_signal;
+    ProvenanceFaultSite fault_callee_site;
 } PatchedResult;
 
 typedef struct BinradarResult {
@@ -188,7 +190,12 @@ typedef struct BinradarManager {
     SnapshotFaultReferenceSource poc_fault_source;
     target_ulong poc_fault_addr;
     ProvenanceFaultSite poc_fault_site;
+    int32_t poc_fault_signal;
+    ProvenanceFaultSite poc_fault_callee_site;
 } BinradarManager;
+
+bool binradar_matches_poc(const BinradarManager *manager,
+                          const SnapshotExitInfo *info);
 
 /* Borrowed only for one synchronous feedback commit. */
 typedef struct BinradarMutationFeedbackView {
@@ -326,7 +333,7 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind);
 /* FILTER and VERIFIER retain v1. BINRADAR v5 keeps v4 source/site layout
  * and authenticates oracle-only termination with FINDING_STOP. */
 #define BR_EVIDENCE_VERSION 1u
-#define BR_EVIDENCE_VERSION_BINRADAR 5u
+#define BR_EVIDENCE_VERSION_BINRADAR 6u
 #define BR_EVIDENCE_KIND_FILTER 1u
 #define BR_EVIDENCE_KIND_BINRADAR 3u
 #define BR_EVIDENCE_RECORD_FILTER 1u
@@ -339,6 +346,7 @@ bool br_evidence_write_header(FILE *fp, uint16_t kind);
 #define BR_EVIDENCE_GROUP_BRANCH_NULL 1u
 #define BR_EVIDENCE_GROUP_FAULT_SITE 2u
 #define BR_EVIDENCE_GROUP_FINDING_STOP 4u
+#define BR_EVIDENCE_GROUP_CALLEE_SITE (1u << 3)
 #define BR_EVIDENCE_OUTCOME_NORMAL 1u
 #define BR_EVIDENCE_OUTCOME_CRASH 2u
 

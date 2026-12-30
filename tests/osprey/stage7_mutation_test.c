@@ -2942,11 +2942,11 @@ static void test_cached_request_evidence(void)
     rewind(manager.evidence_file);
     uint8_t encoded[128];
     size_t encoded_size = fread(encoded, 1, sizeof(encoded), manager.evidence_file);
-    CHECK(encoded_size == 101 && br_evidence_read_u16(encoded + 8) == 5 &&
+    CHECK(encoded_size == 103 && br_evidence_read_u16(encoded + 8) == 6 &&
               br_evidence_read_u16(encoded + 38) == 3 &&
               encoded[36] == BR_EVIDENCE_OUTCOME_CRASH && encoded[37] == 7 &&
               memcmp(encoded + 56, info.fault_site.image_id, 32) == 0,
-          "canonical v5 authenticates a requested DSO finding stop");
+          "canonical v6 authenticates a requested DSO finding stop");
     CHECK(fseek(manager.evidence_file, 0, SEEK_END) == 0,
           "request evidence resumes at the committed boundary");
     long committed_end = ftell(manager.evidence_file);
@@ -3041,6 +3041,10 @@ static void test_cached_artifact_fault_oracle(void)
             memset(baseline.fault_site.image_id, 0xab, 32);
         }
         if (scenario == 1) {
+            baseline.fault_signal = TARGET_SIGSEGV;
+            baseline.fault_callee_site.valid = true;
+            baseline.fault_callee_site.image_offset = 0x100;
+            memset(baseline.fault_callee_site.image_id, 0xab, 32);
             SnapshotExitInfo invalid = baseline;
             invalid.fault_reference_source = SNAPSHOT_FAULT_REFERENCE_UNAVAILABLE;
             binradar_cache_record_outcome(&manager, 0, &invalid);
@@ -3070,6 +3074,17 @@ static void test_cached_artifact_fault_oracle(void)
         const uint8_t snapshot[] = {'B', 'R', 'C', 'H'};
         g_byte_array_append(manager.cache_bytes, snapshot, sizeof(snapshot));
         GArray *branches = g_array_new(FALSE, FALSE, sizeof(int));
+        if (scenario == 1) {
+            SnapshotExitInfo other = baseline;
+            CHECK(binradar_matches_poc(&manager, &other), "identical callee and signal match");
+            other.fault_signal = TARGET_SIGABRT;
+            CHECK(!binradar_matches_poc(&manager, &other), "different signals at one caller differ");
+            other = baseline;
+            other.fault_callee_site.image_offset++;
+            CHECK(!binradar_matches_poc(&manager, &other), "distinct DSO functions at one caller differ");
+            other.fault_callee_site.valid = false;
+            CHECK(!binradar_matches_poc(&manager, &other), "missing callee is not a wildcard");
+        }
         for (iteration = 2; iteration <= 3; iteration++) {
             for (uint32_t patch = 0; patch <= 1; patch++) {
                 const bool matching = patch == (iteration == 2 ? 1u : 0u);
@@ -3080,6 +3095,8 @@ static void test_cached_artifact_fault_oracle(void)
                     info.fault_reference_source =
                         SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS;
                     info.fault_addr = 0x7777;
+                    info.fault_signal = 0;
+                    info.fault_callee_site = (ProvenanceFaultSite){0};
                     info.fault_site = (ProvenanceFaultSite){0};
                 } else if (info.fault_site.valid) {
                     /* DSO identity matches despite a different load address. */
@@ -3179,6 +3196,7 @@ static void test_patch_zero_feedback_retention(void)
     SnapshotExitInfo baseline = {
         .valid = 1, .crashed = 1, .fault_reference_valid = 1,
         .fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL,
+        .fault_signal = TARGET_SIGSEGV,
         .fault_addr = 0x401234,
     };
     binradar_cache_record_outcome(&manager, 0, &baseline);
@@ -3352,7 +3370,7 @@ static void test_cached_feedback_writer(void)
                                                     expected_results[patch - 1]);
             CHECK(strstr(metadata, classification) != NULL,
                   "feedback classification matches POC fault location");
-            CHECK(strstr(metadata, "[binradar-feedback] [version 4]") != NULL &&
+            CHECK(strstr(metadata, "[binradar-feedback] [version 5]") != NULL &&
                   strstr(metadata, patch == 1
                       ? "[finding-stopped false] [poc-finding-stopped true]"
                       : "[finding-stopped true] [poc-finding-stopped true]") != NULL,
@@ -3421,11 +3439,13 @@ static void test_cached_feedback_writer(void)
         zero->is_crash = true;
         zero->fault_reference_valid = true;
         zero->fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        zero->fault_signal = TARGET_SIGSEGV;
         zero->finding_stopped = false;
         zero->fault_loc = 0;
         manager.poc_fault_valid = true;
         manager.poc_finding_stopped = false;
         manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        manager.poc_fault_signal = TARGET_SIGSEGV;
         manager.poc_fault_addr = 0;
         CHECK(binradar_cache_feedback_write(
                   &manager, 3, 3, branches, &mutation),
@@ -3451,13 +3471,13 @@ static void test_cached_feedback_writer(void)
         unlink(zero_path);
         g_free(zero_path);
         g_free(zero_name);
-        /* Spatial equality stays independent of fault source: a real signal at
-         * the same PC as a finding-stopped baseline is still same-fault. */
         zero->is_crash = true;
         zero->fault_reference_valid = true;
         zero->fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        zero->fault_signal = TARGET_SIGSEGV;
         zero->finding_stopped = false;
         zero->fault_loc = 0x1234;
+        manager.poc_fault_signal = 0;
         manager.poc_fault_valid = true;
         manager.poc_finding_stopped = true;
         manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_PROVENANCE_ACCESS;
@@ -3471,10 +3491,10 @@ static void test_cached_feedback_writer(void)
         zero_path = g_build_filename(directory, zero_name, NULL);
         CHECK(g_file_get_contents(zero_path, &zero_metadata,
                                   &zero_metadata_size, NULL) &&
-              strstr(zero_metadata, "[same-fault true]") != NULL &&
-              strstr(zero_metadata, "[result malicious]") != NULL &&
+              strstr(zero_metadata, "[same-fault false]") != NULL &&
+              strstr(zero_metadata, "[result ignored]") != NULL &&
               strstr(zero_metadata, "[finding-stopped false] [poc-finding-stopped true]") != NULL,
-              "mixed-source same-PC crash preserves spatial same-fault equality");
+              "mixed-source same-PC crash is not the baseline fault");
         g_free(zero_metadata);
         zero_metadata = NULL;
         zero_snapshot = g_strdup("iteration-00000003-patch-00000003.brch");
@@ -3894,6 +3914,7 @@ static void test_symbolic_feedback_matches_applied_plan(void)
         manager.feedback_dir = directory;
         manager.poc_fault_valid = true;
         manager.poc_fault_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL;
+        manager.poc_fault_signal = TARGET_SIGSEGV;
         manager.poc_fault_addr = 0x1234;
         manager.cache_bytes = g_byte_array_new();
         g_byte_array_append(manager.cache_bytes, snapshot, sizeof(snapshot));
@@ -3903,6 +3924,7 @@ static void test_symbolic_feedback_matches_applied_plan(void)
             result->patch_id = patch;
             result->representative = patch;
             result->is_crash = patch == 2;
+            result->fault_signal = result->is_crash ? TARGET_SIGSEGV : 0;
             result->fault_reference_valid = result->is_crash;
             result->fault_reference_source = result->is_crash
                 ? SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL
@@ -4797,6 +4819,7 @@ static void test_replay_cache_neutral_and_eligibility(void)
     SnapshotExitInfo crash = {
         .valid = 1, .crashed = 1, .fault_reference_valid = 1,
         .fault_reference_source = SNAPSHOT_FAULT_REFERENCE_GUEST_SIGNAL,
+        .fault_signal = TARGET_SIGSEGV,
         .fault_addr = 0x1234,
     };
     char *directory = g_dir_make_tmp("binradar-replay-cache-XXXXXX", NULL);
