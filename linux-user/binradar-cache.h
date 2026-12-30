@@ -4,6 +4,7 @@
 #include "snapshot-mutation.h"
 #include "snapshot-observation.h"
 #include "sbsv.h"
+#include "binradar-gpe.h"
 
 #define BRCACHE_SNAPSHOT_MAGIC 0x48435242u
 #define BRCACHE_SNAPSHOT_VERSION 4u
@@ -46,6 +47,7 @@ typedef enum BinradarCacheFamily {
     BRCACHE_FAMILY_NONE,
     BRCACHE_FAMILY_GENERIC,
     BRCACHE_FAMILY_CWE805,
+    BRCACHE_FAMILY_GPE,
 } BinradarCacheFamily;
 
 typedef enum BinradarCaptureStatus {
@@ -116,6 +118,8 @@ typedef struct BinradarCachePredicate {
     GArray *expr_nodes;
     uint32_t expr_root;
     uint32_t stack_bytes;
+    BrGpeProgram *gpe_program;
+    GBytes *gpe_descriptor;
 } BinradarCachePredicate;
 
 typedef struct BinradarPatchSelector {
@@ -159,6 +163,9 @@ typedef struct BinradarManager {
     bool cache_enabled;
     bool cache_inference_enabled;
     BinradarCacheFamily cache_family;
+    BrGpePlan gpe_plan;
+    uint8_t gpe_binding[BRGPE_BINDING_SIZE];
+    uint32_t gpe_capture_iteration;
     BinradarCachePredicate *cache_predicates;
     uint32_t cache_predicate_count;
     uint32_t cache_stack_size;

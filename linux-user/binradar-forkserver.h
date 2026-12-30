@@ -20,6 +20,8 @@
  * remaining_plans is the number of mutation plans that have not been executed
  * yet, including the plan popped for the next attempt. */
 #define BINRADAR_FORKSERVER_PROTOCOL_V6 0x41464c05u
+#define BINRADAR_FORKSERVER_PROTOCOL_GPE 0x41464c0cu
+#define BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY 0x41464c0du
 /* Resident patch-zero mode has an independent command protocol so generation
  * completion and service termination are distinct.  Ordinary
  * directed/binradar peers retain v6 and its five-word summary.
@@ -103,6 +105,7 @@ typedef struct BinradarForkserverDriver {
     int status_fd;
     int cancel_fd;
     bool replay_mode;
+    bool gpe_mode;
     /* CASE only: generation keeps its existing child and attempt caps. */
     bool replay_case;
     uint32_t request_id;

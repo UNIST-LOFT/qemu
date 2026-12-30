@@ -306,7 +306,9 @@ bool binradar_cache_feedback_write(
                                  iteration, patch_id);
     GByteArray *stored = binradar_capture_encode(manager->cache_bytes);
     char *snapshot_name = g_strconcat(stem,
-        stored == manager->cache_bytes ? ".brch" : ".brch.zlib", NULL);
+        manager->cache_family == BRCACHE_FAMILY_GPE
+            ? (stored == manager->cache_bytes ? ".brgc" : ".brgc.zlib")
+            : (stored == manager->cache_bytes ? ".brch" : ".brch.zlib"), NULL);
     char *metadata_name = g_strconcat(stem, ".sbsv", NULL);
     g_free(stem);
     GString *metadata = g_string_new(NULL);
@@ -484,6 +486,29 @@ bool binradar_cache_publish_selector(BinradarManager *manager,
     if (!manager->cache_enabled) {
         binradar_cache_patch_id(manager, (int)patch_id);
         binradar_cache_iteration(manager, (int)iteration);
+        return true;
+    }
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        static const uint8_t neutral[] = {'G', 'P', 'E', 1, 0};
+        gsize length = sizeof(neutral);
+        const void *bytes = neutral;
+        if (patch_id) {
+            if (patch_id > manager->cache_predicate_count ||
+                manager->cache_predicates[patch_id].gpe_descriptor == NULL) return false;
+            bytes = g_bytes_get_data(manager->cache_predicates[patch_id].gpe_descriptor,
+                                     &length);
+        }
+        if (!iteration || length > manager->selector->descriptor_capacity ||
+            manager->selector_size < offsetof(BinradarPatchSelector, descriptor) + length)
+            return false;
+        manager->selector->iteration = 0;
+        __sync_synchronize();
+        memcpy(manager->selector->descriptor, bytes, length);
+        manager->selector->descriptor_length = length;
+        manager->gpe_capture_iteration = iteration;
+        manager->selector->patch_id = patch_id;
+        __sync_synchronize();
+        manager->selector->iteration = iteration;
         return true;
     }
     const char *descriptor = patch_id == 0 ? "p0" :
@@ -801,8 +826,9 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager,
     sbsv_row *row = NULL;
     if (log_results) log_msg("[binradar] [patch-res] %s\n", line);
     sbsv_parser_parse_line_detached(manager->patch_result_parser, line, 0, &row);
-    int cur_iter = binradar_cache_iteration(manager, -1);
-    if (manager->replay_mode &&
+    long long cur_iter = manager->cache_family == BRCACHE_FAMILY_GPE && manager->selector
+        ? manager->selector->iteration : binradar_cache_iteration(manager, -1);
+    if ((manager->replay_mode || manager->cache_family == BRCACHE_FAMILY_GPE) &&
         (row == NULL || strcmp(sbsv_row_schema_name(row), "patch") != 0)) {
         manager->capture_status = BRCACHE_CAPTURE_INVALID;
     }
@@ -812,7 +838,17 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager,
             long long patch_id = sbsv_row_get_int(row, "id", NULL);
             long long br = sbsv_row_get_int(row, "br", NULL);
             long long iter = sbsv_row_get_int(row, "v", NULL);
-            if (manager->replay_mode &&
+            if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+                char expected[128];
+                g_snprintf(expected, sizeof(expected),
+                    "[patch] [id %lld] [br %lld] [v %lld]", patch_id, br, iter);
+                if (strcmp(line, expected) || manager->line_idx != strlen(expected) + 1) {
+                    manager->capture_status = BRCACHE_CAPTURE_INVALID;
+                    sbsv_row_free(row);
+                    return;
+                }
+            }
+            if ((manager->replay_mode || manager->cache_family == BRCACHE_FAMILY_GPE) &&
                 (iter != cur_iter || manager->selector == NULL ||
                  patch_id != manager->selector->patch_id || br < 0 || br > 2)) {
                 manager->capture_status = BRCACHE_CAPTURE_INVALID;
@@ -820,7 +856,7 @@ static void binradar_manager_handle_patch_line(BinradarManager *manager,
                 return;
             }
             if (iter != cur_iter) {
-                log_msg("[binradar] [iter-mismatch] [v %lld] [iter %d] [id %lld] [br %lld]\n", iter, cur_iter, patch_id, br);
+                log_msg("[binradar] [iter-mismatch] [v %lld] [iter %lld] [id %lld] [br %lld]\n", iter, cur_iter, patch_id, br);
                 sbsv_row_free(row);
                 return;
             }
@@ -846,9 +882,12 @@ static void binradar_manager_handle_patch_bytes(BinradarManager *manager,
                                                 bool log_results) {
     for (size_t i = 0; i < len; i++) {
         char c = buf[i];
+        if (c == '\0' && manager->cache_family == BRCACHE_FAMILY_GPE)
+            manager->capture_status = BRCACHE_CAPTURE_INVALID;
 
         if (manager->line_idx + 1 >= sizeof(manager->line_buf)) {
-            if (manager->replay_mode) manager->capture_status = BRCACHE_CAPTURE_INVALID;
+            if (manager->replay_mode || manager->cache_family == BRCACHE_FAMILY_GPE)
+                manager->capture_status = BRCACHE_CAPTURE_INVALID;
             // Line too long, reset buffer
             manager->line_buf[manager->line_idx] = '\0';
             binradar_manager_handle_patch_line(manager, manager->line_buf,
@@ -886,6 +925,8 @@ void binradar_cache_drain_patch(BinradarManager *manager, bool log_results) {
         if (errno == EINTR) {
             continue;
         }
+        if (manager->cache_family == BRCACHE_FAMILY_GPE)
+            manager->capture_status = BRCACHE_CAPTURE_INVALID;
         break;
     }
 }
@@ -1263,15 +1304,121 @@ static bool binradar_manifest_observation(BinradarManager *manager,
 
 static void binradar_manifest_free(BinradarCachePredicate *rows, uint32_t count)
 {
+    if (rows == NULL) return;
     for (uint32_t id = 1; id <= count; id++) {
         g_free(rows[id].descriptor);
         if (rows[id].expr_nodes) g_array_free(rows[id].expr_nodes, TRUE);
+        g_free(rows[id].gpe_program);
+        if (rows[id].gpe_descriptor) g_bytes_unref(rows[id].gpe_descriptor);
     }
     g_free(rows);
 }
 
+static bool binradar_gpe_predicate(BinradarManager *manager,
+                                    BinradarCachePredicate *row,
+                                    const uint8_t *bytes, size_t length)
+{
+    row->gpe_program = brgpe_compile(&manager->gpe_plan, bytes, length);
+    if (row->gpe_program == NULL) return false;
+    row->gpe_descriptor = g_bytes_new(bytes, length);
+    row->descriptor = brgpe_hex(bytes, length);
+    return true;
+}
+
+static bool binradar_gpe_manifest(BinradarManager *manager, const char *path)
+{
+    GByteArray *data = g_byte_array_new();
+    BinradarCachePredicate *rows = NULL;
+    uint32_t maximum = 0, allocated = 0;
+    bool ok = false;
+    FILE *file = fopen(path, "rb");
+    if (!file) goto done;
+    uint8_t chunk[8192];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), file)) != 0) {
+        if (n > BRCACHE_MAX_MANIFEST_BYTES - data->len) goto done;
+        g_byte_array_append(data, chunk, n);
+    }
+    if (ferror(file) || data->len < 16 + BRGPE_BINDING_SIZE + BRGPE_PLAN_SIZE)
+        goto done;
+    const uint8_t *b = data->data;
+    uint32_t count = br_evidence_read_u32(b + 12);
+    if (memcmp(b, "BRGM", 4) || br_evidence_read_u32(b + 4) != 1 ||
+        br_evidence_read_u32(b + 8) != data->len ||
+        count > BRCACHE_MAX_MANIFEST_PREDICATES ||
+        !brgpe_plan_decode(&manager->gpe_plan, b + 16 + BRGPE_BINDING_SIZE) ||
+        !brgpe_binding_validate(b + 16, &manager->gpe_plan)) goto done;
+    uint8_t binding[BRGPE_BINDING_SIZE];
+    size_t binding_size;
+    if (!brgpe_unhex(getenv("BINRADAR_GPE_BINDING"), binding, sizeof(binding),
+                     &binding_size) || binding_size != sizeof(binding) ||
+        memcmp(binding, b + 16, sizeof(binding))) goto done;
+    const char *count_text = getenv("BINRADAR_BROBS_COUNT");
+    uint32_t obs_count;
+    if (count_text && (!binradar_parse_decimal_u32(&count_text, &obs_count) ||
+                      *count_text || obs_count != manager->gpe_plan.observation_count))
+        goto done;
+    if (manager->gpe_plan.observation_count) {
+        const char *crc_text = getenv("BINRADAR_BROBS_CRC32");
+        const char *sha = getenv("BINRADAR_BROBS_SHA256");
+        uint32_t crc;
+        if (!count_text || !crc_text || !sha || strlen(sha) != 64 ||
+            memcmp(sha, binding + 128, 64) ||
+            !binradar_parse_decimal_u32(&crc_text, &crc) || *crc_text ||
+            !getenv("BINRADAR_BROBS_PC")) goto done;
+        manager->observation_crc32 = crc;
+    }
+    /* First walk bounds IDs and every entry before sizing the indexed table. */
+    size_t offset = 16 + BRGPE_BINDING_SIZE + BRGPE_PLAN_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        if (data->len - offset < 8) goto done;
+        uint32_t id = br_evidence_read_u32(b + offset);
+        uint32_t length = br_evidence_read_u32(b + offset + 4);
+        offset += 8;
+        if (!id || id > BRCACHE_MAX_MANIFEST_PREDICATES || length < 5 ||
+            length > BRGPE_LIMIT || length > data->len - offset) goto done;
+        maximum = MAX(maximum, id);
+        offset += length;
+    }
+    if (offset != data->len) goto done;
+    allocated = MAX(maximum, manager->replay_mode ? 2u : 0u);
+    rows = g_new0(BinradarCachePredicate, allocated + 1u);
+    offset = 16 + BRGPE_BINDING_SIZE + BRGPE_PLAN_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t id = br_evidence_read_u32(b + offset);
+        uint32_t length = br_evidence_read_u32(b + offset + 4);
+        offset += 8;
+        if (rows[id].descriptor ||
+            !binradar_gpe_predicate(manager, &rows[id], b + offset, length))
+            goto done;
+        offset += length;
+    }
+    for (uint32_t i = 0; i < manager->patch_cnt; i++) {
+        uint32_t id = manager->patch_list ? manager->patch_list[i] : i + 1u;
+        if (!id || id > maximum || rows[id].descriptor == NULL) goto done;
+    }
+    memcpy(manager->gpe_binding, binding, sizeof(binding));
+    manager->cache_family = BRCACHE_FAMILY_GPE;
+    manager->cache_predicates = rows;
+    manager->cache_predicate_count = maximum;
+    manager->cache_stack_size = manager->gpe_plan.stack_size;
+    manager->observation_count = manager->gpe_plan.observation_count;
+    memcpy(manager->observation_sha256, binding + 128, 64);
+    manager->observation_sha256[64] = 0;
+    manager->selector_size = offsetof(BinradarPatchSelector, descriptor) + BRGPE_LIMIT;
+    rows = NULL;
+    ok = true;
+done:
+    if (file) fclose(file);
+    binradar_manifest_free(rows, allocated);
+    g_byte_array_unref(data);
+    return ok;
+}
+
 bool binradar_cache_load_manifest(BinradarManager *manager, const char *path)
 {
+    if (g_strcmp0(getenv("BINRADAR_GPE_ENABLE"), "1") == 0)
+        return binradar_gpe_manifest(manager, path);
     char line[BRCACHE_MAX_MANIFEST_LINE + 1u];
     const char *cursor = line;
     const char *kind;
@@ -1795,9 +1942,14 @@ static bool binradar_snapshot_observations(const BinradarManager *manager,
 
 typedef struct BinradarDecodedSnapshot {
     BinradarSnapshotHeader header;
-    BinradarCacheClamp clamps[256];
-    uint64_t regs[16], obs[64];
-    const uint8_t *stack, *status;
+    union {
+        BrGpeRecord gpe;
+        struct {
+            BinradarCacheClamp clamps[256];
+            uint64_t regs[16], obs[64];
+            const uint8_t *stack, *status;
+        };
+    };
     size_t size;
 } BinradarDecodedSnapshot;
 
@@ -1810,6 +1962,23 @@ static BinradarCaptureStatus binradar_snapshot_decode(
     if (manager->cache_bytes == NULL || offset > manager->cache_bytes->len)
         return BRCACHE_CAPTURE_INVALID;
     size_t remaining = manager->cache_bytes->len - offset;
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        size_t prefix = offset == 0 ? BRGPE_BINDING_SIZE : 0;
+        const uint8_t *bytes = manager->cache_bytes->data + offset;
+        if (remaining < prefix || (prefix && memcmp(bytes, manager->gpe_binding, prefix)))
+            return BRCACHE_CAPTURE_INVALID;
+        bytes += prefix;
+        remaining -= prefix;
+        if (remaining >= 4 && br_evidence_read_u32(bytes) == 0)
+            return remaining == 4 ? BRCACHE_CAPTURE_TRUNCATED : BRCACHE_CAPTURE_INVALID;
+        if (!brgpe_record_decode(&manager->gpe_plan, bytes, remaining, selected,
+                                 manager->gpe_capture_iteration, &record->gpe))
+            return BRCACHE_CAPTURE_INVALID;
+        record->header.patch_id = record->gpe.selected;
+        record->header.branch = record->gpe.branch;
+        record->size = prefix + record->gpe.size;
+        return BRCACHE_CAPTURE_OK;
+    }
     if (remaining < sizeof(record->header)) return BRCACHE_CAPTURE_INVALID;
     const uint8_t *start = manager->cache_bytes->data + offset;
     memcpy(&record->header, start, sizeof(record->header));
@@ -1869,17 +2038,43 @@ static BinradarCaptureStatus binradar_snapshot_decode(
         ? BRCACHE_CAPTURE_OK : BRCACHE_CAPTURE_INVALID;
 }
 
+static bool binradar_eval_snapshot(const BinradarManager *manager,
+                                    uint32_t patch, const BinradarDecodedSnapshot *record,
+                                    int *branch)
+{
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        if (patch > manager->cache_predicate_count) return false;
+        *branch = patch == 0 ? 0 : brgpe_evaluate(&manager->gpe_plan,
+            manager->cache_predicates[patch].gpe_program, &record->gpe);
+        return *branch <= 2;
+    }
+    return binradar_eval_cache_predicate(manager, patch, record->regs,
+        manager->cache_family == BRCACHE_FAMILY_CWE805 ? record->clamps : NULL,
+        record->stack, manager->cache_stack_size, record->obs, record->status, branch);
+}
+
 static BinradarCaptureStatus binradar_cache_eval_vector(
     const BinradarManager *manager, uint32_t selected_patch,
     uint32_t evaluated_patch, const GArray *observed, GArray **vector_out)
 {
     GArray *vector = g_array_new(FALSE, FALSE, sizeof(int));
     size_t offset = 0;
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        if (manager->cache_bytes->len < BRGPE_BINDING_SIZE ||
+            memcmp(manager->cache_bytes->data, manager->gpe_binding, BRGPE_BINDING_SIZE))
+            goto invalid;
+        offset = BRGPE_BINDING_SIZE;
+    }
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
         BinradarCaptureStatus status = binradar_snapshot_decode(
             manager, offset, selected_patch, &record);
         if (status == BRCACHE_CAPTURE_INVALID) goto invalid;
+        if (manager->cache_family == BRCACHE_FAMILY_GPE &&
+            status == BRCACHE_CAPTURE_TRUNCATED) {
+            g_array_free(vector, TRUE);
+            return status;
+        }
         /* Text continues after a limit. Check every available binary label,
          * including the marker, before classifying the incomplete capture. */
         if (observed && (vector->len >= observed->len ||
@@ -1891,13 +2086,14 @@ static BinradarCaptureStatus binradar_cache_eval_vector(
                 ? BRCACHE_CAPTURE_TRUNCATED : BRCACHE_CAPTURE_INVALID;
         }
         int evaluated;
-        if (!binradar_eval_cache_predicate(manager, evaluated_patch, record.regs,
-                manager->cache_family == BRCACHE_FAMILY_CWE805 ? record.clamps : NULL,
-                record.stack, manager->cache_stack_size, record.obs, record.status,
-                &evaluated)) goto invalid;
+        if (!binradar_eval_snapshot(manager, evaluated_patch, &record, &evaluated))
+            goto invalid;
         if (evaluated_patch == selected_patch &&
             evaluated != (int)record.header.branch) goto invalid;
         g_array_append_val(vector, evaluated);
+        if (manager->cache_family == BRCACHE_FAMILY_GPE &&
+            evaluated_patch != selected_patch && evaluated != (int)record.header.branch)
+            break;
         offset += record.size;
     }
     if (observed && observed->len != vector->len) goto invalid;
@@ -1914,7 +2110,17 @@ BinradarCaptureStatus binradar_cache_selected_vector(
 {
     if (manager->line_idx != 0) return BRCACHE_CAPTURE_INVALID;
     if (manager->capture_status != BRCACHE_CAPTURE_OK) return manager->capture_status;
-    if (!observed && manager->cache_bytes->len != 0) return BRCACHE_CAPTURE_INVALID;
+    if (!observed && manager->cache_family == BRCACHE_FAMILY_GPE) {
+        /* A complete writer binding and an independently drained empty text
+         * channel witness zero hits. Missing bytes or diagnostics do not. */
+        if (manager->cache_bytes->len != BRGPE_BINDING_SIZE)
+            return BRCACHE_CAPTURE_INVALID;
+        const GArray empty = {NULL, 0};
+        return binradar_cache_eval_vector(manager, selected_patch, selected_patch,
+                                          &empty, vector_out);
+    }
+    if (!observed && manager->cache_bytes->len != 0)
+        return BRCACHE_CAPTURE_INVALID;
     return binradar_cache_eval_vector(manager, selected_patch, selected_patch,
                                       observed, vector_out);
 }
@@ -2048,6 +2254,8 @@ static void binradar_replay_predicate_clear(BinradarCachePredicate *predicate)
 {
     g_free(predicate->descriptor);
     if (predicate->expr_nodes != NULL) g_array_free(predicate->expr_nodes, TRUE);
+    g_free(predicate->gpe_program);
+    if (predicate->gpe_descriptor) g_bytes_unref(predicate->gpe_descriptor);
     memset(predicate, 0, sizeof(*predicate));
 }
 
@@ -2062,7 +2270,15 @@ static bool binradar_replay_parse(BinradarManager *manager, uint32_t slot,
         return false;
     }
     predicate = &manager->cache_predicates[slot];
+    if (manager->cache_family == BRCACHE_FAMILY_GPE && predicate->gpe_program &&
+        g_strcmp0(predicate->descriptor, descriptor) == 0) return true;
     binradar_replay_predicate_clear(predicate);
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        uint8_t bytes[BRGPE_LIMIT];
+        size_t length;
+        return brgpe_unhex(descriptor, bytes, sizeof(bytes), &length) &&
+            binradar_gpe_predicate(manager, predicate, bytes, length);
+    }
     if (descriptor == NULL || descriptor[0] == '\0' ||
         strlen(descriptor) > BRCACHE_MAX_DESCRIPTOR) {
         return false;
@@ -2092,7 +2308,8 @@ bool binradar_replay_descriptor(BinradarManager *manager, const char *descriptor
     }
     /* Parse the request once. Slot 2 is populated only from a retained
      * representative during lookup; never parse the candidate there too. */
-    binradar_replay_predicate_clear(&manager->cache_predicates[2]);
+    if (manager->cache_family != BRCACHE_FAMILY_GPE)
+        binradar_replay_predicate_clear(&manager->cache_predicates[2]);
     return binradar_replay_parse(manager, 1, descriptor);
 }
 
@@ -2105,7 +2322,8 @@ static bool binradar_replay_load_capture(BinradarManager *manager,
     size_t offset = 0;
     if (manager == NULL || manager->cache_bytes == NULL || path == NULL)
         return false;
-    bool compressed = g_str_has_suffix(path, ".brch.zlib");
+    bool compressed = g_str_has_suffix(path, manager->cache_family == BRCACHE_FAMILY_GPE
+        ? ".brgc.zlib" : ".brch.zlib");
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
@@ -2165,6 +2383,12 @@ static bool binradar_replay_check_neutral_capture(const BinradarManager *manager
 {
     size_t offset = 0;
     if (manager->cache_bytes == NULL || manager->cache_bytes->len == 0) return false;
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        if (manager->cache_bytes->len < BRGPE_BINDING_SIZE ||
+            memcmp(manager->cache_bytes->data, manager->gpe_binding, BRGPE_BINDING_SIZE))
+            return false;
+        offset = BRGPE_BINDING_SIZE;
+    }
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
         if (binradar_snapshot_decode(manager, offset, 0, &record) != BRCACHE_CAPTURE_OK ||
@@ -2178,7 +2402,8 @@ static bool binradar_replay_check_neutral_capture(const BinradarManager *manager
  * decode. Slot 1 stays parsed across representatives, each of which supplies
  * its own pre-branch states. Exact aliases only revalidate their representative:
  * their candidate equivalence was established by an earlier complete walk. */
-static bool binradar_replay_matches(BinradarManager *manager,
+/* 0: gap/divergence, 1: complete equality, 2: authenticated prefix trap. */
+static int binradar_replay_matches(BinradarManager *manager,
                                     const BinradarReplayRecord *representative,
                                     bool compare_candidate)
 {
@@ -2186,7 +2411,8 @@ static bool binradar_replay_matches(BinradarManager *manager,
     /* p0 is the reserved neutral baseline, not a family predicate.  In
      * particular the CWE grammar has no p0 descriptor. */
     uint32_t slot = 2;
-    if (strcmp(representative->descriptor, "p0") == 0) {
+    if (strcmp(representative->descriptor, manager->cache_family == BRCACHE_FAMILY_GPE
+        ? "4750450100" : "p0") == 0 && representative->selected == 0) {
         slot = 0;
     } else if (strcmp(representative->descriptor,
                       manager->cache_predicates[1].descriptor) == 0) {
@@ -2198,24 +2424,35 @@ static bool binradar_replay_matches(BinradarManager *manager,
                                               representative->descriptor))) {
         return false;
     }
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        if (manager->cache_bytes->len < BRGPE_BINDING_SIZE ||
+            memcmp(manager->cache_bytes->data, manager->gpe_binding, BRGPE_BINDING_SIZE))
+            return false;
+        offset = BRGPE_BINDING_SIZE;
+    }
+    int result = 1;
     while (offset < manager->cache_bytes->len) {
         BinradarDecodedSnapshot record;
         int actual, candidate;
         if (binradar_snapshot_decode(manager, offset, representative->selected,
                                      &record) != BRCACHE_CAPTURE_OK ||
-            record.header.branch > 1) return false;
-        const BinradarCacheClamp *clamps =
-            manager->cache_family == BRCACHE_FAMILY_CWE805 ? record.clamps : NULL;
-        if (!binradar_eval_cache_predicate(manager, slot, record.regs, clamps,
-                record.stack, manager->cache_stack_size, record.obs, record.status,
-                &actual) || actual != (int)record.header.branch) return false;
-        if (compare_candidate &&
-            (!binradar_eval_cache_predicate(manager, 1, record.regs, clamps,
-                record.stack, manager->cache_stack_size, record.obs, record.status,
-                &candidate) || candidate != actual)) return false;
+            record.header.branch > 1 ||
+            !binradar_eval_snapshot(manager, slot, &record, &actual) ||
+            actual != (int)record.header.branch) return 0;
+        if (compare_candidate && result == 1) {
+            if (!binradar_eval_snapshot(manager, 1, &record, &candidate)) return 0;
+            if (manager->cache_family == BRCACHE_FAMILY_GPE && candidate == 2) {
+                /* Defer rejection until the entire representative authenticates.
+                 * Its remaining states must never evaluate this candidate. */
+                result = 2;
+            } else if (candidate != actual) {
+                /* Neither equality nor a trap can be established past divergence. */
+                return 0;
+            }
+        }
         offset += record.size;
     }
-    return offset == manager->cache_bytes->len;
+    return offset == manager->cache_bytes->len ? result : 0;
 }
 
 static char *binradar_replay_capture_path(BinradarManager *manager,
@@ -2224,8 +2461,10 @@ static char *binradar_replay_capture_path(BinradarManager *manager,
     const char *dir = getenv("BINRADAR_REPLAY_DIR");
     if (dir == NULL || dir[0] != '/') return NULL;
     for (;;) {
-        char *path = g_strdup_printf("%s/capture-%08u-%08u.brch%s", dir, mutation,
-                                    ++manager->replay_serial, compressed ? ".zlib" : "");
+        char *path = g_strdup_printf("%s/capture-%08u-%08u.%s%s", dir, mutation,
+                                    ++manager->replay_serial,
+                                    manager->cache_family == BRCACHE_FAMILY_GPE ? "brgc" : "brch",
+                                    compressed ? ".zlib" : "");
         if (!g_file_test(path, G_FILE_TEST_EXISTS)) return path;
         g_free(path);
     }
@@ -2262,6 +2501,7 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     }
     /* Structural validation is required even when the generation child's
      * external-state audit makes its result ineligible for reuse. */
+    manager->gpe_capture_iteration = mutation;
     if (!binradar_replay_load_capture(manager, path, 0) ||
         !binradar_replay_check_neutral_capture(manager)) {
         log_msg("[replay] [retain] [mutation %u] [error capture]\n", mutation);
@@ -2274,7 +2514,8 @@ bool binradar_replay_register_capture(BinradarManager *manager,
         return true;
     }
     char *owned_path = binradar_replay_capture_path(manager, mutation,
-        g_str_has_suffix(path, ".brch.zlib"));
+        g_str_has_suffix(path, manager->cache_family == BRCACHE_FAMILY_GPE
+            ? ".brgc.zlib" : ".brch.zlib"));
     if (owned_path == NULL ||
         g_mkdir_with_parents(getenv("BINRADAR_REPLAY_DIR"), 0700) != 0) {
         g_free(owned_path);
@@ -2302,7 +2543,8 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     record->length = manager->cache_bytes->len;
     record->sha256 = binradar_replay_digest(manager);
     record->selected = 0;
-    record->descriptor = g_strdup("p0");
+    record->descriptor = g_strdup(manager->cache_family == BRCACHE_FAMILY_GPE
+        ? "4750450100" : "p0");
     record->path = owned_path;
     /* The representative outcome is the real observation of the child that
      * produced this capture; a mutated patch-zero run may itself crash. */
@@ -2338,6 +2580,7 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
         !manager->replay_by_mutation || !manager->cache_predicates)
         return false;
     memset(result, 0, sizeof(*result));
+    manager->gpe_capture_iteration = mutation;
     const char *descriptor = manager->cache_predicates[1].descriptor;
     GPtrArray *records = g_hash_table_lookup(manager->replay_by_mutation,
                                             GUINT_TO_POINTER(mutation));
@@ -2347,10 +2590,14 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
     if (exact != NULL) {
         g_free(key);
         bool valid = binradar_replay_load_capture(manager, exact->path, exact->length) &&
-                     binradar_replay_matches(manager, exact, false);
+                     binradar_replay_matches(manager, exact, false) == 1;
         if (valid) {
+            /* The exact lookup key can be an alias of another program. BRCH
+             * labels the lookup; GPE labels the actual representative. */
+            bool alias = manager->cache_family == BRCACHE_FAMILY_GPE &&
+                         strcmp(exact->descriptor, descriptor) != 0;
             binradar_replay_result(exact, BINRADAR_REPLAY_SOURCE_CACHE,
-                                   "exact-descriptor", result);
+                alias ? "full-vector-equivalent" : "exact-descriptor", result);
         }
         binradar_cache_reset_child(manager);
         return valid;
@@ -2360,8 +2607,18 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
      * carrying a candidate vector between different pre-branch states. */
     for (guint i = 0; i < records->len; i++) {
         BinradarReplayRecord *record = g_ptr_array_index(records, i);
-        if (binradar_replay_load_capture(manager, record->path, record->length) &&
-            binradar_replay_matches(manager, record, true)) {
+        if (!binradar_replay_load_capture(manager, record->path, record->length))
+            continue;
+        int match = binradar_replay_matches(manager, record, true);
+        if (match == 2) {
+            result->source = BINRADAR_REPLAY_SOURCE_CACHE;
+            result->outcome = BINRADAR_REPLAY_OUTCOME_UNAVAILABLE;
+            result->reason = BINRADAR_REPLAY_REASON_PREDICATE_TRAP;
+            g_free(key);
+            binradar_cache_reset_child(manager);
+            return true;
+        }
+        if (match == 1) {
             fallback = record;
             break;
         }
@@ -2375,6 +2632,19 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
     }
     binradar_cache_reset_child(manager);
     return fallback != NULL;
+}
+
+static bool binradar_gpe_executed_trap(const BinradarManager *manager,
+                                       uint32_t selected)
+{
+    const GArray *observed = manager->current->patch_results[selected].br_taken;
+    /* Only canonical events for the published ID and iteration enter this
+     * vector. Branch logging continues after the BRGC writer stops. The
+     * caller has also verified the actual descriptor against the selector. */
+    for (guint i = 0; observed && i < observed->len; i++) {
+        if (g_array_index(observed, int, i) == 2) return true;
+    }
+    return false;
 }
 
 bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
@@ -2401,7 +2671,18 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
         return false;
     }
     size_t length = strlen(descriptor);
-    if (length == 0 || length > BRCACHE_MAX_DESCRIPTOR ||
+    if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+        gsize raw_length;
+        const void *raw = g_bytes_get_data(manager->cache_predicates[selected].gpe_descriptor,
+                                           &raw_length);
+        if (!raw_length || raw_length > manager->selector->descriptor_capacity ||
+            manager->selector_size < offsetof(BinradarPatchSelector, descriptor) + raw_length ||
+            manager->selector->descriptor_length != raw_length ||
+            manager->selector->patch_id != selected ||
+            manager->selector->iteration != mutation ||
+            memcmp(manager->selector->descriptor, raw, raw_length)) return false;
+        manager->gpe_capture_iteration = mutation;
+    } else if (length == 0 || length > BRCACHE_MAX_DESCRIPTOR ||
         manager->selector_size < offsetof(BinradarPatchSelector, descriptor) +
                                       length + 1u ||
         manager->selector->descriptor_capacity <= length ||
@@ -2410,6 +2691,13 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
         manager->selector->iteration != mutation ||
         memcmp(manager->selector->descriptor, descriptor, length + 1u) != 0) {
         return false;
+    }
+    if (manager->cache_family == BRCACHE_FAMILY_GPE &&
+        binradar_gpe_executed_trap(manager, selected)) {
+        result->source = BINRADAR_REPLAY_SOURCE_EXECUTED;
+        result->outcome = BINRADAR_REPLAY_OUTCOME_UNAVAILABLE;
+        result->reason = BINRADAR_REPLAY_REASON_PREDICATE_TRAP;
+        return true;
     }
     if (manager->capture_status != BRCACHE_CAPTURE_OK || manager->line_idx != 0 ||
         manager->cache_bytes->len == 0) {
@@ -2421,7 +2709,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
     /* The real child's text rows must agree with its binary capture and the
      * requested descriptor.  A trap (branch 2) is never reusable. */
     if (!binradar_cache_vector(manager, selected, selected, &vector) ||
-        vector->len == 0 ||
+        (vector->len == 0 && manager->cache_family != BRCACHE_FAMILY_GPE) ||
         !binradar_cache_observed_matches(
             binradar_cache_result(manager, selected)->br_taken, vector)) {
         log_msg("[replay] [admit-skip] [mutation %u] [reason vector] "
@@ -2429,7 +2717,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
         if (vector != NULL) g_array_free(vector, TRUE);
         return false;
     }
-    for (guint i = 0; i < vector->len; i++) {
+    for (guint i = 0; manager->cache_family != BRCACHE_FAMILY_GPE && i < vector->len; i++) {
         if (g_array_index(vector, int, i) == 2) {
             g_array_free(vector, TRUE);
             result->source = BINRADAR_REPLAY_SOURCE_EXECUTED;

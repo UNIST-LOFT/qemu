@@ -155,6 +155,7 @@ bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
     driver->control_fd = control_fd;
     driver->status_fd = status_fd;
     driver->replay_mode = g_strcmp0(getenv("BINRADAR_REPLAY_SERVER"), "1") == 0;
+    driver->gpe_mode = g_strcmp0(getenv("BINRADAR_GPE_ENABLE"), "1") == 0;
     driver->cancel_fd = -1;
     if (driver->replay_mode) {
         int seconds = binradar_replay_setting("BINRADAR_REPLAY_CHILD_TIMEOUT", 1, 60);
@@ -181,8 +182,11 @@ bool binradar_forkserver_driver_init(BinradarForkserverDriver *driver,
 
 bool binradar_forkserver_handshake(BinradarForkserverDriver *driver)
 {
-    const uint32_t version = driver != NULL && driver->replay_mode
-        ? BINRADAR_FORKSERVER_PROTOCOL_REPLAY : BINRADAR_FORKSERVER_PROTOCOL_V6;
+    const uint32_t version = driver != NULL && driver->gpe_mode
+        ? (driver->replay_mode ? BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY
+                               : BINRADAR_FORKSERVER_PROTOCOL_GPE)
+        : (driver != NULL && driver->replay_mode
+            ? BINRADAR_FORKSERVER_PROTOCOL_REPLAY : BINRADAR_FORKSERVER_PROTOCOL_V6);
     const uint32_t expected = version ^ UINT32_MAX;
     uint32_t reply = 0;
     return driver != NULL &&
@@ -255,7 +259,7 @@ bool binradar_forkserver_replay_case_request(BinradarForkserverDriver *driver,
                                        sizeof(length)) < 0) {
         return false;
     }
-    if (length > BRCACHE_MAX_DESCRIPTOR) return false;
+    if (length > (driver->gpe_mode ? BRGPE_LIMIT : BRCACHE_MAX_DESCRIPTOR)) return false;
     char *text = g_malloc0((gsize)length + 1u);
     if (length > 0 &&
         binradar_forkserver_read_exact(driver->control_fd, text, length) < 0) {
@@ -263,7 +267,12 @@ bool binradar_forkserver_replay_case_request(BinradarForkserverDriver *driver,
         return false;
     }
     text[length] = '\0';
-    *descriptor = text;
+    if (driver->gpe_mode) {
+        *descriptor = brgpe_hex((const uint8_t *)text, length);
+        g_free(text);
+    } else {
+        *descriptor = text;
+    }
     return true;
 }
 

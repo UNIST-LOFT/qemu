@@ -463,7 +463,7 @@ static bool startup_entry_seen, startup_captured;
 /* PLT_INFO_FILE rows are keyed by the basename of the executable the model
  * table was generated from (binradar/find_models_addrs.py uses
  * os.path.basename(binary)).  BinRadar executes derived artifacts of that
- * same executable - <binary>.brpatched / <binary>.brcached - which differ
+ * same executable (.brpatched, .brcached or .brgpatched) which differ
  * only by patching: the executable LOAD layout, and therefore every PLT
  * stub offset, is unchanged from the executable the table was built
  * from.  Comparing raw basenames would silently register no model at all
@@ -472,7 +472,7 @@ static bool startup_entry_seen, startup_captured;
  * executable may use an artifact alias; shared libraries must match their
  * table rows exactly, even if their names end with an artifact suffix. */
 static const char *const plt_image_suffixes[] = {
-    ".orig", ".brpatched", ".brcached", ".brprefilter", ".patched",
+    ".orig", ".brpatched", ".brcached", ".brgpatched", ".brprefilter", ".patched",
 };
 
 /* Length of `name` after removing one known pipeline artifact suffix, or

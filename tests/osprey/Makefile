@@ -39,10 +39,10 @@ UNIT_ASAN_BIN := $(WORK)/osprey_unit_asan
 REGIONS_UNIT_BIN := $(WORK)/snapshot_regions
 REGIONS_ASAN_BIN := $(WORK)/snapshot_regions_asan
 REGIONS_SRCS := snapshot_regions_test.c ../../linux-user/snapshot-mutation.c \
-                ../../linux-user/binradar-cache.c
+                ../../linux-user/binradar-cache.c ../../linux-user/binradar-gpe.c
 REGIONS_DEPS := $(REGIONS_SRCS) ../../linux-user/snapshot.c \
                 ../../linux-user/snapshot.h ../../linux-user/snapshot-mutation.h \
-                ../../linux-user/binradar-cache.h
+                ../../linux-user/binradar-cache.h ../../linux-user/binradar-gpe.h
 REGIONS_GC_FLAGS := -ffunction-sections -fdata-sections -Wl,--gc-sections
 REL_UNIT_BIN := $(WORK)/stage3_relations
 REL_ASAN_BIN := $(WORK)/stage3_relations_asan
@@ -388,8 +388,10 @@ OBSERVATION_SRC := ../../linux-user/snapshot-observation.c
 OBSERVATION_HDR := ../../linux-user/snapshot-observation.h
 OSPREY_ADAPTER_SRC := ../../linux-user/snapshot-osprey-adapter.c
 OSPREY_ADAPTER_HDR := ../../linux-user/snapshot-osprey-adapter.h
-CACHE_SESSION_SRC := ../../linux-user/binradar-cache.c
-CACHE_SESSION_HDR := ../../linux-user/binradar-cache.h
+GPE_SRC := ../../linux-user/binradar-gpe.c
+GPE_HDR := ../../linux-user/binradar-gpe.h
+CACHE_SESSION_SRC := ../../linux-user/binradar-cache.c $(GPE_SRC)
+CACHE_SESSION_HDR := ../../linux-user/binradar-cache.h $(GPE_HDR)
 FORKSERVER_SRC := ../../linux-user/binradar-forkserver.c
 FORKSERVER_HDR := ../../linux-user/binradar-forkserver.h
 # The symbolic boundary advisor is compiled into the test translation unit
@@ -405,12 +407,17 @@ MUTATION_ADVISOR_HDRS := ../../linux-user/snapshot-mutation.h \
 .PHONY: cache-manifest
 cache-manifest: $(WORK)/cache_manifest
 $(WORK)/cache_manifest: cache_manifest_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) | $(WORK)
-	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< -lglib-2.0
+	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< $(GPE_SRC) -lglib-2.0
 
 .PHONY: cache-capture
 cache-capture: $(WORK)/cache_capture
 $(WORK)/cache_capture: cache_capture_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) | $(WORK)
-	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< -lglib-2.0 -lz
+	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< $(GPE_SRC) -lglib-2.0 -lz
+
+.PHONY: gpe-capture
+gpe-capture: $(WORK)/gpe_capture
+$(WORK)/gpe_capture: gpe_capture_test.c $(CACHE_SESSION_SRC) $(CACHE_SESSION_HDR) $(FORKSERVER_SRC) $(FORKSERVER_HDR) $(SBSV_OBJS) | $(WORK)
+	$(CC) $(UNIT_CFLAGS) -O2 $(REGIONS_GC_FLAGS) -o $@ $< $(GPE_SRC) $(FORKSERVER_SRC) $(SBSV_OBJS) -lglib-2.0 -lz
 
 # GQueue frees links through GLib's slice allocator. Debug blocks makes an
 # allocator-family mismatch fail at the first queue pop instead of corrupting

@@ -400,7 +400,15 @@ static void snapshot_brobs_configure(uintptr_t load_bias)
     if (errno || *end || value > UINT64_MAX - load_bias) goto invalid;
     if (n == 0) {
         if (value || checksum || strspn(sha, "0") != 64) goto invalid;
-        return;
+        const char *gpe_pc = getenv("BINRADAR_GPE_PROBE_PC");
+        if (g_strcmp0(getenv("BINRADAR_GPE_ENABLE"), "1") != 0 || !gpe_pc)
+            return;
+        if (!g_ascii_isxdigit(*gpe_pc)) goto invalid;
+        errno = 0;
+        value = strtoull(gpe_pc, &end, 16);
+        if (errno || *end || value > UINT64_MAX - load_bias) goto invalid;
+        /* The BRGM is admitted before guest execution. Its bound plan must
+         * actually require this same existing read-only scalar channel. */
     }
     if (value < 8) goto invalid;
     brobs_channel.pc = value + load_bias;
@@ -673,6 +681,11 @@ void snapshot_init_binradar_patch_shm(uintptr_t key) {
 
     var = getenv("BINRADAR_PATCH_CACHE_ENABLE");
     binradar_manager->cache_enabled = var != NULL && strcmp(var, "1") == 0;
+    if (g_strcmp0(getenv("BINRADAR_GPE_ENABLE"), "1") == 0 &&
+        !binradar_manager->cache_enabled) {
+        log_msg("[gpe] [fatal cache-required]\n");
+        exit_with_status(1);
+    }
     binradar_manager->cache_inference_enabled =
         binradar_manager->cache_enabled;
     if (binradar_manager->replay_mode &&
@@ -691,6 +704,20 @@ void snapshot_init_binradar_patch_shm(uintptr_t key) {
             exit_with_status(1);
         }
         binradar_manager->cache_fd_r = atoi(cache_fd);
+        if (binradar_manager->cache_family == BRCACHE_FAMILY_GPE) {
+            const BrGpePlan *plan = &binradar_manager->gpe_plan;
+            bool needs_probe = plan->stack_size != 0;
+            for (unsigned i = 0; i < plan->operand_count; i++)
+                needs_probe |= plan->operands[i].kind == 2;
+            const char *probe = getenv(plan->observation_count
+                ? "BINRADAR_BROBS_PC" : "BINRADAR_GPE_PROBE_PC");
+            if ((needs_probe && (!probe || !*probe || strspn(probe, "0") == strlen(probe))) ||
+                (getenv("BINRADAR_GPE_PROBE_PC") &&
+                 (!needs_probe || plan->observation_count))) {
+                log_msg("[gpe] [fatal scalar-probe-binding]\n");
+                exit_with_status(1);
+            }
+        }
         uint64_t required = 0;
         if (binradar_manager->cache_family == BRCACHE_FAMILY_CWE805) {
             for (uint32_t i = 0; i < binradar_manager->patch_cnt; i++) {
@@ -708,7 +735,9 @@ void snapshot_init_binradar_patch_shm(uintptr_t key) {
             ? strtoull(stack_size, &end, 0) : 0;
         if (stack_size == NULL || !g_ascii_isdigit(stack_size[0]) ||
             errno != 0 || end == stack_size || *end != '\0' ||
-            parsed < required || parsed > (1u << 20)) {
+            parsed < required || parsed > (1u << 20) ||
+            (binradar_manager->cache_family == BRCACHE_FAMILY_GPE &&
+             parsed != binradar_manager->gpe_plan.stack_size)) {
             log_msg("[binradar] [cache-manifest] "
                     "[error invalid-stack-size] [required %" PRIu64 "]\n",
                     required);
@@ -6245,8 +6274,10 @@ static void snapshot_replay_commit_plan(
     const char *feedback_dir = binradar_manager->feedback_dir;
     char *capture = NULL;
     if (feedback_dir != NULL && feedback_dir[0] == '/') {
-        capture = g_strdup_printf("%s/iteration-%08u-patch-%08u.brch",
-                                  feedback_dir, attempt, 0u);
+        capture = g_strdup_printf("%s/iteration-%08u-patch-%08u.%s",
+                                  feedback_dir, attempt, 0u,
+                                  binradar_manager->cache_family == BRCACHE_FAMILY_GPE
+                                      ? "brgc" : "brch");
         if (!g_file_test(capture, G_FILE_TEST_EXISTS)) {
             char *compressed = g_strconcat(capture, ".zlib", NULL);
             g_free(capture);
@@ -6286,25 +6317,33 @@ static char *snapshot_replay_quote(const char *value)
     return g_string_free(quoted, FALSE);
 }
 
-static BinradarReplayReason snapshot_replay_failure(
-    uint32_t mutation, const char *descriptor, BinradarReplayReason reason)
+typedef struct SnapshotReplayFailure {
+    BinradarReplayReason reason;
+    BinradarReplaySource source;
+} SnapshotReplayFailure;
+
+static SnapshotReplayFailure snapshot_replay_failure(uint32_t mutation,
+                                                      const char *descriptor)
 {
-    if (snapshot_replay_failures == NULL) {
-        if (reason == BINRADAR_REPLAY_REASON_NONE) return reason;
-        snapshot_replay_failures = g_hash_table_new_full(
-            g_str_hash, g_str_equal, g_free, NULL);
-    }
+    if (snapshot_replay_failures == NULL) return (SnapshotReplayFailure){0};
     char *key = g_strdup_printf("%u:%s", mutation, descriptor);
-    if (reason == BINRADAR_REPLAY_REASON_NONE) {
-        reason = GPOINTER_TO_UINT(g_hash_table_lookup(snapshot_replay_failures, key));
-        g_free(key);
-    } else {
-        if (g_hash_table_size(snapshot_replay_failures) >=
-            SNAPSHOT_REPLAY_FAILURE_LIMIT)
-            g_hash_table_remove_all(snapshot_replay_failures);
-        g_hash_table_replace(snapshot_replay_failures, key, GUINT_TO_POINTER(reason));
-    }
-    return reason;
+    SnapshotReplayFailure *saved = g_hash_table_lookup(snapshot_replay_failures, key);
+    g_free(key);
+    return saved ? *saved : (SnapshotReplayFailure){0};
+}
+
+static void snapshot_replay_remember(uint32_t mutation, const char *descriptor,
+                                     BinradarReplayReason reason, BinradarReplaySource source)
+{
+    if (snapshot_replay_failures == NULL)
+        snapshot_replay_failures = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, g_free);
+    if (g_hash_table_size(snapshot_replay_failures) >= SNAPSHOT_REPLAY_FAILURE_LIMIT)
+        g_hash_table_remove_all(snapshot_replay_failures);
+    SnapshotReplayFailure *saved = g_new(SnapshotReplayFailure, 1);
+    *saved = (SnapshotReplayFailure){reason, source};
+    g_hash_table_replace(snapshot_replay_failures,
+                         g_strdup_printf("%u:%s", mutation, descriptor), saved);
 }
 
 static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
@@ -6335,6 +6374,14 @@ static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
             binradar_manager->observation_sha256, binradar_manager->observation_crc32);
         g_free(path);
         g_free(descriptor);
+        if (binradar_manager->cache_family == BRCACHE_FAMILY_GPE) {
+            char *binding = brgpe_hex(binradar_manager->gpe_binding, BRGPE_BINDING_SIZE);
+            char *bound = g_strdup_printf("%.*s,\"gpe_binding\":\"%s\"}",
+                (int)strlen(capture) - 1, capture, binding);
+            g_free(binding);
+            g_free(capture);
+            capture = bound;
+        }
     }
     char *text = g_strdup_printf(
         "{\"mutation\":%u,\"capture\":%s}", mutation, capture);
@@ -6372,14 +6419,12 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             BINRADAR_REPLAY_REASON_INVALID_DESCRIPTOR, NULL);
         return false;
     }
-    BinradarReplayReason failure = snapshot_replay_failure(
-        mutation, descriptor, BINRADAR_REPLAY_REASON_NONE);
+    SnapshotReplayFailure failure = snapshot_replay_failure(mutation, descriptor);
     /* A previously authenticated positive trap must survive later audit
      * failures. Diagnostic memoization never supplies a capture or verdict. */
-    if (failure == BINRADAR_REPLAY_REASON_PREDICATE_TRAP) {
-        snapshot_replay_case_reply(driver, mutation,
-            BINRADAR_REPLAY_SOURCE_EXECUTED,
-            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, failure, NULL);
+    if (failure.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP) {
+        snapshot_replay_case_reply(driver, mutation, failure.source,
+            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, failure.reason, NULL);
         return false;
     }
     /* Only committed unmutated artifact attempt 1 supplies this oracle. A
@@ -6399,16 +6444,17 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE, NULL);
         return false;
     }
-    if (failure == BINRADAR_REPLAY_REASON_TIMEOUT) {
-        snapshot_replay_case_reply(driver, mutation,
-            BINRADAR_REPLAY_SOURCE_EXECUTED,
-            BINRADAR_REPLAY_OUTCOME_IGNORED, failure, NULL);
+    if (failure.reason == BINRADAR_REPLAY_REASON_TIMEOUT) {
+        snapshot_replay_case_reply(driver, mutation, failure.source,
+            BINRADAR_REPLAY_OUTCOME_IGNORED, failure.reason, NULL);
         return false;
     }
     if (binradar_replay_lookup(manager, mutation, &result)) {
+        if (result.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP)
+            snapshot_replay_remember(mutation, descriptor, result.reason, result.source);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_CACHE, result.outcome,
-            BINRADAR_REPLAY_REASON_NONE, &result);
+            result.reason, &result);
         g_free(result.capture);
         return false;
     }
@@ -6474,7 +6520,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     if (applied && binradar_replay_admit(manager, mutation, 1, descriptor,
                                          reusable ? outcome : NULL, &result)) {
         if (result.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP)
-            snapshot_replay_failure(mutation, descriptor, result.reason);
+            snapshot_replay_remember(mutation, descriptor, result.reason, result.source);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED, result.outcome,
             result.reason, &result);
@@ -6489,7 +6535,7 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
         bool ignored = reason == BINRADAR_REPLAY_REASON_TIMEOUT ||
             reason == BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE;
         if (reason == BINRADAR_REPLAY_REASON_TIMEOUT)
-            snapshot_replay_failure(mutation, descriptor, reason);
+            snapshot_replay_remember(mutation, descriptor, reason, BINRADAR_REPLAY_SOURCE_EXECUTED);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED,
             ignored ? BINRADAR_REPLAY_OUTCOME_IGNORED
@@ -6980,7 +7026,16 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 }
             }
 
-            if (binradar_mode && binradar_manager->cache_enabled) {
+            /* A shared GPE selector emits its binding on the first hit only.
+             * A clean, completed patch-zero miss supplies no capture at all:
+             * keep baseline accounting or discard as NO_OBSERVATION below.
+             * Never offer these empty channels to inference or feedback. */
+            bool site_miss = binradar_mode && selected_patch == 0 &&
+                binradar_manager->cache_family == BRCACHE_FAMILY_GPE &&
+                binradar_manager->capture_status == BRCACHE_CAPTURE_OK &&
+                !binradar_manager->line_idx && !binradar_manager->cache_bytes->len &&
+                !binradar_cache_result(binradar_manager, 0)->br_taken;
+            if (binradar_mode && binradar_manager->cache_enabled && !site_miss) {
                 PatchedResult *observed = binradar_cache_result(
                     binradar_manager, selected_patch);
                 GArray *selected_vector = NULL;
@@ -6992,13 +7047,15 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                         /* A size limit is local to this mutation. Roll back all
                          * representatives through the common discard owner. */
                         if (attempt > 1 && (capture == BRCACHE_CAPTURE_TRUNCATED ||
-                                            capture == BRCACHE_CAPTURE_OVERFLOW)) {
+                                            capture == BRCACHE_CAPTURE_OVERFLOW ||
+                                            binradar_manager->cache_family == BRCACHE_FAMILY_GPE)) {
                             attempt_result = BINRADAR_FORKSERVER_ATTEMPT_UNUSABLE_EXIT;
                             attempt_discarded = true;
                             log_msg("[binradar] [attempt-discarded] [iter %u] "
                                     "[reason %s] [patch %u] [bytes %u] [hits %u]\n",
                                     attempt, capture == BRCACHE_CAPTURE_TRUNCATED
-                                        ? "capture-truncated" : "capture-overflow",
+                                        ? "capture-truncated" : capture == BRCACHE_CAPTURE_OVERFLOW
+                                        ? "capture-overflow" : "capture-invalid",
                                     selected_patch, binradar_manager->cache_bytes->len,
                                     observed->br_taken ? observed->br_taken->len : 0);
                             break;
@@ -7008,7 +7065,8 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                                 attempt, selected_patch);
                         exit_with_status(1);
                     }
-                    if (binradar_manager->cache_inference_enabled) {
+                    if (binradar_manager->cache_inference_enabled &&
+                        binradar_manager->cache_family != BRCACHE_FAMILY_GPE) {
                         binradar_cache_disable(binradar_manager,
                                                "representative-mismatch");
                         binradar_cache_restore_uncovered(
@@ -7043,6 +7101,8 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                             if (!binradar_cache_vector(
                                     binradar_manager, selected_patch,
                                     candidate, &candidate_vector)) {
+                                if (binradar_manager->cache_family == BRCACHE_FAMILY_GPE)
+                                    continue;
                                 binradar_cache_disable(
                                     binradar_manager,
                                     "candidate-evaluation");
