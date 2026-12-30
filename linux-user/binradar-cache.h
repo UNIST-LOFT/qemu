@@ -240,6 +240,8 @@ typedef struct BinradarReplayResult {
     BinradarReplaySource source;
     BinradarReplayOutcome outcome;
     BinradarReplayReason reason;
+    /* Positive GPE activity survives a gap, never granting outcome reuse. */
+    bool prefix_fired;
     bool finding_stopped;
     /* Owned absolute capture path, or NULL when nothing was retained. */
     char *capture;

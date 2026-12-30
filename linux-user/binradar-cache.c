@@ -2635,16 +2635,21 @@ bool binradar_replay_lookup(BinradarManager *manager, uint32_t mutation,
 }
 
 static bool binradar_gpe_executed_trap(const BinradarManager *manager,
-                                       uint32_t selected)
+                                       uint32_t selected, bool *fired)
 {
     const GArray *observed = manager->current->patch_results[selected].br_taken;
+    bool trapped = false;
+    *fired = false;
     /* Only canonical events for the published ID and iteration enter this
      * vector. Branch logging continues after the BRGC writer stops. The
      * caller has also verified the actual descriptor against the selector. */
     for (guint i = 0; observed && i < observed->len; i++) {
-        if (g_array_index(observed, int, i) == 2) return true;
+        int branch = g_array_index(observed, int, i);
+        if (branch == 2) trapped = true;
+        if (branch == 1) *fired = true;
+        if (trapped && *fired) break;
     }
-    return false;
+    return trapped;
 }
 
 bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
@@ -2693,7 +2698,7 @@ bool binradar_replay_admit(BinradarManager *manager, uint32_t mutation,
         return false;
     }
     if (manager->cache_family == BRCACHE_FAMILY_GPE &&
-        binradar_gpe_executed_trap(manager, selected)) {
+        binradar_gpe_executed_trap(manager, selected, &result->prefix_fired)) {
         result->source = BINRADAR_REPLAY_SOURCE_EXECUTED;
         result->outcome = BINRADAR_REPLAY_OUTCOME_UNAVAILABLE;
         result->reason = BINRADAR_REPLAY_REASON_PREDICATE_TRAP;

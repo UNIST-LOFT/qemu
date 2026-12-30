@@ -5992,21 +5992,22 @@ static void test_replay_input_offset_restore(void)
 static void test_replay_failure_memo(void)
 {
     snapshot_replay_remember(41, "p1", BINRADAR_REPLAY_REASON_TIMEOUT,
-                             BINRADAR_REPLAY_SOURCE_EXECUTED);
-    CHECK(snapshot_replay_failure(41, "p1").reason == BINRADAR_REPLAY_REASON_TIMEOUT,
-          "exact timeout remains diagnostic and is remembered");
+                             BINRADAR_REPLAY_SOURCE_EXECUTED, true);
+    SnapshotReplayFailure timeout = snapshot_replay_failure(41, "p1");
+    CHECK(timeout.reason == BINRADAR_REPLAY_REASON_TIMEOUT && timeout.prefix_fired,
+          "exact timeout remains diagnostic and retains observed firing");
     CHECK(snapshot_replay_failure(42, "p1").reason == BINRADAR_REPLAY_REASON_NONE &&
           snapshot_replay_failure(41, "Op1p0").reason == BINRADAR_REPLAY_REASON_NONE,
           "timeout negatives never cross mutation or equivalent descriptor");
     snapshot_replay_remember(41, "/p1p0", BINRADAR_REPLAY_REASON_PREDICATE_TRAP,
-                             BINRADAR_REPLAY_SOURCE_CACHE);
+                             BINRADAR_REPLAY_SOURCE_CACHE, false);
     SnapshotReplayFailure trap = snapshot_replay_failure(41, "/p1p0");
     CHECK(trap.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP &&
-              trap.source == BINRADAR_REPLAY_SOURCE_CACHE,
+              trap.source == BINRADAR_REPLAY_SOURCE_CACHE && !trap.prefix_fired,
           "positive authenticated trap diagnosis keeps its source without a capture");
     for (unsigned i = 0; i <= SNAPSHOT_REPLAY_FAILURE_LIMIT; i++)
         snapshot_replay_remember(i + 100, "p1", BINRADAR_REPLAY_REASON_TIMEOUT,
-                                 BINRADAR_REPLAY_SOURCE_EXECUTED);
+                                 BINRADAR_REPLAY_SOURCE_EXECUTED, false);
     CHECK(g_hash_table_size(snapshot_replay_failures) <=
               SNAPSHOT_REPLAY_FAILURE_LIMIT,
           "diagnostic failure memo has a hard bound");

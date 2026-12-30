@@ -21,7 +21,7 @@
  * yet, including the plan popped for the next attempt. */
 #define BINRADAR_FORKSERVER_PROTOCOL_V6 0x41464c05u
 #define BINRADAR_FORKSERVER_PROTOCOL_GPE 0x41464c0cu
-#define BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY 0x41464c0du
+#define BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY 0x41464c0eu
 /* Resident patch-zero mode has an independent command protocol so generation
  * completion and service termination are distinct.  Ordinary
  * directed/binradar peers retain v6 and its five-word summary.

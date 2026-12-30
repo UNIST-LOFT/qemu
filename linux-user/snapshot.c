@@ -6320,6 +6320,7 @@ static char *snapshot_replay_quote(const char *value)
 typedef struct SnapshotReplayFailure {
     BinradarReplayReason reason;
     BinradarReplaySource source;
+    bool prefix_fired;
 } SnapshotReplayFailure;
 
 static SnapshotReplayFailure snapshot_replay_failure(uint32_t mutation,
@@ -6333,7 +6334,8 @@ static SnapshotReplayFailure snapshot_replay_failure(uint32_t mutation,
 }
 
 static void snapshot_replay_remember(uint32_t mutation, const char *descriptor,
-                                     BinradarReplayReason reason, BinradarReplaySource source)
+                                     BinradarReplayReason reason, BinradarReplaySource source,
+                                     bool prefix_fired)
 {
     if (snapshot_replay_failures == NULL)
         snapshot_replay_failures = g_hash_table_new_full(
@@ -6341,7 +6343,7 @@ static void snapshot_replay_remember(uint32_t mutation, const char *descriptor,
     if (g_hash_table_size(snapshot_replay_failures) >= SNAPSHOT_REPLAY_FAILURE_LIMIT)
         g_hash_table_remove_all(snapshot_replay_failures);
     SnapshotReplayFailure *saved = g_new(SnapshotReplayFailure, 1);
-    *saved = (SnapshotReplayFailure){reason, source};
+    *saved = (SnapshotReplayFailure){reason, source, prefix_fired};
     g_hash_table_replace(snapshot_replay_failures,
                          g_strdup_printf("%u:%s", mutation, descriptor), saved);
 }
@@ -6384,7 +6386,9 @@ static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
         }
     }
     char *text = g_strdup_printf(
-        "{\"mutation\":%u,\"capture\":%s}", mutation, capture);
+        "{\"mutation\":%u,\"capture\":%s%s}", mutation, capture,
+        result && !result->capture && result->prefix_fired
+            ? ",\"prefix_fired\":true" : "");
     g_free(capture);
     if (!binradar_forkserver_send_replay_case(driver, source, (uint32_t)outcome,
                                               (uint32_t)reason, text)) {
@@ -6420,11 +6424,12 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
         return false;
     }
     SnapshotReplayFailure failure = snapshot_replay_failure(mutation, descriptor);
+    result.prefix_fired = failure.prefix_fired;
     /* A previously authenticated positive trap must survive later audit
      * failures. Diagnostic memoization never supplies a capture or verdict. */
     if (failure.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP) {
         snapshot_replay_case_reply(driver, mutation, failure.source,
-            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, failure.reason, NULL);
+            BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, failure.reason, &result);
         return false;
     }
     /* Only committed unmutated artifact attempt 1 supplies this oracle. A
@@ -6446,12 +6451,13 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     }
     if (failure.reason == BINRADAR_REPLAY_REASON_TIMEOUT) {
         snapshot_replay_case_reply(driver, mutation, failure.source,
-            BINRADAR_REPLAY_OUTCOME_IGNORED, failure.reason, NULL);
+            BINRADAR_REPLAY_OUTCOME_IGNORED, failure.reason, &result);
         return false;
     }
     if (binradar_replay_lookup(manager, mutation, &result)) {
         if (result.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP)
-            snapshot_replay_remember(mutation, descriptor, result.reason, result.source);
+            snapshot_replay_remember(mutation, descriptor, result.reason,
+                                     result.source, result.prefix_fired);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_CACHE, result.outcome,
             result.reason, &result);
@@ -6520,7 +6526,8 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
     if (applied && binradar_replay_admit(manager, mutation, 1, descriptor,
                                          reusable ? outcome : NULL, &result)) {
         if (result.reason == BINRADAR_REPLAY_REASON_PREDICATE_TRAP)
-            snapshot_replay_remember(mutation, descriptor, result.reason, result.source);
+            snapshot_replay_remember(mutation, descriptor, result.reason,
+                                     result.source, result.prefix_fired);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED, result.outcome,
             result.reason, &result);
@@ -6535,11 +6542,12 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
         bool ignored = reason == BINRADAR_REPLAY_REASON_TIMEOUT ||
             reason == BINRADAR_REPLAY_REASON_UNSUPPORTED_EXTERNAL_STATE;
         if (reason == BINRADAR_REPLAY_REASON_TIMEOUT)
-            snapshot_replay_remember(mutation, descriptor, reason, BINRADAR_REPLAY_SOURCE_EXECUTED);
+            snapshot_replay_remember(mutation, descriptor, reason,
+                                     BINRADAR_REPLAY_SOURCE_EXECUTED, result.prefix_fired);
         snapshot_replay_case_reply(driver, mutation,
             BINRADAR_REPLAY_SOURCE_EXECUTED,
             ignored ? BINRADAR_REPLAY_OUTCOME_IGNORED
-                    : BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, reason, NULL);
+                    : BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, reason, &result);
     }
     /* Reset transient shared state, never the retained plans or their
      * admitted captures. */

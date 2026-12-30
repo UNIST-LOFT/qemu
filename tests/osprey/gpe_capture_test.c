@@ -97,7 +97,7 @@ int main(int argc, char **argv)
     if (argc == 1) {
         const uint32_t peers[] = {BINRADAR_FORKSERVER_PROTOCOL_V6,
             BINRADAR_FORKSERVER_PROTOCOL_REPLAY, BINRADAR_FORKSERVER_PROTOCOL_GPE,
-            BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY};
+            BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY, 0x41464c0du};
         for (unsigned gpe = 0; gpe < 2; gpe++)
             for (unsigned resident = 0; resident < 2; resident++)
                 for (unsigned i = 0; i < G_N_ELEMENTS(peers); i++)
@@ -140,9 +140,10 @@ int main(int argc, char **argv)
     }
     if (getenv("GPE_TEST_EXECUTED_PREFIX") && !getenv("GPE_TEST_BRANCH_CHANNEL")) {
         manager.current->patch_results[selected].br_taken = observed;
-        bool trap = binradar_gpe_executed_trap(&manager, selected);
-        puts(trap ? "trap" : "gap");
-        return trap ? 0 : 1;
+        bool fired;
+        bool trap = binradar_gpe_executed_trap(&manager, selected, &fired);
+        puts(trap ? "trap" : fired ? "fired" : "gap");
+        return trap || fired ? 0 : 1;
     }
     const char *channel = getenv("GPE_TEST_BRANCH_CHANNEL");
     if (channel) {
@@ -153,9 +154,10 @@ int main(int argc, char **argv)
         binradar_manager_handle_patch_bytes(&manager, (const char *)text, text_length, false);
         GArray *parsed = manager.current->patch_results[selected].br_taken;
         if (getenv("GPE_TEST_EXECUTED_PREFIX")) {
-            bool trap = binradar_gpe_executed_trap(&manager, selected);
-            puts(trap ? "trap" : "gap");
-            return trap ? 0 : 1;
+            bool fired;
+            bool trap = binradar_gpe_executed_trap(&manager, selected, &fired);
+            puts(trap ? "trap" : fired ? "fired" : "gap");
+            return trap || fired ? 0 : 1;
         }
         GArray *vector = NULL;
         BinradarCaptureStatus status = binradar_cache_selected_vector(
