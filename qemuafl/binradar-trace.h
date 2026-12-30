@@ -7,6 +7,7 @@ void binradar_trace_init_time(void);
 void binradar_trace_set_input(const char *path);
 void binradar_trace_set_patch_loc(const char *value);
 void binradar_trace_set_patch_func_entry(const char *value);
+void binradar_trace_set_e9_original_entrypoint(const char *value);
 void binradar_trace_set_e9_relocated_call(const char *value);
 void binradar_trace_set_asan(const char *mode);
 void binradar_trace_ignore_arg(const char *value);

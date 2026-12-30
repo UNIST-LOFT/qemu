@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu.h"
 #include "qemu/selfmap.h"
 #include "disas/disas.h"
@@ -65,6 +66,8 @@ static target_ulong patch_func_entry;
 static target_ulong patch_hit_loc;
 static target_ulong target_start;
 static target_ulong target_end;
+static target_ulong e9_original_entrypoint;
+static bool e9_entry_reached;
 static BinradarRelocatedCall *e9_relocated_calls;
 static size_t e9_relocated_calls_len;
 static size_t e9_relocated_calls_cap;
@@ -244,6 +247,21 @@ void binradar_trace_set_patch_func_entry(const char *value)
     patch_func_entry = parse_addr(value);
 }
 
+void binradar_trace_set_e9_original_entrypoint(const char *value)
+{
+    uint64_t entry;
+
+    if (e9_original_entrypoint || !value || !g_ascii_isxdigit(*value) ||
+        qemu_strtou64(value, NULL, 16, &entry) || !entry ||
+        entry > (target_ulong)-1) {
+        fprintf(stderr, "qemu: invalid --e9-original-entrypoint '%s'\n",
+                value ? value : "");
+        exit(EXIT_FAILURE);
+    }
+    enable_trace();
+    e9_original_entrypoint = entry;
+}
+
 void binradar_trace_set_e9_relocated_call(const char *value)
 {
     char **parts;
@@ -335,7 +353,8 @@ int binradar_trace_should_hook_pc(target_ulong pc)
     if (!trace_enabled) {
         return 0;
     }
-    return (patch_hit_loc && pc == patch_hit_loc) ||
+    return (e9_original_entrypoint && pc == e9_original_entrypoint) ||
+           (patch_hit_loc && pc == patch_hit_loc) ||
            (patch_func_entry && pc == patch_func_entry);
 }
 
@@ -379,10 +398,15 @@ static void push_frame(target_ulong entry, bool has_entry, target_ulong return_a
     };
 }
 
-static void reset_runtime(target_ulong root_entry)
+static void reset_frames(target_ulong root_entry)
 {
     frames_len = 0;
     push_frame(root_entry, root_entry != 0, 0, 0);
+}
+
+static void reset_runtime(target_ulong root_entry)
+{
+    reset_frames(root_entry);
     patch_hits = 0;
     patch_unknown_hits = 0;
     patch_covered = false;
@@ -451,6 +475,16 @@ void binradar_trace_after_load(target_ulong entry, target_ulong start_code,
     image_bias = load_bias;
     target_start = start_code;
     target_end = end_code;
+    if (e9_original_entrypoint) {
+        target_ulong pc = image_bias + e9_original_entrypoint;
+
+        if (pc < image_bias || pc < target_start || pc >= target_end ||
+            !(page_get_flags(pc) & PAGE_EXEC)) {
+            fprintf(stderr, "qemu: --e9-original-entrypoint outside executable image\n");
+            exit(EXIT_FAILURE);
+        }
+        e9_original_entrypoint = pc;
+    }
     g_free(binary_path);
     binary_path = g_strdup(binary ? binary : "");
     patch_hit_loc = patch_loc ? patch_loc : patch_func_entry;
@@ -481,10 +515,12 @@ void binradar_trace_after_load(target_ulong entry, target_ulong start_code,
 
 void binradar_trace_start(target_ulong pc)
 {
-    if (!trace_enabled) {
+    if (!trace_enabled || e9_entry_reached) {
         return;
     }
-    reset_runtime(pc);
+    /* Keep AFL startup at the loader. Its bottom frame must not supply a
+     * fault identity while the original entry is still pending. */
+    reset_runtime(e9_original_entrypoint ? 0 : pc);
 }
 
 static void record_patch_hit(target_ulong pc)
@@ -539,6 +575,14 @@ void binradar_trace_insn_hit(target_ulong pc)
 {
     if (!trace_enabled) {
         return;
+    }
+
+    /* Only execution, not translation, proves entry. Discard loader frames
+     * before attributing a coincident patch hit, without clearing coverage. */
+    if (e9_original_entrypoint && pc == e9_original_entrypoint && !e9_entry_reached) {
+        flush_pending_patch();
+        reset_frames(pc);
+        e9_entry_reached = true;
     }
 
     if (patch_hit_loc && pc == patch_hit_loc) {
