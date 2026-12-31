@@ -7,6 +7,14 @@
 #include <unistd.h>
 #include <zlib.h>
 
+/* BRGC guest budgets count records, not the binding or incomplete marker.
+ * Keep the legacy BRCH ceiling unchanged. This is not a host cache budget. */
+static size_t binradar_capture_limit(const BinradarManager *manager)
+{
+    return BRCACHE_MAX_CAPTURE_BYTES +
+        (manager->cache_family == BRCACHE_FAMILY_GPE ? 256u + 4u : 0u);
+}
+
 /* Storage only: branch parsing and SHA-256 always use raw BRCH bytes. */
 static GByteArray *binradar_capture_encode(GByteArray *raw)
 {
@@ -296,7 +304,7 @@ bool binradar_cache_feedback_write(
     if (run->patch_id != patch_id || run->representative != patch_id ||
         manager->cache_bytes == NULL || branches == NULL ||
         manager->capture_status != BRCACHE_CAPTURE_OK ||
-        manager->cache_bytes->len > BRCACHE_MAX_CAPTURE_BYTES ||
+        manager->cache_bytes->len > binradar_capture_limit(manager) ||
         !binradar_feedback_prepare(manager)) {
         binradar_cache_feedback_drop(manager);
         return false;
@@ -939,7 +947,7 @@ void binradar_cache_drain_capture(BinradarManager *manager) {
         if (n > 0) {
             /* Keep draining after the cap without masking transport errors. */
             if (manager->capture_status != BRCACHE_CAPTURE_OK) continue;
-            if ((size_t)n > BRCACHE_MAX_CAPTURE_BYTES - manager->cache_bytes->len) {
+            if ((size_t)n > binradar_capture_limit(manager) - manager->cache_bytes->len) {
                 manager->capture_status = BRCACHE_CAPTURE_OVERFLOW;
                 continue;
             }
@@ -2386,7 +2394,7 @@ static bool binradar_replay_load_capture(BinradarManager *manager,
     if (fd < 0) return false;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
         (!compressed && length && info.st_size != length) ||
-        (uint64_t)info.st_size > BRCACHE_MAX_CAPTURE_BYTES) {
+        (uint64_t)info.st_size > binradar_capture_limit(manager)) {
         close(fd);
         return false;
     }
@@ -2413,7 +2421,7 @@ static bool binradar_replay_load_capture(BinradarManager *manager,
                 stream.avail_out = sizeof(chunk);
                 status = inflate(&stream, Z_NO_FLUSH);
                 size_t count = sizeof(chunk) - stream.avail_out;
-                if (count > BRCACHE_MAX_CAPTURE_BYTES - manager->cache_bytes->len) {
+                if (count > binradar_capture_limit(manager) - manager->cache_bytes->len) {
                     ok = false;
                     break;
                 }

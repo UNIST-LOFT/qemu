@@ -400,6 +400,12 @@ static void handle_arg_strace(const char *arg)
     do_strace = 1;
 }
 
+static void handle_arg_gpe_mapping(const char *arg)
+{
+    puts("guest-mapping-query-v1");
+    exit(EXIT_SUCCESS);
+}
+
 static void handle_arg_version(const char *arg)
 {
     printf("qemu-" TARGET_NAME " version " QEMU_FULL_VERSION
@@ -469,6 +475,8 @@ static const struct qemu_argument arg_table[] = {
      "",     "enable symbolic mode (default off)"},
     {"tb-size",   "",      true,  handle_arg_tb_size,
      "1024",     "set TB size (default 0)"},
+    {"gpe-mapping-version", "", false, handle_arg_gpe_mapping,
+     "", "display read-only guest mapping ABI and exit"},
     {"version",    "QEMU_VERSION",     false, handle_arg_version,
      "",           "display version information and exit"},
     {NULL, NULL, false, NULL, NULL, NULL}
@@ -685,7 +693,9 @@ static void filter_target_environment(char **env)
                 g_free(entry);
                 entry = g_strdup_printf("%s0x%08x", key, (unsigned)parsed);
             }
-        } else if (binradar) {
+        } else if (binradar && !g_str_has_prefix(entry, "BINRADAR_GPE_MAPPING_PROVIDER=")) {
+            /* GPE reads this in the guest, not just in the host launcher.
+             * Keep unknown values too: they must yield unavailable, not native. */
             for (size_t i = 0; i < G_N_ELEMENTS(host_options); i++) {
                 if (g_str_has_prefix(entry, host_options[i])) {
                     g_free(entry);

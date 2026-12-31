@@ -12373,8 +12373,29 @@ abi_long do_syscall(void *cpu_env, int num, abi_long arg1,
     CPUState *cpu = env_cpu(cpu_env);
     CPUArchState *env = cpu_env;
     abi_long ret;
-    /* These operations inspect host shadow only, before ordinary syscall
-     * audit/translation. Old kernels remain distinguishable via ENOSYS. */
+    /* Read-only capability queries precede ordinary syscall audit/translation.
+     * Unsupported peers remain distinguishable via ENOSYS. */
+    /* Read authoritative guest page permissions, never host maps or bytes.
+     * PAGE_WRITE_ORG retains guest write permission across TCG code protection.
+     * Guest execution is single-threaded; no syscall/mapping change interleaves. */
+    if (num == 0xa2a6) {
+        uint64_t address = (abi_ulong)arg2, size = (abi_ulong)arg3;
+        unsigned access = (abi_ulong)arg4;
+        if (arg1 == 1) return 1;
+        if (arg1 != 0 || (abi_ulong)arg4 > 3) return 3;
+        if (!size || !access) return 0;
+        if (!guest_range_valid(address, size)) return 1;
+        if (size > UINT64_MAX - address) return 1;
+        uint64_t last = address + size - 1;
+        for (;;) {
+            int flags = page_get_flags(address);
+            if (!(flags & PAGE_VALID) ||
+                ((access & 1) && !(flags & PAGE_READ)) ||
+                ((access & 2) && !(flags & PAGE_WRITE_ORG))) return 1;
+            if ((address | ~TARGET_PAGE_MASK) >= last) return 0;
+            address = (address | ~TARGET_PAGE_MASK) + 1;
+        }
+    }
     if (num == 0xa2a5) return gpe_qasan_query(arg1, arg2, arg3);
     if (num == 0xa2a4 && gpe_qasan_enabled()) {
         target_ulong pc = provenance_get_reg_shadow(env)->syscall_pc;
