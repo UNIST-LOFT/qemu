@@ -39,6 +39,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // options
 extern int qasan_max_call_stack; // QASAN_MAX_CALL_STACK
 extern int qasan_symbolize; // QASAN_SYMBOLIZE
+extern bool qasan_runtime_ready;
 
 #define SHADOW_BK_SIZE (4096*8)
 

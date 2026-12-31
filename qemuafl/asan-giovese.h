@@ -127,6 +127,8 @@ int asan_giovese_loadN(void* ptr, size_t n);
 int asan_giovese_storeN(void* ptr, size_t n);
 int asan_giovese_guest_loadN(target_ulong addr, size_t n);
 int asan_giovese_guest_storeN(target_ulong addr, size_t n);
+/* 0 clear, 1 HEAP_FREED overlap, 2 uint64 last-byte overflow, 3 unavailable. */
+int asan_giovese_guest_freed(uint64_t addr, uint64_t n);
 
 int asan_giovese_poison_region(void* ptr, size_t n,
                                uint8_t poison_byte);

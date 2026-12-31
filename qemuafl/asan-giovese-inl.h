@@ -79,9 +79,16 @@ void asan_giovese_alloc_insert(target_ulong start, target_ulong end,
   while (prev_node) {
 
     struct alloc_tree_node* n = alloc_tree_iter_next(prev_node, start, end);
-    free(prev_node->ckinfo.alloc_ctx);
-    free(prev_node->ckinfo.free_ctx);
     alloc_tree_remove(prev_node, &root);
+    if (prev_node->ckinfo.alloc_ctx) {
+      free(prev_node->ckinfo.alloc_ctx->addresses);
+      free(prev_node->ckinfo.alloc_ctx);
+    }
+    if (prev_node->ckinfo.free_ctx) {
+      free(prev_node->ckinfo.free_ctx->addresses);
+      free(prev_node->ckinfo.free_ctx);
+    }
+    free(prev_node);
     prev_node = n;
 
   }
@@ -506,6 +513,34 @@ int asan_giovese_unpoison_region(void* ptr, size_t n) {
 
   return 1;
 
+}
+
+/* Inspect only shadow bytes. The queried guest memory need not be mapped and
+   is never dereferenced. Validate the entire span before reading any shadow. */
+int asan_giovese_guest_freed(uint64_t addr, uint64_t n) {
+  if (!n) return 0;
+  if (n - 1 > UINT64_MAX - addr) return 2;
+  uint64_t last = addr + n - 1;
+  if (addr > (uint64_t)GUEST_ADDR_MAX || last > (uint64_t)GUEST_ADDR_MAX ||
+      addr > UINTPTR_MAX - guest_base || last > UINTPTR_MAX - guest_base)
+    return 3;
+
+  uintptr_t first_host = (uintptr_t)AFL_G2H(addr);
+  uintptr_t last_host = (uintptr_t)AFL_G2H(last);
+  uintptr_t first_shadow = (first_host >> 3) + SHADOW_OFFSET;
+  uintptr_t last_shadow = (last_host >> 3) + SHADOW_OFFSET;
+  uintptr_t low = (uintptr_t)__ag_low_shadow;
+  uintptr_t high = (uintptr_t)__ag_high_shadow;
+  /* Both mapping lengths end one byte short of a page boundary. mmap rounds
+     them up to the complete page, including its final shadow byte. */
+  const uintptr_t low_mapped_size = LOW_SHADOW_SIZE + 1;
+  const uintptr_t high_mapped_size = HIGH_SHADOW_SIZE + 1;
+  if (!((first_shadow >= low && last_shadow - low < low_mapped_size) ||
+        (first_shadow >= high && last_shadow - high < high_mapped_size)))
+    return 3;
+
+  return memchr((const void *)first_shadow, ASAN_HEAP_FREED,
+                last_shadow - first_shadow + 1) != NULL;
 }
 
 int asan_giovese_poison_guest_region(target_ulong addr, size_t n,

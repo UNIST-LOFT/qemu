@@ -13314,6 +13314,26 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return ret;
 #endif
 
+    case QASAN_LIFETIME_SYS_NR:
+        if (arg1 == QASAN_LIFETIME_VERSION)
+            return QASAN_LIFETIME_ABI_VERSION;
+#ifdef ASAN_GIOVESE
+        if (arg1 == QASAN_LIFETIME_CAN_REGISTER && use_qasan)
+            return 1;
+#endif
+        if (arg1 != QASAN_LIFETIME_QUERY)
+            return 3;
+        if (!(abi_ulong)arg3)
+            return 0;
+        if ((uint64_t)(abi_ulong)arg3 - 1 >
+            UINT64_MAX - (uint64_t)(abi_ulong)arg2)
+            return 2;
+#ifdef ASAN_GIOVESE
+        if (use_qasan && qasan_runtime_ready)
+            return asan_giovese_guest_freed((abi_ulong)arg2, (abi_ulong)arg3);
+#endif
+        return 3;
+
     case QASAN_FAKESYS_NR:
         /* QASAN syscall */
         if (use_qasan) {

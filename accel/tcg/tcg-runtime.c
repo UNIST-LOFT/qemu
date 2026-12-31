@@ -401,6 +401,7 @@ void HELPER(exit_atomic)(CPUArchState *env)
 int qasan_max_call_stack = 16; // QASAN_MAX_CALL_STACK
 int qasan_symbolize = 1; // QASAN_SYMBOLIZE
 int use_qasan = 0;
+bool qasan_runtime_ready;
 
 __thread int qasan_disabled;
 
@@ -688,6 +689,14 @@ target_long qasan_actions_dispatcher(void *cpu_env,
 
     switch(action) {
 #ifdef ASAN_GIOVESE
+        case QASAN_ACTION_RUNTIME_READY:
+          if (arg1 != QASAN_LIFETIME_ABI_VERSION) return -1;
+          if (!qasan_runtime_ready && binradar_trace_is_enabled() &&
+              getenv("BINRADAR_GPE_QASAN"))
+            fprintf(stderr, "[qasan-runtime] [ready 1]\n");
+          qasan_runtime_ready = true;
+          break;
+
         case QASAN_ACTION_CHECK_LOAD:
         if (asan_giovese_guest_loadN(arg1, arg2)) {
           asan_giovese_report_and_crash(ACCESS_TYPE_LOAD, arg1, arg2, env);
@@ -725,7 +734,7 @@ target_long qasan_actions_dispatcher(void *cpu_env,
         case QASAN_ACTION_DEALLOC: {
           struct chunk_info* ckinfo = asan_giovese_alloc_search(arg1);
           if (ckinfo) {
-            if (ckinfo->start != arg1)
+            if (ckinfo->start != arg1 || ckinfo->free_ctx)
               asan_giovese_badfree(arg1, PC_GET(env));
             ckinfo->free_ctx = calloc(sizeof(struct call_context), 1);
             asan_giovese_populate_context(ckinfo->free_ctx, PC_GET(env));
