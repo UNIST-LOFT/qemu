@@ -2259,6 +2259,64 @@ static void binradar_replay_predicate_clear(BinradarCachePredicate *predicate)
     memset(predicate, 0, sizeof(*predicate));
 }
 
+void binradar_replay_enter(BinradarManager *manager, BinradarReplayScope *scope)
+{
+    *scope = (BinradarReplayScope){
+        .predicates = manager->cache_predicates,
+        .predicate_count = manager->cache_predicate_count,
+        .current = manager->current,
+        .patch_max_id = manager->patch_max_id,
+        .capture_iteration = manager->gpe_capture_iteration,
+        .selector_iteration = manager->selector->iteration,
+        .selector_length = manager->selector->descriptor_length,
+    };
+    if (manager->replay_predicates == NULL)
+        manager->replay_predicates = g_new0(BinradarCachePredicate,
+                                           BINRADAR_REPLAY_SLOT_COUNT);
+    manager->cache_predicates = manager->replay_predicates;
+    manager->cache_predicate_count = BINRADAR_REPLAY_SLOT_COUNT - 1u;
+    manager->patch_max_id = 1;
+    if (manager->replay_current == NULL)
+        manager->replay_current = binradar_cache_new_iteration(manager);
+    manager->current = manager->replay_current;
+    /* Generation has already committed/dropped its pending pair. reset_child
+     * detaches a retained feedback buffer rather than overwriting it. */
+    binradar_cache_reset_child(manager);
+}
+
+void binradar_replay_leave(BinradarManager *manager,
+                           const BinradarReplayScope *scope, bool restore_selector)
+{
+    binradar_cache_clear_iteration(manager);
+    binradar_cache_reset_child(manager);
+    manager->cache_predicates = scope->predicates;
+    manager->cache_predicate_count = scope->predicate_count;
+    manager->current = scope->current;
+    manager->patch_max_id = scope->patch_max_id;
+    manager->gpe_capture_iteration = scope->capture_iteration;
+    if (!restore_selector) return; /* VALIDATE never publishes a selector. */
+    /* Resident generation has no candidates: its selector is always neutral,
+     * or unpublished before the first attempt. Never leave a CASE descriptor
+     * visible to the next generation child. */
+    BinradarPatchSelector *selector = manager->selector;
+    selector->iteration = 0;
+    __sync_synchronize();
+    selector->patch_id = 0;
+    selector->descriptor_length = scope->selector_length;
+    if (scope->selector_length) {
+        if (manager->cache_family == BRCACHE_FAMILY_GPE) {
+            static const uint8_t neutral[] = {'G', 'P', 'E', 1, 0};
+            memcpy(selector->descriptor, neutral, sizeof(neutral));
+        } else {
+            memcpy(selector->descriptor, "p0", sizeof("p0"));
+        }
+    } else {
+        selector->descriptor[0] = '\0';
+    }
+    __sync_synchronize();
+    selector->iteration = scope->selector_iteration;
+}
+
 /* Parse one caller descriptor into a request-local slot. */
 static bool binradar_replay_parse(BinradarManager *manager, uint32_t slot,
                                   const char *descriptor)
@@ -2551,9 +2609,6 @@ bool binradar_replay_register_capture(BinradarManager *manager,
     record->outcome = outcome;
     record->finding_stopped = finding_stopped;
     binradar_replay_record_add(manager, record);
-    manager->retained_mutations = manager->replay_records->len;
-    log_msg("[replay] [retain] [mutation %u] [retained %u]\n", mutation,
-            manager->retained_mutations);
     return true;
 }
 
@@ -2800,5 +2855,20 @@ void binradar_replay_release(BinradarManager *manager)
     manager->replay_exact = NULL;
     manager->replay_by_mutation = NULL;
     manager->replay_records = NULL;
+    if (manager->replay_predicates != NULL) {
+        for (uint32_t slot = 0; slot < BINRADAR_REPLAY_SLOT_COUNT; slot++)
+            binradar_replay_predicate_clear(&manager->replay_predicates[slot]);
+        g_free(manager->replay_predicates);
+        manager->replay_predicates = NULL;
+    }
+    if (manager->replay_current != NULL) {
+        for (uint32_t patch = 0; patch <= 1; patch++) {
+            GArray *branches = manager->replay_current->patch_results[patch].br_taken;
+            if (branches != NULL) g_array_free(branches, TRUE);
+        }
+        g_free(manager->replay_current->patch_results);
+        g_free(manager->replay_current);
+        manager->replay_current = NULL;
+    }
     manager->retained_mutations = 0;
 }

@@ -21,7 +21,7 @@
  * yet, including the plan popped for the next attempt. */
 #define BINRADAR_FORKSERVER_PROTOCOL_V6 0x41464c05u
 #define BINRADAR_FORKSERVER_PROTOCOL_GPE 0x41464c0cu
-#define BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY 0x41464c0eu
+#define BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY 0x41464c10u
 /* Resident patch-zero mode has an independent command protocol so generation
  * completion and service termination are distinct.  Ordinary
  * directed/binradar peers retain v6 and its five-word summary.
@@ -35,6 +35,7 @@
  *     SHUTDOWN              - acknowledge and exit 0
  *     LIST                  - report the retained mutation ids
  *     VALIDATE 0, len, text - validate only, ACK 0 valid / 1 invalid
+ *     INVENTORY revision    - append-only retained ids after this revision
  *
  * Reply on the status pipe starts with reply-kind, request_id:
  *
@@ -43,10 +44,11 @@
  *     2 ACK:     code
  *     3 CASE:    source, outcome, reason, text_length, text
  *     4 LIST:    count, count * mutation_id
+ *     5 INVENTORY: revision, count, count * mutation_id (appended delta only)
  */
 /* CASE text is bounded JSON {mutation,capture}; capture preserves the admitted
  * representative's path, SHA-256, descriptor, selector and reuse identity. */
-#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0bu
+#define BINRADAR_FORKSERVER_PROTOCOL_REPLAY 0x41464c0fu
 #define BINRADAR_REPLAY_CASE_TEXT_MAX 32768u
 #define BINRADAR_REPLAY_GENERATE 0u
 #define BINRADAR_REPLAY_FINISH 1u
@@ -54,10 +56,12 @@
 #define BINRADAR_REPLAY_SHUTDOWN 3u
 #define BINRADAR_REPLAY_LIST 4u
 #define BINRADAR_REPLAY_VALIDATE 5u
+#define BINRADAR_REPLAY_INVENTORY 6u
 #define BINRADAR_REPLAY_REPLY_SUMMARY 1u
 #define BINRADAR_REPLAY_REPLY_ACK 2u
 #define BINRADAR_REPLAY_REPLY_CASE 3u
 #define BINRADAR_REPLAY_REPLY_LIST 4u
+#define BINRADAR_REPLAY_REPLY_INVENTORY 5u
 #define BINRADAR_FORKSERVER_SUMMARY_WORDS 5u
 /* kind, request_id, attempt, representative_runs, remaining_plans, attempt_result,
  * stop_reason, retained_mutations */

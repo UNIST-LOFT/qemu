@@ -92,17 +92,73 @@ static bool selector_boundaries(void)
     return ok;
 }
 
+/* A validation or CASE must not overwrite generation's neutral manifest,
+ * in-progress result storage, selector iteration, or immutable oracle. */
+static bool replay_scope_boundaries(void)
+{
+    BinradarCachePredicate generation[1] = {{0}};
+    BinradarManager manager = {.replay_mode = true, .cache_enabled = true,
+        .cache_family = BRCACHE_FAMILY_GENERIC, .cache_predicates = generation,
+        .patch_max_id = 1, .gpe_capture_iteration = 9,
+        .poc_fault_valid = true, .poc_fault_addr = 0x1234, .poc_fault_signal = 4,
+        .selector_size = offsetof(BinradarPatchSelector, descriptor) + 16};
+    manager.selector = g_malloc0(manager.selector_size);
+    manager.selector->descriptor_capacity = 16;
+    manager.cur_patch_id = &manager.selector->patch_id;
+    manager.cur_iter = &manager.selector->iteration;
+    manager.cache_bytes = g_byte_array_new();
+    manager.current = binradar_cache_new_iteration(&manager);
+    BinradarResult *current = manager.current;
+    current->patch_results[0].br_taken = g_array_new(FALSE, FALSE, sizeof(int));
+    int branch = 0;
+    g_array_append_val(current->patch_results[0].br_taken, branch);
+    bool ok = binradar_cache_publish_selector(&manager, 0, 9);
+    for (unsigned request = 0; request < 3; request++) {
+        BinradarReplayScope scope;
+        binradar_replay_enter(&manager, &scope);
+        ok = ok && manager.current != current && manager.cache_predicates != generation &&
+            manager.cache_predicate_count == 2;
+        if (request == 1) {
+            ok = ok && !binradar_replay_descriptor(&manager, "invalid");
+        } else {
+            ok = ok && binradar_replay_descriptor(&manager, "p1") &&
+                binradar_cache_publish_selector(&manager, 1, 2);
+            manager.gpe_capture_iteration = 2;
+            manager.current->patch_results[1].br_taken =
+                g_array_new(FALSE, FALSE, sizeof(int));
+            g_array_append_val(manager.current->patch_results[1].br_taken, branch);
+        }
+        binradar_replay_leave(&manager, &scope, request != 1);
+        ok = ok && manager.current == current && manager.cache_predicates == generation &&
+            manager.cache_predicate_count == 0 && manager.gpe_capture_iteration == 9 &&
+            current->patch_results[0].br_taken->len == 1 &&
+            manager.selector->patch_id == 0 && manager.selector->iteration == 9 &&
+            manager.selector->descriptor_length == 2 &&
+            !strcmp(manager.selector->descriptor, "p0") && manager.poc_fault_valid &&
+            manager.poc_fault_addr == 0x1234 && manager.poc_fault_signal == 4;
+    }
+    binradar_replay_release(&manager);
+    binradar_cache_clear_iteration(&manager);
+    g_free(current->patch_results);
+    g_free(current);
+    g_byte_array_unref(manager.cache_bytes);
+    g_free(manager.selector);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1) {
         const uint32_t peers[] = {BINRADAR_FORKSERVER_PROTOCOL_V6,
             BINRADAR_FORKSERVER_PROTOCOL_REPLAY, BINRADAR_FORKSERVER_PROTOCOL_GPE,
-            BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY, 0x41464c0du};
+            BINRADAR_FORKSERVER_PROTOCOL_GPE_REPLAY,
+            0x41464c0bu, 0x41464c0du, 0x41464c0eu};
         for (unsigned gpe = 0; gpe < 2; gpe++)
             for (unsigned resident = 0; resident < 2; resident++)
                 for (unsigned i = 0; i < G_N_ELEMENTS(peers); i++)
                     if (!handshake(gpe, resident, peers[i])) return 1;
-        return selector_boundaries() && descriptor_frame(0, false) &&
+        return selector_boundaries() && replay_scope_boundaries() &&
+            descriptor_frame(0, false) &&
             descriptor_frame(BRGPE_LIMIT, false) &&
             descriptor_frame(BRGPE_LIMIT + 1, false) &&
             descriptor_frame(BRGPE_LIMIT, true) ? 0 : 1;

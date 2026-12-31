@@ -4892,8 +4892,9 @@ static void test_replay_cache_neutral_and_eligibility(void)
                               NULL) &&
               binradar_replay_register_capture(&manager, 1, path,
                   BINRADAR_REPLAY_OUTCOME_TARGET_CRASH, true, true) &&
-              manager.retained_mutations == 1,
-          "an eligible CWE patch-zero capture becomes a representative");
+              manager.replay_records && manager.replay_records->len == 1 &&
+              manager.retained_mutations == 0,
+          "an eligible CWE capture registers a representative without publishing a plan");
     CHECK(lookup_descriptor(&manager, 1, "c1p0", &result) &&
               result.source == BINRADAR_REPLAY_SOURCE_CACHE &&
               result.outcome == BINRADAR_REPLAY_OUTCOME_TARGET_CRASH &&

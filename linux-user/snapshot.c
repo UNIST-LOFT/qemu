@@ -6219,6 +6219,8 @@ static bool snapshot_replay_retain_plan(uint32_t mutation,
     }
     retained.plan = copy;
     g_array_append_val(snapshot_replay_plans, retained);
+    log_msg("[replay] [retain] [mutation %u] [retained %u]\n", mutation,
+            snapshot_replay_plans->len);
     return true;
 }
 
@@ -6238,6 +6240,33 @@ static uint32_t snapshot_replay_plan_ids(uint32_t **ids_out)
     }
     if (ids_out != NULL) *ids_out = ids;
     return snapshot_replay_plans->len;
+}
+
+/* Revision is the append-only plan count, not an execution cursor. Stream
+ * small wire batches directly from retained storage, never a full LIST scan. */
+static void snapshot_replay_inventory(BinradarForkserverDriver *driver)
+{
+    uint32_t after;
+    uint32_t revision = snapshot_replay_plans ? snapshot_replay_plans->len : 0;
+    if (binradar_forkserver_read_exact(driver->control_fd, &after,
+                                       sizeof(after)) < 0 || after > revision)
+        exit_with_status(2);
+    uint32_t header[] = {BINRADAR_REPLAY_REPLY_INVENTORY, driver->request_id,
+                          revision, revision - after};
+    if (binradar_forkserver_write_exact(driver->status_fd, header,
+                                        sizeof(header)) < 0)
+        exit_with_status(7);
+    while (after < revision) {
+        uint32_t ids[32];
+        uint32_t count = MIN((uint32_t)G_N_ELEMENTS(ids), revision - after);
+        for (uint32_t i = 0; i < count; i++)
+            ids[i] = g_array_index(snapshot_replay_plans,
+                                   SnapshotReplayPlan, after + i).mutation;
+        if (binradar_forkserver_write_exact(driver->status_fd, ids,
+                                            count * sizeof(*ids)) < 0)
+            exit_with_status(7);
+        after += count;
+    }
 }
 
 static void snapshot_replay_release_plans(void)
@@ -6401,9 +6430,9 @@ static void snapshot_replay_case_reply(BinradarForkserverDriver *driver,
 /* Run one requested predicate against one retained mutation.  Returns true
  * only in the disposable child, which then resumes guest execution from the
  * unchanged snapshot; the parent always frames the complete reply. */
-static bool snapshot_replay_case(BinradarForkserverDriver *driver,
-                                 CPUArchState *cpu_env, uint32_t mutation,
-                                 const char *descriptor)
+static bool snapshot_replay_case_execute(BinradarForkserverDriver *driver,
+                                         CPUArchState *cpu_env, uint32_t mutation,
+                                         const char *descriptor)
 {
     BinradarManager *manager = binradar_manager;
     SnapshotReplayPlan *retained = snapshot_replay_plan(mutation);
@@ -6549,11 +6578,34 @@ static bool snapshot_replay_case(BinradarForkserverDriver *driver,
             ignored ? BINRADAR_REPLAY_OUTCOME_IGNORED
                     : BINRADAR_REPLAY_OUTCOME_UNAVAILABLE, reason, &result);
     }
-    /* Reset transient shared state, never the retained plans or their
-     * admitted captures. */
-    binradar_cache_clear_iteration(manager);
-    binradar_cache_reset_child(manager);
-    binradar_cache_iteration(manager, 0);
+    return false;
+}
+
+/* A CASE borrows a retained plan without retiring the generation queue's
+ * already-popped next plan. All parent returns (including cache hits and
+ * rejected descriptors) pass through this single restoration boundary. */
+static bool snapshot_replay_case(BinradarForkserverDriver *driver,
+                                 CPUArchState *cpu_env, uint32_t mutation,
+                                 const char *descriptor)
+{
+    SnapshotMutationPlan *pending = mod_manager ? mod_manager->current : NULL;
+    int64_t query_start = snapshot_mutation_query_start;
+    int64_t expr_start = snapshot_mutation_expr_start;
+    int64_t deadline = driver->attempt_deadline_us;
+    uint32_t last_wait = driver->last_wait_result;
+    bool cancelled = driver->cancel_requested;
+    BinradarReplayScope scope;
+    binradar_replay_enter(binradar_manager, &scope);
+    if (snapshot_replay_case_execute(driver, cpu_env, mutation, descriptor))
+        return true; /* Disposable child keeps its replay-only configuration. */
+    if (mod_manager != NULL) mod_manager->current = pending;
+    snapshot_mutation_query_start = query_start;
+    snapshot_mutation_expr_start = expr_start;
+    driver->attempt_deadline_us = deadline;
+    driver->last_wait_result = last_wait;
+    driver->cancel_requested = cancelled;
+    driver->replay_case = false;
+    binradar_replay_leave(binradar_manager, &scope, true);
     provenance_clear_pending_fault();
     memset(&shared_trace_data->exit_info, 0, sizeof(shared_trace_data->exit_info));
     return false;
@@ -6568,8 +6620,11 @@ static void snapshot_replay_validate(BinradarForkserverDriver *driver)
                                                 &descriptor)) {
         exit_with_status(2);
     }
+    BinradarReplayScope scope;
+    binradar_replay_enter(binradar_manager, &scope);
     bool valid = mutation == 0 &&
         binradar_replay_descriptor(binradar_manager, descriptor);
+    binradar_replay_leave(binradar_manager, &scope, false);
     g_free(descriptor);
     if (!binradar_forkserver_send_ack(driver, valid ? 0 : 1)) {
         exit_with_status(7);
@@ -6596,6 +6651,10 @@ static void snapshot_replay_serve(BinradarForkserverDriver *driver,
             bool sent = binradar_forkserver_send_replay_list(driver, ids, count);
             g_free(ids);
             if (!sent) exit_with_status(7);
+            continue;
+        }
+        if (command == BINRADAR_REPLAY_INVENTORY) {
+            snapshot_replay_inventory(driver);
             continue;
         }
         if (command == BINRADAR_REPLAY_VALIDATE) {
@@ -6686,8 +6745,26 @@ void snapshot_forkserver(CPUState *cpu, CPUArchState *cpu_env,
                 if (!ok) exit_with_status(7);
                 continue;
             }
+            if (command == BINRADAR_REPLAY_INVENTORY) {
+                snapshot_replay_inventory(&driver);
+                continue;
+            }
             if (command == BINRADAR_REPLAY_VALIDATE) {
                 snapshot_replay_validate(&driver);
+                continue;
+            }
+            if (command == BINRADAR_REPLAY_CASE) {
+                uint32_t mutation = 0;
+                char *descriptor = NULL;
+                if (!binradar_forkserver_replay_case_request(
+                        &driver, &mutation, &descriptor))
+                    exit_with_status(2);
+                bool child = snapshot_replay_case(&driver, cpu_env, mutation, descriptor);
+                g_free(descriptor);
+                if (child) {
+                    snapshot_resume_child(cpu);
+                    return;
+                }
                 continue;
             }
             if (command == BINRADAR_REPLAY_FINISH) {

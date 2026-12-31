@@ -184,6 +184,9 @@ typedef struct BinradarManager {
     char *feedback_staging_dir;
     GPtrArray *feedback_staged_pairs;
     bool replay_mode;
+    /* Private scratch tables, borrowed only while a resident command runs. */
+    BinradarCachePredicate *replay_predicates;
+    BinradarResult *replay_current;
     /* Resident replay retains complete admitted plans and their immutable
      * captures for the life of the parent, never for one request only. */
     GPtrArray *replay_records;
@@ -252,6 +255,21 @@ typedef struct BinradarReplayResult {
     char sha256[65];
 } BinradarReplayResult;
 
+/* Resident commands borrow tiny replay tables, never generation's manifest or
+ * iteration. Enter/leave only at complete generation/command boundaries. */
+typedef struct BinradarReplayScope {
+    BinradarCachePredicate *predicates;
+    uint32_t predicate_count;
+    BinradarResult *current;
+    uint32_t patch_max_id;
+    uint32_t capture_iteration;
+    uint32_t selector_iteration;
+    uint32_t selector_length;
+} BinradarReplayScope;
+
+void binradar_replay_enter(BinradarManager *manager, BinradarReplayScope *scope);
+void binradar_replay_leave(BinradarManager *manager,
+                           const BinradarReplayScope *scope, bool restore_selector);
 bool binradar_replay_descriptor(BinradarManager *manager, const char *descriptor);
 /* Look up the current validated slot-1 request from binradar_replay_descriptor.
  * A miss leaves that same request available for selector publication. */

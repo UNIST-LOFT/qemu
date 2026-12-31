@@ -242,7 +242,8 @@ bool binradar_forkserver_next_command(BinradarForkserverDriver *driver,
         *command != BINRADAR_REPLAY_FINISH &&
         *command != BINRADAR_REPLAY_CASE &&
         *command != BINRADAR_REPLAY_LIST &&
-        *command != BINRADAR_REPLAY_VALIDATE) return false;
+        *command != BINRADAR_REPLAY_VALIDATE &&
+        *command != BINRADAR_REPLAY_INVENTORY) return false;
     driver->cancel_requested = false;
     return true;
 }
