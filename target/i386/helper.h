@@ -229,6 +229,11 @@ DEF_HELPER_3(rcrq, tl, env, tl, tl)
 
 DEF_HELPER_1(rdrand, tl, env)
 
+#ifdef CONFIG_USER_ONLY
+DEF_HELPER_6(gpe_qasan_action, tl, env, tl, tl, tl, tl, tl)
+DEF_HELPER_4(gpe_qasan_check, void, env, tl, tl, tl)
+#endif
+
 #include "../../tcg/symbolic/symbolic-instrumentation.h"
 
 #ifdef SYMBOLIC_INSTRUMENTATION

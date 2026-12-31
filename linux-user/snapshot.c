@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include "provenance.h"
+#include "gpe-qasan.h"
 #include "observation-analysis.h"
 #include "sem-events.h"
 #include "osprey.h"
@@ -1144,6 +1145,14 @@ static bool snapshot_host_failure(int waited, uint32_t status)
 
 static void snapshot_exit_info_capture(SnapshotExitInfo *info, CPUArchState *env) {
     if (!info) return;
+    /* A snapshot may precede guest startup. Check the actual child before
+     * publishing any outcome, even when there were no lifetime queries. */
+    if (binradar_manager && binradar_manager->cache_family == BRCACHE_FAMILY_GPE &&
+        br_evidence_read_u32(binradar_manager->gpe_binding + 48) == 3 &&
+        !gpe_qasan_runtime_ready()) {
+        log_msg("[qasan] [unavailable] [reason runtime-not-initialized]\n");
+        _exit(1);
+    }
     info->collection_stop_reason = symbolic_get_collection_stop_reason();
     info->query_cursor = (next_query != NULL && query_queue != NULL)
         ? (int64_t)(next_query - query_queue) : -1;

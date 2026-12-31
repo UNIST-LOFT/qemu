@@ -8393,10 +8393,11 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                     const char* helper_name = tcg_find_helper(
                         tcg_ctx, op->args[TCGOP_CALLI(op) + TCGOP_CALLO(op)]);
 
-                    if (strcmp(helper_name, "syscall") == 0) {
+                    if (strcmp(helper_name, "syscall") == 0 ||
+                        strcmp(helper_name, "gpe_qasan_action") == 0) {
 
-                        // we directly instrment the syscall handler for x86
-                        // see syscall.c in linux-user
+                        /* Syscall and QASAN control results are concrete;
+                         * never inherit an old symbolic RAX expression. */
 
                         TCGTemp* t_retval =
                             tcg_find_temp_arch_reg(tcg_ctx, "rax");
@@ -9340,6 +9341,7 @@ int        parse_translation_block(TranslationBlock* tb, uintptr_t tb_pc,
                         const char* helper_whitelist[] = {
                             "lookup_tb_ptr", "rechecking_single_step",
                             "instrument_call", "instrument_ret",
+                            "gpe_qasan_check",
                             "sem_reg_invalidate",
                             "sem_reg_materialize_address",
                             "sem_reg_copy",

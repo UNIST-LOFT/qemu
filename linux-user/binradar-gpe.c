@@ -146,8 +146,11 @@ bool brgpe_plan_decode(BrGpePlan *p, const uint8_t *b)
 bool brgpe_binding_validate(const uint8_t *b, const BrGpePlan *p)
 {
     if (memcmp(b, "BRGC", 4) || rd32(b + 4) != 1 || rd32(b + 8) != 256 ||
-        rd32(b + 12) != p->frame_size || rd32(b + 48) > 2 || rd32(b + 60))
+        rd32(b + 12) != p->frame_size || rd32(b + 48) > 3 || rd32(b + 60))
         return false;
+    if (rd32(b + 48) == 3 &&
+        (!p->life_count || rd32(b + 52) || rd32(b + 56) ||
+         rd64(b + 32) || rd64(b + 40))) return false;
     for (unsigned i = 64; i < 256; i++) {
         if (!((b[i] >= '0' && b[i] <= '9') || (b[i] >= 'a' && b[i] <= 'f')))
             return false;

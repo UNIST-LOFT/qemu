@@ -42,6 +42,7 @@
 #include "../../tcg/symbolic/symbolic-instrumentation.h"
 
 #include "../../linux-user/provenance.h"
+#include "../../linux-user/gpe-qasan.h"
 #include "../../linux-user/osprey.h"
 #include "../../linux-user/sem-events.h"
 
@@ -735,10 +736,38 @@ static SemProducerId sem_qemu_producer(SemOpClass cls)
                                : SEM_PRODUCER_INTEGER_MODRM;
 }
 
+static void gen_qasan_pre_access(DisasContext *s, TCGv addr, TCGMemOp ot)
+{
+    if (!gpe_qasan_enabled()) return;
+    TCGv size = tcg_const_tl(1 << (ot & MO_SIZE));
+    TCGv pc = tcg_const_tl(s->pc_start);
+    gen_helper_gpe_qasan_check(cpu_env, addr, size, pc);
+    tcg_temp_free(size);
+    tcg_temp_free(pc);
+}
+
+/* Cover every direct scalar qemu_ld/qemu_st emission in this decoder,
+ * including paired vector constituents. Atomic/helper-only paths retain
+ * their separate instrumentation and are not implied by these wrappers. */
+#define QASAN_MEMORY_OP(name, type) \
+static void gen_qasan_qemu_##name(DisasContext *s, type value, TCGv addr, \
+                                  int index, TCGMemOp op) \
+{ \
+    gen_qasan_pre_access(s, addr, op); \
+    tcg_gen_qemu_##name(value, addr, index, op); \
+}
+QASAN_MEMORY_OP(ld_tl, TCGv)
+QASAN_MEMORY_OP(ld_i32, TCGv_i32)
+QASAN_MEMORY_OP(ld_i64, TCGv_i64)
+QASAN_MEMORY_OP(st_tl, TCGv)
+QASAN_MEMORY_OP(st_i32, TCGv_i32)
+QASAN_MEMORY_OP(st_i64, TCGv_i64)
+#undef QASAN_MEMORY_OP
+
 static void gen_sem_qemu_ld_tl(DisasContext *s, TCGv dst, TCGv addr,
                                TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_tl(dst, addr, s->mem_index, ot);
+    gen_qasan_qemu_ld_tl(s, dst, addr, s->mem_index, ot);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, false, cls,
         SEM_INTERVAL_EXACT_WIDTH, sem_qemu_producer(cls));
@@ -747,7 +776,7 @@ static void gen_sem_qemu_ld_tl(DisasContext *s, TCGv dst, TCGv addr,
 static void gen_sem_qemu_ld_i32(DisasContext *s, TCGv_i32 dst, TCGv addr,
                                 TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_i32(dst, addr, s->mem_index, ot);
+    gen_qasan_qemu_ld_i32(s, dst, addr, s->mem_index, ot);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, false, cls,
         SEM_INTERVAL_EXACT_WIDTH, sem_qemu_producer(cls));
@@ -756,7 +785,7 @@ static void gen_sem_qemu_ld_i32(DisasContext *s, TCGv_i32 dst, TCGv addr,
 static void gen_sem_qemu_ld_i64(DisasContext *s, TCGv_i64 dst, TCGv addr,
                                 TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_i64(dst, addr, s->mem_index, ot);
+    gen_qasan_qemu_ld_i64(s, dst, addr, s->mem_index, ot);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, false, cls,
         SEM_INTERVAL_EXACT_WIDTH, sem_qemu_producer(cls));
@@ -765,7 +794,7 @@ static void gen_sem_qemu_ld_i64(DisasContext *s, TCGv_i64 dst, TCGv addr,
 static void gen_sem_qemu_st_tl(DisasContext *s, TCGv src, TCGv addr,
                                TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_st_tl(src, addr, s->mem_index, ot);
+    gen_qasan_qemu_st_tl(s, src, addr, s->mem_index, ot);
     gen_sem_on_store_class(-1, addr, ot, cls, s->pc_start);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, true, cls,
@@ -775,7 +804,7 @@ static void gen_sem_qemu_st_tl(DisasContext *s, TCGv src, TCGv addr,
 static void gen_sem_qemu_st_i32(DisasContext *s, TCGv_i32 src, TCGv addr,
                                 TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_st_i32(src, addr, s->mem_index, ot);
+    gen_qasan_qemu_st_i32(s, src, addr, s->mem_index, ot);
     gen_sem_on_store_class(-1, addr, ot, cls, s->pc_start);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, true, cls,
@@ -785,7 +814,7 @@ static void gen_sem_qemu_st_i32(DisasContext *s, TCGv_i32 src, TCGv addr,
 static void gen_sem_qemu_st_i64(DisasContext *s, TCGv_i64 src, TCGv addr,
                                 TCGMemOp ot, SemOpClass cls) {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_st_i64(src, addr, s->mem_index, ot);
+    gen_qasan_qemu_st_i64(s, src, addr, s->mem_index, ot);
     gen_sem_on_store_class(-1, addr, ot, cls, s->pc_start);
     gen_sem_mem_access_f01_raw_class_policy(
         addr, 1 << (ot & MO_SIZE), s->pc_start, true, cls,
@@ -1095,7 +1124,7 @@ static inline void gen_op_ld_v_class(DisasContext *s, int idx, TCGv t0,
                                      TCGv a0, SemOpClass cls)
 {
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_tl(t0, a0, s->mem_index, idx | MO_LE);
+    gen_qasan_qemu_ld_tl(s, t0, a0, s->mem_index, idx | MO_LE);
     if (s->sem_skip_f01_load) {
         s->sem_skip_f01_load = false;
         s->sem_ea_pending = false;
@@ -1119,7 +1148,7 @@ static inline void gen_op_ld_v_moffs(DisasContext *s, int idx, TCGv t0,
 static inline void gen_op_st_v_raw_class(DisasContext *s, int idx, TCGv t0,
                                          TCGv a0, SemOpClass cls)
 {
-    tcg_gen_qemu_st_tl(t0, a0, s->mem_index, idx | MO_LE);
+    gen_qasan_qemu_st_tl(s, t0, a0, s->mem_index, idx | MO_LE);
     /* Shared store event: every store invalidates overlapping shadow
      * entries by default; pointer-tagging store sites (push, reg mov
      * stores, string stores) emit gen_sem_on_store AFTER this call to
@@ -3606,7 +3635,7 @@ static inline void gen_ldq_env_A0(DisasContext *s, int offset)
 {
     int xmm_reg, xmm_lane;
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+    gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
     tcg_gen_st_i64(s->tmp1_i64, cpu_env, offset);
     if (sem_xmm_offset_to_reg_lane(offset, &xmm_reg, &xmm_lane)) {
         gen_sem_xmm_op(PROV_XMM_LOAD_LANE, xmm_reg, xmm_lane, 0, 0,
@@ -3623,7 +3652,7 @@ static inline void gen_stq_env_A0(DisasContext *s, int offset)
 {
     int xmm_reg, xmm_lane;
     tcg_gen_ld_i64(s->tmp1_i64, cpu_env, offset);
-    tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+    gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
     /* SSE scalar store: invalidate the OSPREY/provenance slot first, then
      * propagate a valid value-consistent XMM lane tag if present. */
     gen_sem_set_ea_mode(s);
@@ -3644,10 +3673,10 @@ static inline void gen_ldo_env_A0(DisasContext *s, int offset)
     int mem_index = s->mem_index;
     int xmm_reg;
     gen_sem_set_ea_mode(s);
-    tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0, mem_index, MO_LEQ);
+    gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
     tcg_gen_st_i64(s->tmp1_i64, cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
     tcg_gen_addi_tl(s->tmp0, s->A0, 8);
-    tcg_gen_qemu_ld_i64(s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
+    gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
     tcg_gen_st_i64(s->tmp1_i64, cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
     if (sem_xmm_offset_to_reg_lane(offset, &xmm_reg, NULL)) {
         gen_sem_xmm_op(PROV_XMM_LOAD_FULL, xmm_reg, 0, 0, 0,
@@ -3666,7 +3695,7 @@ static inline void gen_sto_env_A0(DisasContext *s, int offset)
     int mem_index = s->mem_index;
     int xmm_reg;
     tcg_gen_ld_i64(s->tmp1_i64, cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
-    tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, mem_index, MO_LEQ);
+    gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
     /* Invalidate after each constituent store so a fault on a later
      * store cannot leave stale metadata from an earlier one.  The 128-bit
      * store is ONE F01 event (16 bytes) emitted after BOTH qemu halves
@@ -3675,7 +3704,7 @@ static inline void gen_sto_env_A0(DisasContext *s, int offset)
     gen_sem_on_store_class(OR_TMP0, s->A0, MO_64, SEM_OP_SIMD, s->pc_start);
     tcg_gen_addi_tl(s->tmp0, s->A0, 8);
     tcg_gen_ld_i64(s->tmp1_i64, cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
-    tcg_gen_qemu_st_i64(s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
+    gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
     gen_sem_on_store_class(OR_TMP0, s->tmp0, MO_64, SEM_OP_SIMD, s->pc_start);
     if (sem_xmm_offset_to_reg_lane(offset, &xmm_reg, NULL)) {
         gen_sem_xmm_op(PROV_XMM_STORE_FULL, xmm_reg, 0, 0, 0,
@@ -4087,6 +4116,19 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     TCGMemOp ot;
 
     b &= 0xff;
+    /* libqasan's third byte is an opcode, not a ModRM. Decode before
+     * MMX/SSE preparation and never consume the following REX prefix. */
+    if (b == 0x3a && !s->prefix && gpe_qasan_enabled() &&
+        cpu_ldub_code(env, s->pc) == 0xf2) {
+        x86_ldub_code(env, s);
+        TCGv pc = tcg_const_tl(s->pc_start);
+        gen_helper_gpe_qasan_action(cpu_regs[R_EAX], cpu_env,
+            cpu_regs[R_EAX], cpu_regs[R_EDI], cpu_regs[R_ESI],
+            cpu_regs[R_EDX], pc);
+        tcg_temp_free(pc);
+        gen_sem_reg_invalidate(R_EAX, s->pc_start);
+        return;
+    }
     if (s->prefix & PREFIX_DATA)
         b1 = 1;
     else if (s->prefix & PREFIX_REPZ)
@@ -7373,7 +7415,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
                     switch(op >> 4) {
                     case 0:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         gen_helper_flds_FT0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_32,
@@ -7381,7 +7423,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                                      SEM_OP_X87_HELPER);
                         break;
                     case 1:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         gen_helper_fildl_FT0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_32,
@@ -7389,7 +7431,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                                      SEM_OP_X87_HELPER);
                         break;
                     case 2:
-                        tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0,
+                        gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         gen_helper_fldl_FT0(cpu_env, s->tmp1_i64);
                         gen_sem_mem_access_f01_class(s->A0, MO_64,
@@ -7398,7 +7440,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         break;
                     case 3:
                     default:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LESW);
                         gen_helper_fildl_FT0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_16,
@@ -7424,7 +7466,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0:
                     switch(op >> 4) {
                     case 0:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         gen_helper_flds_ST0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_32,
@@ -7432,7 +7474,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                                      SEM_OP_X87_HELPER);
                         break;
                     case 1:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         gen_helper_fildl_ST0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_32,
@@ -7440,7 +7482,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                                      SEM_OP_X87_HELPER);
                         break;
                     case 2:
-                        tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0,
+                        gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         gen_helper_fldl_ST0(cpu_env, s->tmp1_i64);
                         gen_sem_mem_access_f01_class(s->A0, MO_64,
@@ -7449,7 +7491,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         break;
                     case 3:
                     default:
-                        tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LESW);
                         gen_helper_fildl_ST0(cpu_env, s->tmp2_i32);
                         gen_sem_mem_access_f01_class(s->A0, MO_16,
@@ -7463,7 +7505,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     switch(op >> 4) {
                     case 1:
                         gen_helper_fisttl_ST0(s->tmp2_i32, cpu_env);
-                        tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7473,7 +7515,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         break;
                     case 2:
                         gen_helper_fisttll_ST0(s->tmp1_i64, cpu_env);
-                        tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0,
+                        gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7484,7 +7526,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     case 3:
                     default:
                         gen_helper_fistt_ST0(s->tmp2_i32, cpu_env);
-                        tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUW);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7499,7 +7541,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     switch(op >> 4) {
                     case 0:
                         gen_helper_fsts_ST0(s->tmp2_i32, cpu_env);
-                        tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7509,7 +7551,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         break;
                     case 1:
                         gen_helper_fistl_ST0(s->tmp2_i32, cpu_env);
-                        tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUL);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7519,7 +7561,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         break;
                     case 2:
                         gen_helper_fstl_ST0(s->tmp1_i64, cpu_env);
-                        tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0,
+                        gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7530,7 +7572,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     case 3:
                     default:
                         gen_helper_fist_ST0(s->tmp2_i32, cpu_env);
-                        tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                        gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                             s->mem_index, MO_LEUW);
                         /* FPU store: invalidate + F01 after the store. */
                         gen_sem_set_ea_mode(s);
@@ -7561,7 +7603,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
                 break;
             case 0x0d: /* fldcw mem */
-                tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0,
+                gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0,
                                     s->mem_index, MO_LEUW);
                 gen_helper_fldcw(cpu_env, s->tmp2_i32);
                 gen_sem_mem_access_f01_class(s->A0, MO_16, s->pc_start,
@@ -7593,7 +7635,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             case 0x0f: /* fnstcw mem */
                 gen_helper_fnstcw(s->tmp2_i32, cpu_env);
-                tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                     s->mem_index, MO_LEUW);
                 /* FPU control-word store: invalidate + F01. */
                 gen_sem_set_ea_mode(s);
@@ -7685,7 +7727,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             case 0x2f: /* fnstsw m */
                 gen_helper_fnstsw(s->tmp2_i32, cpu_env);
-                tcg_gen_qemu_st_i32(s->tmp2_i32, s->A0,
+                gen_qasan_qemu_st_i32(s, s->tmp2_i32, s->A0,
                                     s->mem_index, MO_LEUW);
                 /* FPU status-word store: invalidate + F01. */
                 gen_sem_set_ea_mode(s);
@@ -7713,14 +7755,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_helper_fpop(cpu_env);
                 break;
             case 0x3d: /* fildll m64 */
-                tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+                gen_qasan_qemu_ld_i64(s, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
                 gen_helper_fildll_ST0(cpu_env, s->tmp1_i64);
                 gen_sem_mem_access_f01_class(s->A0, MO_64, s->pc_start,
                                              false, SEM_OP_X87_HELPER);
                 break;
             case 0x3f: /* fistpll m64 */
                 gen_helper_fistll_ST0(s->tmp1_i64, cpu_env);
-                tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+                gen_qasan_qemu_st_i64(s, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
                 /* FPU store: invalidate + F01 after the store. */
                 gen_sem_set_ea_mode(s);
                 gen_sem_on_store_x87(OR_TMP0, s->A0, MO_64, s->pc_start);
@@ -9408,9 +9450,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_modrm(env, s, modrm);
             tcg_gen_mov_tl(s->tmp4, s->A0);
             gen_sem_set_ea_mode(s);
-            tcg_gen_qemu_ld_tl(s->T1, s->A0, s->mem_index, MO_LEUW);
+            gen_qasan_qemu_ld_tl(s, s->T1, s->A0, s->mem_index, MO_LEUW);
             gen_add_A0_im(s, 2);
-            tcg_gen_qemu_ld_tl(s->T0, s->A0, s->mem_index,
+            gen_qasan_qemu_ld_tl(s, s->T0, s->A0, s->mem_index,
                                CODE64(s) ? MO_LEQ : MO_LEUL);
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(s->T0, s->T0, 0xffffff);
@@ -9430,9 +9472,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_modrm(env, s, modrm);
             tcg_gen_mov_tl(s->tmp4, s->A0);
             gen_sem_set_ea_mode(s);
-            tcg_gen_qemu_ld_tl(s->T1, s->A0, s->mem_index, MO_LEUW);
+            gen_qasan_qemu_ld_tl(s, s->T1, s->A0, s->mem_index, MO_LEUW);
             gen_add_A0_im(s, 2);
-            tcg_gen_qemu_ld_tl(s->T0, s->A0, s->mem_index,
+            gen_qasan_qemu_ld_tl(s, s->T0, s->A0, s->mem_index,
                                CODE64(s) ? MO_LEQ : MO_LEUL);
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(s->T0, s->T0, 0xffffff);
@@ -9715,16 +9757,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     tcg_gen_mov_tl(s->tmp4, s->A0); /* bound-pair start */
                     gen_sem_set_ea_mode(s);
                     if (CODE64(s)) {
-                        tcg_gen_qemu_ld_i64(cpu_bndl[reg], s->A0,
+                        gen_qasan_qemu_ld_i64(s, cpu_bndl[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                         tcg_gen_addi_tl(s->A0, s->A0, 8);
-                        tcg_gen_qemu_ld_i64(cpu_bndu[reg], s->A0,
+                        gen_qasan_qemu_ld_i64(s, cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                     } else {
-                        tcg_gen_qemu_ld_i64(cpu_bndl[reg], s->A0,
+                        gen_qasan_qemu_ld_i64(s, cpu_bndl[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                         tcg_gen_addi_tl(s->A0, s->A0, 4);
-                        tcg_gen_qemu_ld_i64(cpu_bndu[reg], s->A0,
+                        gen_qasan_qemu_ld_i64(s, cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                     }
                     gen_sem_mpx_bndmov_access(s->tmp4, CODE64(s) ? 16 : 8,
@@ -9834,14 +9876,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     gen_lea_modrm(env, s, modrm);
                     tcg_gen_mov_tl(s->tmp4, s->A0); /* bound-pair start */
                     if (CODE64(s)) {
-                        tcg_gen_qemu_st_i64(cpu_bndl[reg], s->A0,
+                        gen_qasan_qemu_st_i64(s, cpu_bndl[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                         /* MPX 64-bit bound store — invalidate. */
                         gen_sem_set_ea_mode(s);
                         gen_sem_on_store_class(OR_TMP0, s->A0, MO_64,
                                                SEM_OP_MPX, s->pc_start);
                         tcg_gen_addi_tl(s->A0, s->A0, 8);
-                        tcg_gen_qemu_st_i64(cpu_bndu[reg], s->A0,
+                        gen_qasan_qemu_st_i64(s, cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                         gen_sem_on_store_class(OR_TMP0, s->A0, MO_64,
                                                SEM_OP_MPX, s->pc_start);
@@ -9850,14 +9892,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         gen_sem_mpx_bndmov_access(s->tmp4, 16, s->pc_start,
                                                    true);
                     } else {
-                        tcg_gen_qemu_st_i64(cpu_bndl[reg], s->A0,
+                        gen_qasan_qemu_st_i64(s, cpu_bndl[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                         /* MPX bound store — invalidate. */
                         gen_sem_set_ea_mode(s);
                         gen_sem_on_store_class(OR_TMP0, s->A0, MO_32,
                                                SEM_OP_MPX, s->pc_start);
                         tcg_gen_addi_tl(s->A0, s->A0, 4);
-                        tcg_gen_qemu_st_i64(cpu_bndu[reg], s->A0,
+                        gen_qasan_qemu_st_i64(s, cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                         gen_sem_on_store_class(OR_TMP0, s->A0, MO_32,
                                                SEM_OP_MPX, s->pc_start);
@@ -10070,7 +10112,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             gen_lea_modrm(env, s, modrm);
             gen_sem_set_ea_mode(s);
-            tcg_gen_qemu_ld_i32(s->tmp2_i32, s->A0, s->mem_index, MO_LEUL);
+            gen_qasan_qemu_ld_i32(s, s->tmp2_i32, s->A0, s->mem_index, MO_LEUL);
             gen_sem_mem_access_f01_raw_class_policy(
                 s->A0, 4, s->pc_start, false, SEM_OP_SIMD,
                 SEM_INTERVAL_EXACT_WIDTH, SEM_PRODUCER_SIMD_SCALAR);

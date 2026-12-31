@@ -1188,6 +1188,7 @@ typedef struct {
     target_ulong start;
     target_ulong end;
     bool runtime;
+    bool qasan_runtime;
     ProvImageIdentity *image;
     uint64_t image_bias;
     bool site_valid;
@@ -1440,6 +1441,26 @@ void provenance_memcheck_mapping(target_ulong addr, target_ulong size, int fd,
             break;
         }
     }
+    /* The authenticated sanitizer owns metadata/redzones outside requested
+     * payload bounds. Treat only its pinned image like the allocator runtime;
+     * explicit QASAN requests still check shadow and retain caller attribution.
+     * A library basename alone must not exempt an unrelated guest DSO. */
+    const char *qasan_enabled = getenv("BINRADAR_GPE_QASAN");
+    const char *qasan_digest = qasan_enabled && !strcmp(qasan_enabled, "1")
+        ? getenv("BINRADAR_GPE_QASAN_LIBRARY_SHA256") : NULL;
+    if (range.site_valid && qasan_digest && strlen(qasan_digest) == 64) {
+        static const char hex[] = "0123456789abcdef";
+        bool matches = true;
+        for (unsigned i = 0; i < sizeof(range.image->image_id); ++i) {
+            uint8_t byte = range.image->image_id[i];
+            if (qasan_digest[2 * i] != hex[byte >> 4] ||
+                qasan_digest[2 * i + 1] != hex[byte & 15]) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) range.runtime = range.qasan_runtime = true;
+    }
     unsigned index = 0;
     while (index < prov_code_mappings->len &&
            g_array_index(prov_code_mappings, ProvCodeMapping, index).start < addr) index++;
@@ -1466,6 +1487,12 @@ bool provenance_runtime_pc(target_ulong pc)
     const ProvCodeMapping *range = prov_code_mapping(pc);
     return range != NULL && range->runtime && range->site_valid &&
            !range->image->tainted;
+}
+
+bool provenance_qasan_runtime_pc(target_ulong pc)
+{
+    const ProvCodeMapping *range = prov_code_mapping(pc);
+    return range && range->qasan_runtime && !range->image->tainted;
 }
 
 bool provenance_memcheck_pc_eligible(target_ulong pc)
@@ -1926,6 +1953,17 @@ static void prov_fault_fill(PendingProvenanceFault *pf, CPUArchState *env,
     atomic_store_release(&slot->ready, 1);
     observation_analysis_finding();
     prov_log_committed_finding(slot);
+}
+
+void provenance_record_shadow_finding(CPUArchState *env, target_ulong pc,
+    target_ulong addr, target_ulong size, target_ulong base,
+    target_ulong requested_size, target_ulong alloc_pc, bool freed)
+{
+    if (!binradar_memcheck_enabled) return;
+    prov_fault_fill(prov_pending_fault, env, pc, addr, size, 0, 0,
+                    base, requested_size, 0, alloc_pc, PROV_PRODUCER_NONE,
+                    -1, 0, freed, PROV_FINDING_FALLBACK,
+                    PROV_FINDING_ORIGIN_ACCESS);
 }
 
 static MemcheckResult prov_check_bounds(CPUArchState *env, target_ulong addr,

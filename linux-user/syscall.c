@@ -25,6 +25,7 @@
 #include "../tcg/symbolic/symbolic-instrumentation.h"
 #ifdef SYMBOLIC_INSTRUMENTATION
 #include "provenance.h"
+#include "gpe-qasan.h"
 #include "observation-analysis.h"
 #endif
 #include "osprey.h"
@@ -12372,6 +12373,13 @@ abi_long do_syscall(void *cpu_env, int num, abi_long arg1,
     CPUState *cpu = env_cpu(cpu_env);
     CPUArchState *env = cpu_env;
     abi_long ret;
+    /* These operations inspect host shadow only, before ordinary syscall
+     * audit/translation. Old kernels remain distinguishable via ENOSYS. */
+    if (num == 0xa2a5) return gpe_qasan_query(arg1, arg2, arg3);
+    if (num == 0xa2a4 && gpe_qasan_enabled()) {
+        target_ulong pc = provenance_get_reg_shadow(env)->syscall_pc;
+        return gpe_qasan_action(env, arg1, arg2, arg3, arg4, pc);
+    }
 #if 0
     if (num == TARGET_NR_open) {
         printf("Opening file: %s\n", (char *)(uintptr_t) arg1);

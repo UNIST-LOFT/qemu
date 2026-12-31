@@ -325,6 +325,8 @@ void provenance_memcheck_protect(target_ulong addr, target_ulong size, int prot)
 bool provenance_memcheck_pc_eligible(target_ulong pc);
 /* Verified immutable libc/loader code, independent of memcheck enablement. */
 bool provenance_runtime_pc(target_ulong pc);
+/* Only executable mappings of the pinned guest sanitizer may acknowledge it. */
+bool provenance_qasan_runtime_pc(target_ulong pc);
 /* Main ELF entry is configured by the loader; the runtime helper resets
  * only when that instruction executes, independently of snapshot entry. */
 extern target_ulong provenance_main_entry;
@@ -378,6 +380,12 @@ void provenance_check_tagged_access(CPUArchState *env, target_ulong addr,
 void provenance_model_check_access(CPUArchState *env, target_ulong addr,
                                    target_ulong size, target_ulong pc,
                                    int reg);
+
+/* Engine-owned addressability evidence uses existing fallback memory findings,
+ * never a fabricated pointer tag or a concrete engine instruction identity. */
+void provenance_record_shadow_finding(CPUArchState *env, target_ulong pc,
+    target_ulong addr, target_ulong size, target_ulong base,
+    target_ulong requested_size, target_ulong alloc_pc, bool freed);
 
 /* ---- Pending fault ---- */
 /* Point the per-run pending fault at the shared-memory slot (called from
