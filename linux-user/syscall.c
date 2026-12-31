@@ -13314,6 +13314,26 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return ret;
 #endif
 
+    /* Read-only guest mapping ABI, independent of QASAN shadow readiness. */
+    case 0xa2a6: {
+        uint64_t address = (abi_ulong)arg2, size = (abi_ulong)arg3;
+        unsigned access = (abi_ulong)arg4;
+        if (arg1 == 1) return 1;
+        if (arg1 != 0 || (abi_ulong)arg4 > 3) return 3;
+        if (!size || !access) return 0;
+        if (!guest_range_valid_untagged(address, size)) return 1;
+        if (size > UINT64_MAX - address) return 1;
+        uint64_t last = address + size - 1;
+        for (;;) {
+            int flags = page_get_flags(address);
+            if (!(flags & PAGE_VALID) ||
+                ((access & 1) && !(flags & PAGE_READ)) ||
+                ((access & 2) && !(flags & PAGE_WRITE_ORG))) return 1;
+            if ((address | ~TARGET_PAGE_MASK) >= last) return 0;
+            address = (address | ~TARGET_PAGE_MASK) + 1;
+        }
+    }
+
     case QASAN_LIFETIME_SYS_NR:
         if (arg1 == QASAN_LIFETIME_VERSION)
             return QASAN_LIFETIME_ABI_VERSION;
